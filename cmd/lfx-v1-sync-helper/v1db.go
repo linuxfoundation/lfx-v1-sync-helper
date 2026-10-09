@@ -8,9 +8,9 @@ package main
 // Salesforce schema). This replaces the NATS KV secondary indexes
 // (v1-user.username.*, v1-user.email.*, v1-merged-user.alternate-emails.*,
 // v1-user.primary-email.*) that previously required event-driven maintenance
-// and periodic full rebuilds, and the cached v1 Organization Service lookup by
-// account SFID. Queries here are read-only; the tables are owned by the v1
-// platform replication pipeline, not this service.
+// and periodic full rebuilds, and the v1 Organization Service lookup by
+// account SFID and search by website. Queries here are read-only; the tables
+// are owned by the v1 platform replication pipeline, not this service.
 
 import (
 	"context"
@@ -463,6 +463,51 @@ func dbLookupB2CAccountBySFID(ctx context.Context, sfid string) (*accountRow, er
 		return nil, fmt.Errorf("failed to query b2c account by sfid: %w", err)
 	}
 	return row, nil
+}
+
+// accountDomainCandidateLimit caps domain candidate queries. The SQL
+// prefilter matches domain aliases by substring, so callers confirm each
+// candidate in Go.
+const accountDomainCandidateLimit = 100
+
+// normalizedWebsiteSQL returns a SQL expression that normalizes a website
+// column the same way normalizeDomain does in Go: trim, lowercase, strip an
+// http(s):// scheme and a www. prefix, and drop any path component.
+func normalizedWebsiteSQL(column string) string {
+	return fmt.Sprintf(`split_part(regexp_replace(lower(btrim(%s)), '^(https?://)?(www\.)?', ''), '/', 1)`, column)
+}
+
+// dbFindB2CAccountCandidatesByDomain returns live salesforce.account rows,
+// excluding excludeSFIDs, whose normalized website or primary domain
+// matches domain (which must already be normalized with normalizeDomain)
+// case-insensitively, or whose domain aliases contain domain as a
+// substring. Alias candidates must be confirmed by the caller.
+func dbFindB2CAccountCandidatesByDomain(ctx context.Context, domain string, excludeSFIDs []string) ([]accountRow, error) {
+	if domain == "" {
+		return nil, nil
+	}
+	var rows []accountRow
+	qCtx, cancel := withQueryTimeout(ctx)
+	defer cancel()
+	q := b2cAccountSelect(&rows).
+		Where("a.isdeleted IS NOT TRUE").
+		WhereGroup(" AND ", func(q *bun.SelectQuery) *bun.SelectQuery {
+			return q.
+				Where(normalizedWebsiteSQL("a.website")+" = ?", domain).
+				WhereOr(normalizedWebsiteSQL("a.account_domain__c")+" = ?", domain).
+				WhereOr("strpos(lower(a.domain_alias__c), ?) > 0", domain)
+		})
+	if len(excludeSFIDs) > 0 {
+		q = q.Where("a.sfid NOT IN (?)", bun.List(excludeSFIDs))
+	}
+	err := q.
+		OrderExpr("a.sfid ASC").
+		Limit(accountDomainCandidateLimit).
+		Scan(qCtx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query b2c account candidates by domain: %w", err)
+	}
+	return rows, nil
 }
 
 // emailRowIsActive reports whether an alternate email row is usable: active

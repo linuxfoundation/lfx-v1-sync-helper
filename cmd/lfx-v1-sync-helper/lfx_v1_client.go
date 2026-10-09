@@ -10,7 +10,9 @@ package main
 // 1. Auth0 private key JWT authentication for LFX v1 API access
 // 2. User lookup via v1-objects KV bucket (replicated by Meltano from salesforce-merged_user)
 // 3. Machine user detection (platform IDs ending with "@clients")
-// 4. Organization lookup via v1 Organization Service API with intelligent caching
+// 4. Organization lookup and v2→v1 organization search via the v1 platform
+//    database (v1db.go); only organization creation uses the v1 Organization
+//    Service API
 //
 // User Types:
 // - Machine users: platform IDs with "@clients" suffix (no lookup required)
@@ -18,6 +20,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,12 +28,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/auth0/go-auth0/authentication"
 	"github.com/auth0/go-auth0/authentication/oauth"
+	sfidvalidator "github.com/linuxfoundation/lfx-v1-sync-helper/internal/sfid"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/vmihailenco/msgpack/v5"
 	"golang.org/x/oauth2"
@@ -53,7 +58,7 @@ type V1User struct {
 	Avatar    string `json:"Avatar"`
 }
 
-// V1Organization represents an organization from the LFX v1 Organization Service
+// V1Organization represents an organization from the LFX v1 Organization Service.
 type V1Organization struct {
 	ID     string `json:"ID"`
 	Name   string `json:"Name"`
@@ -65,11 +70,6 @@ type V1OrganizationResponse struct {
 	ID     string `json:"ID"`
 	Name   string `json:"Name"`
 	Domain string `json:"Domains"`
-}
-
-// V1OrganizationListResponse represents the list response from GET /v1/orgs/search
-type V1OrganizationListResponse struct {
-	Data []V1OrganizationResponse `json:"Data"`
 }
 
 // V1OrganizationCreateRequest is the request body for POST /v1/orgs
@@ -317,57 +317,6 @@ func normalizeDomain(website string) string {
 	return s
 }
 
-// searchV1OrgsByWebsite searches for organizations in the v1 Organization Service by website.
-// Returns the organization whose domain exactly matches the search website, or nil if none found.
-// The org-service search uses a substring LIKE query, so results may include unrelated orgs
-// whose website merely contains the search term; this function filters to an exact domain match.
-func searchV1OrgsByWebsite(ctx context.Context, website string) (*V1Organization, error) {
-	baseURL := fmt.Sprintf("%sorganization-service/v1/orgs/search", cfg.LFXAPIGateway.String())
-	params := url.Values{}
-	params.Set("website", website)
-	fullURL := baseURL + "?" + params.Encode()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create org search request: %w", err)
-	}
-
-	resp, err := v1HTTPClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to send org search request: %w", err)
-	}
-	defer resp.Body.Close() //nolint:errcheck
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read org search response: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("org service returned status %d searching by website=%q: %s", resp.StatusCode, website, string(body))
-	}
-
-	var listResp V1OrganizationListResponse
-	if err := json.Unmarshal(body, &listResp); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal org search response: %w", err)
-	}
-
-	searchDomain := normalizeDomain(website)
-	for _, org := range listResp.Data {
-		if normalizeDomain(org.Domain) == searchDomain {
-			return &V1Organization{
-				ID:     org.ID,
-				Name:   org.Name,
-				Domain: org.Domain,
-			}, nil
-		}
-	}
-
-	logger.With("website", website, "result_count", len(listResp.Data)).
-		DebugContext(ctx, "org search returned no exact domain match, falling through to org creation")
-	return nil, nil
-}
-
 // createV1OrgInOrgSvc creates a new organization in the v1 Organization Service.
 func createV1OrgInOrgSvc(ctx context.Context, name, website string) (*V1Organization, error) {
 	apiURL := fmt.Sprintf("%sorganization-service/v1/orgs", cfg.LFXAPIGateway.String())
@@ -410,17 +359,20 @@ func createV1OrgInOrgSvc(ctx context.Context, name, website string) (*V1Organiza
 	}, nil
 }
 
-// resolveV1OrgID resolves a v1 Organization SFID by searching by website first.
-// If not found and both name and website are provided, it creates a new org.
-// Returns empty string (no error) if the org cannot be found and there is insufficient data to create one.
+// resolveV1OrgID resolves a v1 B2C account SFID for a v2 organization by
+// searching salesforce.account by website domain (see
+// searchV1B2CAccountByDomain). If no account matches and both name and
+// website are provided, it creates a new org via the v1 Organization
+// Service. Returns empty string (no error) if the org cannot be found and
+// there is insufficient data to create one.
 func resolveV1OrgID(ctx context.Context, name, website string) (string, error) {
 	if website != "" {
-		org, err := searchV1OrgsByWebsite(ctx, website)
+		accountSFID, err := searchV1B2CAccountByDomainFn(ctx, normalizeDomain(website))
 		if err != nil {
 			return "", fmt.Errorf("org search failed: %w", err)
 		}
-		if org != nil {
-			return org.ID, nil
+		if accountSFID != "" {
+			return accountSFID, nil
 		}
 	}
 
@@ -482,6 +434,158 @@ func lookupV1Org(ctx context.Context, sfid string) (*V1Organization, error) {
 		Name:   row.Name.String,
 		Domain: row.Domain.String,
 	}, nil
+}
+
+// v1IndividualPlaceholderAccountSFIDs are v1 placeholder accounts used for
+// individuals with no organization affiliation. A v2 organization never
+// resolves to one of them.
+var v1IndividualPlaceholderAccountSFIDs = []string{
+	"0014100001NrJWnAAN", // Individual - No Account.
+	"001QP00000d1O8QYAU", // Individual - No Account 20.
+	"001Kc000002THcsIAG", // individual with no account.
+}
+
+// isIndividualPlaceholderAccount reports whether sfid (normalized to 18
+// chars) is one of v1IndividualPlaceholderAccountSFIDs.
+func isIndividualPlaceholderAccount(sfid string) bool {
+	return slices.Contains(v1IndividualPlaceholderAccountSFIDs, sfid)
+}
+
+// normalizeAccountSFID trims an account SFID and normalizes it to 18 chars
+// when it is a valid Salesforce ID.
+func normalizeAccountSFID(accountSFID string) string {
+	id := strings.TrimSpace(accountSFID)
+	if normalized, err := sfidvalidator.Normalize18(id); err == nil {
+		return normalized
+	}
+	return id
+}
+
+// lookupLiveV1B2CAccountSFIDFn is the live salesforce.account SFID check.
+// Tests may replace it to stub database lookups.
+var lookupLiveV1B2CAccountSFIDFn = lookupLiveV1B2CAccountSFID
+
+// lookupLiveV1B2CAccountSFID returns the 18-char sfid of the live,
+// non-placeholder salesforce.account row for accountSFID, or "" when there
+// is none. Errors are returned only for database failures.
+func lookupLiveV1B2CAccountSFID(ctx context.Context, accountSFID string) (string, error) {
+	id := normalizeAccountSFID(accountSFID)
+	if id == "" || isIndividualPlaceholderAccount(id) {
+		return "", nil
+	}
+	row, err := dbLookupB2CAccountBySFID(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if row == nil || row.IsDeleted.Bool {
+		return "", nil
+	}
+	return row.ID, nil
+}
+
+// domainAliasSeparator splits salesforce.account domain_alias__c values,
+// which are comma- and/or newline-separated lists.
+var domainAliasSeparator = regexp.MustCompile(`[\s,]+`)
+
+// parseDomainAliases returns the distinct normalized domains in a
+// domain_alias__c value. Tokens without a dot (such as the "--- Merged
+// Data:" markers left by account merges) are skipped.
+func parseDomainAliases(aliases string) []string {
+	var domains []string
+	for _, token := range domainAliasSeparator.Split(aliases, -1) {
+		domain := normalizeDomain(token)
+		if !strings.Contains(domain, ".") || slices.Contains(domains, domain) {
+			continue
+		}
+		domains = append(domains, domain)
+	}
+	return domains
+}
+
+// accountMatchesPrimaryDomain reports whether row's normalized website or
+// primary domain exactly matches domain.
+func accountMatchesPrimaryDomain(row *accountRow, domain string) bool {
+	return normalizeDomain(row.Website.String) == domain ||
+		normalizeDomain(row.Domain.String) == domain
+}
+
+// accountMatchesDomain reports whether row's normalized website, primary
+// domain, or any domain alias exactly matches domain.
+func accountMatchesDomain(row *accountRow, domain string) bool {
+	return accountMatchesPrimaryDomain(row, domain) ||
+		slices.Contains(parseDomainAliases(row.DomainAlias.String), domain)
+}
+
+// searchV1B2CAccountByDomainFn is the salesforce.account domain search.
+// Tests may replace it to stub database lookups.
+var searchV1B2CAccountByDomainFn = searchV1B2CAccountByDomain
+
+// searchV1B2CAccountByDomain returns the sfid of the live salesforce.account
+// whose website, primary domain, or domain aliases match domain (which must
+// already be normalized with normalizeDomain), case-insensitively. When
+// several accounts match, see compareAccountsForDomainMatch for which one
+// wins. Returns "" when none match.
+func searchV1B2CAccountByDomain(ctx context.Context, domain string) (string, error) {
+	if domain == "" {
+		return "", nil
+	}
+	candidates, err := dbFindB2CAccountCandidatesByDomain(ctx, domain, v1IndividualPlaceholderAccountSFIDs)
+	if err != nil {
+		return "", err
+	}
+	var matches []accountRow
+	for i := range candidates {
+		if accountMatchesDomain(&candidates[i], domain) {
+			matches = append(matches, candidates[i])
+		}
+	}
+	if len(matches) == 0 {
+		return "", nil
+	}
+	slices.SortStableFunc(matches, func(a, b accountRow) int {
+		return compareAccountsForDomainMatch(a, b, domain)
+	})
+	if len(matches) > 1 {
+		ids := make([]string, 0, len(matches))
+		for _, row := range matches {
+			ids = append(ids, row.ID)
+		}
+		logger.With(
+			"domain", domain,
+			"candidate_ids", ids,
+			"selected_account_sfid", matches[0].ID,
+		).WarnContext(ctx, "multiple v1 accounts match domain, selecting by match rank, alias count, and age")
+	}
+	return matches[0].ID, nil
+}
+
+// compareAccountsForDomainMatch orders accounts matching domain so that
+// website or primary domain matches come before alias-only matches (alias
+// lists roll up subsidiary domains onto parent accounts), then by descending
+// domain alias count, then ascending createddate (missing dates last), then
+// ascending sfid.
+func compareAccountsForDomainMatch(a, b accountRow, domain string) int {
+	aPrimary, bPrimary := accountMatchesPrimaryDomain(&a, domain), accountMatchesPrimaryDomain(&b, domain)
+	if aPrimary != bPrimary {
+		if aPrimary {
+			return -1
+		}
+		return 1
+	}
+	if c := cmp.Compare(len(parseDomainAliases(b.DomainAlias.String)), len(parseDomainAliases(a.DomainAlias.String))); c != 0 {
+		return c
+	}
+	switch {
+	case a.CreatedDate.Valid && !b.CreatedDate.Valid:
+		return -1
+	case !a.CreatedDate.Valid && b.CreatedDate.Valid:
+		return 1
+	case a.CreatedDate.Valid && b.CreatedDate.Valid:
+		if c := a.CreatedDate.Time.Compare(b.CreatedDate.Time); c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(a.ID, b.ID)
 }
 
 // projectServiceCommitteeCreate is the request body for POST /v2/projects/{projectId}/committees.
