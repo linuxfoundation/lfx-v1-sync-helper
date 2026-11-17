@@ -533,6 +533,10 @@ func searchV1B2CAccountByDomain(ctx context.Context, domain string) (string, err
 	if err != nil {
 		return "", err
 	}
+	if len(candidates) == accountDomainCandidateLimit {
+		logger.With("domain", domain, "limit", accountDomainCandidateLimit).
+			WarnContext(ctx, "v1 account domain candidates hit the query limit; alias-only matches may have been dropped")
+	}
 	var matches []accountRow
 	for i := range candidates {
 		if accountMatchesDomain(&candidates[i], domain) {
