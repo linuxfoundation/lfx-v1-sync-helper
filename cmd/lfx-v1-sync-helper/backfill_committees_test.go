@@ -216,12 +216,12 @@ func TestSelectCommitteeCandidatesCountsParentLookupErrorsAsErrors(t *testing.T)
 }
 
 func TestReEmitCommitteeV1ObjectPropagatesTransientMappingLookupError(t *testing.T) {
-	origV1KV, origMappingsKV := v1KV, mappingsKV
+	origV1KV, origMappingStore := v1KV, mappingStore
 	origCfg := cfg
 	origLookupProject := lookupCommitteeProjectMapping
 	t.Cleanup(func() {
 		v1KV = origV1KV
-		mappingsKV = origMappingsKV
+		mappingStore = origMappingStore
 		cfg = origCfg
 		lookupCommitteeProjectMapping = origLookupProject
 	})
@@ -237,7 +237,7 @@ func TestReEmitCommitteeV1ObjectPropagatesTransientMappingLookupError(t *testing
 		t.Fatalf("failed to seed objectsKV: %v", err)
 	}
 	v1KV = objectsKV
-	mappingsKV = &erroringGetKV{err: errors.New("transient NATS timeout")}
+	mappingStore = newKVMappingStore(&erroringGetKV{err: errors.New("transient NATS timeout")})
 
 	_, err := reEmitCommitteeV1Object(context.Background(), "platform-collaboration__c.a1", backfillCommitteesOptions{})
 	if err == nil {
@@ -250,12 +250,12 @@ func TestReEmitCommitteeV1ObjectPropagatesTransientMappingLookupError(t *testing
 // as "parent_unmapped": a genuine NATS error must propagate as err so the
 // caller counts it as an error, not a confirmed-unmapped skip.
 func TestReEmitCommitteeV1ObjectPropagatesTransientParentLookupError(t *testing.T) {
-	origV1KV, origMappingsKV := v1KV, mappingsKV
+	origV1KV, origMappingStore := v1KV, mappingStore
 	origCfg := cfg
 	origLookupProject := lookupCommitteeProjectMapping
 	t.Cleanup(func() {
 		v1KV = origV1KV
-		mappingsKV = origMappingsKV
+		mappingStore = origMappingStore
 		cfg = origCfg
 		lookupCommitteeProjectMapping = origLookupProject
 	})
@@ -273,7 +273,7 @@ func TestReEmitCommitteeV1ObjectPropagatesTransientParentLookupError(t *testing.
 		t.Fatalf("failed to seed objectsKV: %v", err)
 	}
 	v1KV = objectsKV
-	mappingsKV = newFakeKV()
+	mappingStore = newKVMappingStore(newFakeKV())
 
 	reason, err := reEmitCommitteeV1Object(context.Background(), "platform-collaboration__c.a1", backfillCommitteesOptions{})
 	if err == nil {
@@ -285,12 +285,12 @@ func TestReEmitCommitteeV1ObjectPropagatesTransientParentLookupError(t *testing.
 }
 
 func TestReEmitCommitteeV1ObjectRechecksParentAgainstFreshRead(t *testing.T) {
-	origV1KV, origMappingsKV := v1KV, mappingsKV
+	origV1KV, origMappingStore := v1KV, mappingStore
 	origCfg := cfg
 	origLookupProject := lookupCommitteeProjectMapping
 	t.Cleanup(func() {
 		v1KV = origV1KV
-		mappingsKV = origMappingsKV
+		mappingStore = origMappingStore
 		cfg = origCfg
 		lookupCommitteeProjectMapping = origLookupProject
 	})
@@ -306,7 +306,7 @@ func TestReEmitCommitteeV1ObjectRechecksParentAgainstFreshRead(t *testing.T) {
 		t.Fatalf("failed to seed objectsKV: %v", err)
 	}
 	v1KV = objectsKV
-	mappingsKV = newFakeKV()
+	mappingStore = newKVMappingStore(newFakeKV())
 
 	reason, err := reEmitCommitteeV1Object(context.Background(), "platform-collaboration__c.a1", backfillCommitteesOptions{})
 	if err != nil {
@@ -318,7 +318,7 @@ func TestReEmitCommitteeV1ObjectRechecksParentAgainstFreshRead(t *testing.T) {
 }
 
 // countingGetKV wraps a fakeKV and counts Get calls, used to guard against a
-// regression of the redundant double mappingsKV.Get lookup in
+// regression of the redundant double mapping Get lookup in
 // reEmitCommitteeV1Object.
 type countingGetKV struct {
 	*fakeKV
@@ -331,12 +331,12 @@ func (f *countingGetKV) Get(ctx context.Context, key string) (jetstream.KeyValue
 }
 
 func TestReEmitCommitteeV1ObjectIssuesOneMappingLookup(t *testing.T) {
-	origV1KV, origMappingsKV := v1KV, mappingsKV
+	origV1KV, origMappingStore := v1KV, mappingStore
 	origCfg := cfg
 	origLookupProject := lookupCommitteeProjectMapping
 	t.Cleanup(func() {
 		v1KV = origV1KV
-		mappingsKV = origMappingsKV
+		mappingStore = origMappingStore
 		cfg = origCfg
 		lookupCommitteeProjectMapping = origLookupProject
 	})
@@ -354,13 +354,13 @@ func TestReEmitCommitteeV1ObjectIssuesOneMappingLookup(t *testing.T) {
 	v1KV = objectsKV
 
 	counting := &countingGetKV{fakeKV: newFakeKV()}
-	mappingsKV = counting
+	mappingStore = newKVMappingStore(counting)
 
 	if _, err := reEmitCommitteeV1Object(context.Background(), "platform-collaboration__c.a1", backfillCommitteesOptions{}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if counting.gets != 1 {
-		t.Errorf("mappingsKV.Get called %d times, want 1", counting.gets)
+		t.Errorf("mapping Get called %d times, want 1", counting.gets)
 	}
 }
 
@@ -594,14 +594,14 @@ func TestFilterCommitteeNameConflictsDropsCandidateOnConfirmedConflict(t *testin
 // in this same run) must still be caught, even though a hypothetical
 // scan-time --check-committee-names pass found it clear.
 func TestReEmitCommitteeV1ObjectRechecksNameAgainstFreshRead(t *testing.T) {
-	origV1KV, origMappingsKV := v1KV, mappingsKV
+	origV1KV, origMappingStore := v1KV, mappingStore
 	origCfg := cfg
 	origLookupProject := lookupCommitteeProjectMapping
 	origProjectUIDFn := projectUIDForSFIDFn
 	origNameFn := getCommitteeUIDByProjectAndNameFn
 	t.Cleanup(func() {
 		v1KV = origV1KV
-		mappingsKV = origMappingsKV
+		mappingStore = origMappingStore
 		cfg = origCfg
 		lookupCommitteeProjectMapping = origLookupProject
 		projectUIDForSFIDFn = origProjectUIDFn
@@ -625,7 +625,7 @@ func TestReEmitCommitteeV1ObjectRechecksNameAgainstFreshRead(t *testing.T) {
 		t.Fatalf("failed to seed objectsKV: %v", err)
 	}
 	v1KV = objectsKV
-	mappingsKV = newFakeKV()
+	mappingStore = newKVMappingStore(newFakeKV())
 
 	opts := backfillCommitteesOptions{checkCommitteeNames: true}
 	reason, err := reEmitCommitteeV1Object(context.Background(), "platform-collaboration__c.a1", opts)
@@ -644,14 +644,14 @@ func TestReEmitCommitteeV1ObjectRechecksNameAgainstFreshRead(t *testing.T) {
 // settled — rather than "name_conflict", even though the name lookup would
 // also match.
 func TestReEmitCommitteeV1ObjectPrefersAlreadyMappedOverNameConflict(t *testing.T) {
-	origV1KV, origMappingsKV := v1KV, mappingsKV
+	origV1KV, origMappingStore := v1KV, mappingStore
 	origCfg := cfg
 	origLookupProject := lookupCommitteeProjectMapping
 	origProjectUIDFn := projectUIDForSFIDFn
 	origNameFn := getCommitteeUIDByProjectAndNameFn
 	t.Cleanup(func() {
 		v1KV = origV1KV
-		mappingsKV = origMappingsKV
+		mappingStore = origMappingStore
 		cfg = origCfg
 		lookupCommitteeProjectMapping = origLookupProject
 		projectUIDForSFIDFn = origProjectUIDFn
@@ -678,9 +678,9 @@ func TestReEmitCommitteeV1ObjectPrefersAlreadyMappedOverNameConflict(t *testing.
 
 	mappings := newFakeKV()
 	if _, err := mappings.Create(context.Background(), committeeSFIDMappingKeyPrefix+"a1", []byte("committee-uid-1")); err != nil {
-		t.Fatalf("failed to seed mappingsKV: %v", err)
+		t.Fatalf("failed to seed mappings: %v", err)
 	}
-	mappingsKV = mappings
+	mappingStore = newKVMappingStore(mappings)
 
 	opts := backfillCommitteesOptions{checkCommitteeNames: true}
 	reason, err := reEmitCommitteeV1Object(context.Background(), "platform-collaboration__c.a1", opts)
