@@ -62,6 +62,17 @@
 #      "--exclude-project", "<project sfid,...>" to leave projects out.
 #   4. Dry run again: the imported members are no longer listed.
 #
+# A dry run writes nothing: it opens the mapping store read-only (no schema
+# apply) and takes no lock. Do not run it while a live run is in progress: it
+# reads v2 as it is, so the committee the live run has relaxed right now
+# reports its blocked members as cause_not_blocked (the dry run logs a warning
+# when it finds a live run's lock).
+#
+# --committee and --exclude-project take 15- or 18-char SFIDs. A value that
+# matches no committee with unmapped members is logged as "filter value
+# matched no committee"; check for it after the pilot. --exclude-project uses
+# the committee's own v1 project.
+#
 # After a live run, the summary log has verified / verify_mismatches: every
 # resumed and relaxed committee's v2 and v1 settings are compared with the
 # hold (resumed holds before any committee is processed). Also
@@ -77,6 +88,23 @@
 #
 # Monitor:
 #   kubectl --context lfx-v2-prod -n v1-sync-helper logs -f --timestamps=true job/backfill-committee-members
+#
+# Stuck hold: if a re-run keeps failing with "committee settings restore
+# failed for N committee(s) from an earlier run: <uid,...>", it refuses to
+# start new committees, and the deployment keeps that committee's held
+# settings out of sync (it logs "committee settings hold is still
+# unrestored" once a hold is over an hour old). For each listed committee:
+#   1. Read the hold, backfill.member_settings.committee.<uid> in the v1_mappings
+#      table (postgres mode) or the v1-mappings KV bucket: original_enable_voting
+#      and original_business_email_required are the values to restore.
+#   2. Find out why the restore fails in the Job log, and set those two values
+#      on the committee in Self Serve (v2) by hand.
+#   3. Release the hold: run this Job with args
+#      ["--backfill-committee-members", "--abandon-hold", "<uid>", "--dry-run"]
+#      to check the recorded and current v2 values side by side, then again
+#      without "--dry-run". The hold is marked restored
+#      (restore_note=abandoned) without writing v2; later runs start normally.
+#   4. Check the committee's v1 values against original_v1_* in the hold.
 #
 # Abort: deleting the Job sends SIGTERM; the run stops and restores the
 # committee it is working on within terminationGracePeriodSeconds. If the pod

@@ -89,8 +89,9 @@ func main() {
 	var doBackfillCommittees = flag.Bool("backfill-committees", false, "re-emit v1 committees that have no v2 mapping so the running deployment creates them, then exit")
 	var doBackfillCommitteeMembers = flag.Bool("backfill-committee-members", false, "re-emit v1 committee members that have no v2 mapping on mapped committees so the running deployment creates them, then exit (lfx-self-serve-ops#2100)")
 	var relaxCommitteeSettings = flag.Bool("relax-committee-settings", false, "turn off enable_voting/business_email_required on a committee while its blocked members are re-emitted, then restore them (applicable with --backfill-committee-members)")
-	var committeeFilter = flag.String("committee", "", "comma-separated committee SFIDs or v2 UIDs to process exclusively (applicable with --backfill-committee-members)")
-	var excludeProject = flag.String("exclude-project", "", "comma-separated project SFIDs whose committees are skipped (applicable with --backfill-committee-members)")
+	var committeeFilter = flag.String("committee", "", "comma-separated committee SFIDs (15 or 18 chars) or v2 UIDs to process exclusively (applicable with --backfill-committee-members)")
+	var excludeProject = flag.String("exclude-project", "", "comma-separated project SFIDs (15 or 18 chars) whose committees are skipped, by the committee's own v1 project (applicable with --backfill-committee-members)")
+	var abandonHold = flag.String("abandon-hold", "", "comma-separated committee v2 UIDs whose unrestored settings hold is marked restored without writing v2, after an operator has fixed the committee's settings by hand; does nothing else (applicable with --backfill-committee-members; --dry-run only reports)")
 	var settleTimeout = flag.Duration("settle-timeout", defaultMemberSettleTimeout, "how long to wait for each committee's re-emitted members to get a mapping (applicable with --backfill-committee-members)")
 	var excludeStagePrefix = flag.String("exclude-stage-prefix", "", "comma-separated, case-insensitive project_status__c prefixes to exclude (applicable with --backfill-projects)")
 	var includeStagePrefix = flag.String("include-stage-prefix", "", "comma-separated, case-insensitive project_status__c prefixes to include exclusively (applicable with --backfill-projects)")
@@ -106,7 +107,7 @@ func main() {
 	var syncUser = flag.String("sync-user", "", "sync profile and alternate emails for a single user by username, then exit")
 	var syncUsersFile = flag.String("sync-users-file", "", "sync profile and alternate emails for each username listed in a file (one per line), then exit")
 	var dryRun = flag.Bool("dry-run", false, "log changes without writing them (applicable with --backfill-*, --reconcile-committee-member-voting, --sync-user, and --sync-users-file; rejected with --apply-project-staff)")
-	var backfillLimit = flag.Int("limit", 1000, "maximum number of records (projects or committees) to process per backfill run (applicable with --backfill-projects, --backfill-committees and --backfill-committee-members; 0 = unlimited)")
+	var backfillLimit = flag.Int("limit", 1000, "maximum number of records to process per backfill run: projects for --backfill-projects, committees for --backfill-committees and --backfill-committee-members (0 = unlimited)")
 	var auth0Rate = flag.Float64("auth0-rate", defaultAuth0RateLimit, "users per second to pace the --sync-users-file loop")
 
 	flag.Usage = func() {
@@ -132,6 +133,11 @@ func main() {
 			limitExplicitlySet = true
 		}
 	})
+
+	if *abandonHold != "" && !*doBackfillCommitteeMembers {
+		slog.Error("--abandon-hold requires --backfill-committee-members")
+		os.Exit(1)
+	}
 
 	// Enforce mutual exclusion across all one-shot flags.
 	oneShotCount := 0
@@ -505,8 +511,14 @@ func main() {
 		// Unlike the other one-shots, this backfill reads and writes the
 		// mappings the live service uses (member mappings it waits for, and
 		// the settings holds its guards read), so it opens the mode-configured
-		// store: in postgres mode the KV bucket is no longer written.
-		memberStore, err := initMappingStore(ctx, cfg, mappingsKV)
+		// store: in postgres mode the KV bucket is no longer written. A dry
+		// run opens the same backend for reading only, with no schema apply
+		// and no dual-mode mirror worker.
+		initStore := initMappingStore
+		if *dryRun {
+			initStore = initReadOnlyMappingStore
+		}
+		memberStore, err := initStore(ctx, cfg, mappingsKV)
 		if err != nil {
 			logger.With(errKey, err).Error("error initializing v1-mappings store")
 			os.Exit(1)
@@ -521,6 +533,18 @@ func main() {
 			if pgPool != nil {
 				pgPool.Close()
 			}
+		}
+		if *abandonHold != "" {
+			uids := parseStagePrefixList(*abandonHold)
+			logger.With("dry_run", *dryRun, "committee_uids", uids, "v1_mappings_store_mode", cfg.V1MappingsStoreMode).
+				Info("abandoning committee settings holds")
+			err = abandonCommitteeSettingsHolds(ctx, uids, *dryRun)
+			closeMemberStore()
+			if err != nil {
+				logger.With(errKey, err).Error("error abandoning committee settings holds")
+				os.Exit(1)
+			}
+			os.Exit(0)
 		}
 		logger.With(
 			"dry_run", *dryRun, "relax_committee_settings", *relaxCommitteeSettings, "committees", opts.committees,

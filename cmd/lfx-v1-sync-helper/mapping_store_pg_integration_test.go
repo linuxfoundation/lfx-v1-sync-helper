@@ -321,8 +321,7 @@ func TestPGMappingStore_RevisionMonotonicAcrossDeleteRecreate(t *testing.T) {
 
 func TestPGMappingStore_ListPrefix(t *testing.T) {
 	// "_" and "%" are LIKE wildcards, so committee_member.* must not match a
-	// key that differs only at that position, nor the upper bound itself. The
-	// same rows must come back under either collation path.
+	// key that differs only at that position, nor the upper bound itself.
 	pool := openTestPool(t)
 	defer pool.Close()
 	store, cleanup := newTestPGMappingStore(t, pool)

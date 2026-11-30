@@ -74,8 +74,8 @@ func memberCauseBlocked(cause string) bool {
 type backfillCommitteeMembersOptions struct {
 	dryRun          bool
 	relaxSettings   bool
-	committees      []string // committee SFIDs or v2 UIDs; empty means all
-	excludeProjects []string // project SFIDs
+	committees      []string // committee SFIDs (15 or 18 chars) or v2 UIDs; empty means all
+	excludeProjects []string // project SFIDs (15 or 18 chars)
 	limit           int      // committees; 0 = unlimited
 	emitRate        float64
 	settleTimeout   time.Duration
@@ -97,9 +97,12 @@ type memberRow struct {
 
 // memberCommittee groups the unmapped members of one mapped committee.
 type memberCommittee struct {
-	sfid                  string
-	uid                   string
-	projectSFID           string
+	sfid        string
+	uid         string
+	projectSFID string
+	// projectKnown is set when projectSFID comes from the committee's own v1
+	// row; otherwise it is a member row's value, kept only for logging.
+	projectKnown          bool
 	enableVoting          bool
 	businessEmailRequired bool
 	members               []memberRow
@@ -239,6 +242,9 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 	if opts.settleTimeout <= 0 {
 		return res, fmt.Errorf("--settle-timeout must be greater than 0, got %v", opts.settleTimeout)
 	}
+	if opts.dryRun {
+		warnIfMemberBackfillRunning(ctx)
+	}
 	if cfg.Auth0ClientID == "" {
 		return res, fmt.Errorf("AUTH0_CLIENT_ID is not set — shouldSkipSync cannot recognize v2-authored rows without it")
 	}
@@ -281,7 +287,8 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 		if h.hold.State != holdStateRestored {
 			pending = append(pending, h.hold)
 			res.holdsPending++
-			logger.With("committee_uid", h.hold.CommitteeUID, "committee_sfid", h.hold.CommitteeSFID, "state", h.hold.State).
+			logger.With("committee_uid", h.hold.CommitteeUID, "committee_sfid", h.hold.CommitteeSFID, "state", h.hold.State,
+				"created_at", h.hold.CreatedAt, "hold_age", time.Since(h.hold.CreatedAt).Round(time.Second).String()).
 				WarnContext(ctx, "committee settings hold from an earlier run is not restored")
 		}
 	}
@@ -320,7 +327,8 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 			res.holdsResumed++
 		}
 		if len(resumeFailures) > 0 {
-			return res, fmt.Errorf("%w for %d committee(s) from an earlier run: %s", errCommitteeRestoreFailed, len(resumeFailures), strings.Join(resumeFailures, ", "))
+			return res, fmt.Errorf("%w for %d committee(s) from an earlier run: %s; re-run to retry, or fix the committee's v2 settings by hand and release its hold with --abandon-hold",
+				errCommitteeRestoreFailed, len(resumeFailures), strings.Join(resumeFailures, ", "))
 		}
 		if ctx.Err() != nil {
 			return res, ctx.Err()
@@ -353,7 +361,7 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 
 	rows := selectMemberCandidates(ctx, objects, memberMappings, &res)
 	committees := groupMemberCandidates(rows, committeeLive, committeeTombstoned, &res)
-	committees = filterMemberCommittees(committees, opts, &res)
+	committees = filterMemberCommittees(ctx, committees, opts, &res)
 	classifyMemberCommittees(ctx, committees, &res)
 	for _, c := range committees {
 		counts := c.causeCounts()
@@ -371,6 +379,16 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 	}
 
 	if opts.dryRun {
+		// Predict --limit the way the live loop applies it.
+		wouldProcess := 0
+		for _, c := range committees {
+			if memberCommitteeEmits(c, opts.relaxSettings) {
+				wouldProcess++
+				if opts.limit > 0 && wouldProcess > opts.limit {
+					res.skippedLimit++
+				}
+			}
+		}
 		logger.With(res.logFields()...).InfoContext(ctx, "committee member backfill dry run")
 		if res.errors > 0 {
 			return res, fmt.Errorf("dry run found %d errors", res.errors)
@@ -381,7 +399,10 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 	limiter := rate.NewLimiter(rate.Limit(opts.emitRate), 1)
 	var touched []string
 	for _, c := range committees {
-		if opts.limit > 0 && res.committeesProcessed >= opts.limit {
+		// --limit counts committees with members to re-emit; a committee
+		// skipped anyway (only blocked members, no --relax-committee-settings)
+		// is still counted in committees_skipped_blocked.
+		if opts.limit > 0 && res.committeesProcessed >= opts.limit && memberCommitteeEmits(c, opts.relaxSettings) {
 			res.skippedLimit++
 			continue
 		}
@@ -593,6 +614,8 @@ func groupMemberCandidates(rows []memberRow, committeeLive map[string]string, co
 		}
 		c := bySFID[row.committeeSFID]
 		if c == nil {
+			// The member row's project is only a placeholder for logging;
+			// resolveMemberCommitteeProjects reads the committee's own.
 			c = &memberCommittee{sfid: row.committeeSFID, uid: committeeLive[row.committeeSFID], projectSFID: row.projectSFID}
 			bySFID[row.committeeSFID] = c
 		}
@@ -612,25 +635,107 @@ func hasKey(set map[string]struct{}, key string) bool {
 	return ok
 }
 
-// filterMemberCommittees applies --committee and --exclude-project.
-func filterMemberCommittees(committees []*memberCommittee, opts backfillCommitteeMembersOptions, res *backfillCommitteeMembersResult) []*memberCommittee {
+// resolveMemberCommitteeProjects sets each committee's project from its own
+// v1 row (platform-collaboration__c project_name__c). A member row's
+// project_name__c can be blank or stale, and --exclude-project must not let a
+// committee through on it. A read error is counted in errors.
+func resolveMemberCommitteeProjects(ctx context.Context, committees []*memberCommittee, res *backfillCommitteeMembersResult) {
+	for _, c := range committees {
+		data, exists, err := fetchV1CommitteeData(ctx, c.sfid)
+		if err != nil {
+			res.errors++
+			logger.With(errKey, err, "committee_uid", c.uid, "committee_sfid", c.sfid).
+				ErrorContext(ctx, "failed to read the v1 committee; its project is unknown")
+			continue
+		}
+		project, _ := data["project_name__c"].(string)
+		if project = strings.TrimSpace(project); exists && project != "" {
+			c.projectSFID, c.projectKnown = project, true
+		}
+	}
+}
+
+// normalizeSFIDFilter turns a 15- or 18-char Salesforce ID into its canonical
+// 18-char form; anything else (a v2 UID) is returned as is.
+func normalizeSFIDFilter(id string) string {
+	if normalized, err := sfutil.Normalize18(id); err == nil {
+		return normalized
+	}
+	return id
+}
+
+// filterMemberCommittees applies --committee, then reads the project of each
+// committee left from its own v1 row (resolveMemberCommitteeProjects) and
+// applies --exclude-project. SFIDs are compared in their 18-char form. While
+// --exclude-project is set, a committee whose project could not be read is
+// left out. A filter value that matches no committee with unmapped members is
+// logged.
+func filterMemberCommittees(ctx context.Context, committees []*memberCommittee, opts backfillCommitteeMembersOptions, res *backfillCommitteeMembersResult) []*memberCommittee {
 	include := map[string]bool{}
 	for _, id := range opts.committees {
-		include[id] = true
+		include[normalizeSFIDFilter(id)] = false
 	}
 	exclude := map[string]bool{}
 	for _, id := range opts.excludeProjects {
-		exclude[id] = true
+		exclude[normalizeSFIDFilter(id)] = false
 	}
-	var kept []*memberCommittee
+	var included []*memberCommittee
 	for _, c := range committees {
-		if (len(include) > 0 && !include[c.sfid] && !include[c.uid]) || exclude[c.projectSFID] {
+		matched := len(include) == 0
+		for _, id := range []string{normalizeSFIDFilter(c.sfid), c.uid} {
+			if _, ok := include[id]; ok {
+				include[id], matched = true, true
+			}
+		}
+		if !matched {
 			res.committeesFiltered++
 			continue
 		}
+		included = append(included, c)
+	}
+	resolveMemberCommitteeProjects(ctx, included, res)
+	var kept []*memberCommittee
+	for _, c := range included {
+		if len(exclude) > 0 {
+			if !c.projectKnown {
+				res.committeesFiltered++
+				logger.With("committee_uid", c.uid, "committee_sfid", c.sfid).
+					WarnContext(ctx, "committee project is unknown; leaving the committee out because --exclude-project is set")
+				continue
+			}
+			if project := normalizeSFIDFilter(c.projectSFID); hasKeyBool(exclude, project) {
+				exclude[project] = true
+				res.committeesFiltered++
+				continue
+			}
+		}
 		kept = append(kept, c)
 	}
+	for flag, values := range map[string]map[string]bool{"--committee": include, "--exclude-project": exclude} {
+		for id, matched := range values {
+			if !matched {
+				logger.With("flag", flag, "value", id).
+					WarnContext(ctx, "filter value matched no committee with unmapped members")
+			}
+		}
+	}
 	return kept
+}
+
+func hasKeyBool(set map[string]bool, key string) bool {
+	_, ok := set[key]
+	return ok
+}
+
+// memberCommitteeEmits reports whether a live run would re-emit any of the
+// committee's members.
+func memberCommitteeEmits(c *memberCommittee, relaxSettings bool) bool {
+	for _, m := range c.members {
+		if m.cause == memberCauseNotBlocked || (relaxSettings && memberCauseBlocked(m.cause)) {
+			return true
+		}
+	}
+	return false
 }
 
 // classifyMemberCommittees reads each committee's current v2 settings and
@@ -932,7 +1037,8 @@ func settleCommitteeMemberPoll(ctx context.Context, sfids []string, timeout time
 // then turns off each one that is on. It returns the hold once it is stored,
 // even with an error, so the caller restores it.
 func relaxCommitteeSettings(ctx context.Context, c *memberCommittee, owner string) (*committeeSettingsHold, error) {
-	base, baseETag, err := fetchCommitteeBase(ctx, c.uid)
+	// The writes below take their own fresh ETags, so none is recorded here.
+	base, _, err := fetchCommitteeBase(ctx, c.uid)
 	if err != nil {
 		return nil, err
 	}
@@ -940,7 +1046,7 @@ func relaxCommitteeSettings(ctx context.Context, c *memberCommittee, owner strin
 		return nil, fmt.Errorf("empty committee base response for %s", c.uid)
 	}
 	var businessEmailRequired bool
-	settings, settingsETag, err := fetchCommitteeSettings(ctx, c.uid)
+	settings, _, err := fetchCommitteeSettings(ctx, c.uid)
 	var notFound *committeeservice.NotFoundError
 	switch {
 	case errors.As(err, &notFound):
@@ -956,8 +1062,6 @@ func relaxCommitteeSettings(ctx context.Context, c *memberCommittee, owner strin
 		ProjectSFID:                   c.projectSFID,
 		OriginalEnableVoting:          base.EnableVoting,
 		OriginalBusinessEmailRequired: businessEmailRequired,
-		BaseETag:                      baseETag,
-		SettingsETag:                  settingsETag,
 		State:                         holdStateCaptured,
 		Owner:                         owner,
 		CreatedAt:                     time.Now().UTC(),

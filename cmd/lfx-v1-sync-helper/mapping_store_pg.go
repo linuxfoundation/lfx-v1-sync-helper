@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -139,24 +138,19 @@ func (s *pgMappingStore) Get(ctx context.Context, key string) (MappingEntry, err
 // way they would scan a KV subject. It is bounded by the caller's context
 // rather than the per-op timeout.
 //
-// The match is a half-open key range [prefix, prefixUpperBound(prefix)). When
-// mapping_key sorts byte-wise (C, POSIX or C.UTF-8) the primary-key index
-// serves that range directly; under a linguistic collation the range would
-// not match prefixes, so the comparison is forced to "C", which is correct but
-// scans the table.
+// The match is a half-open key range [prefix, prefixUpperBound(prefix)),
+// compared under the "C" collation so it matches prefixes whatever the
+// database's default collation is. That comparison cannot use the
+// primary-key index (built under the default collation), so it scans the
+// table. A one-shot lists a few key families per run, so that is accepted
+// rather than detecting the collation to pick an index-friendly query.
 func (s *pgMappingStore) ListPrefix(ctx context.Context, prefix string) (map[string][]byte, error) {
-	upper, ok := prefixUpperBound(prefix)
-	var (
-		q    string
-		args []any
-	)
-	switch {
-	case !ok:
-		q, args = `SELECT mapping_key, mapping_value, tombstoned FROM `+s.table+` WHERE left(mapping_key, length($1)) = $1`, []any{prefix}
-	case s.keyCollationBytewise(ctx):
-		q, args = `SELECT mapping_key, mapping_value, tombstoned FROM `+s.table+` WHERE mapping_key >= $1 AND mapping_key < $2`, []any{prefix, upper}
-	default:
-		q, args = `SELECT mapping_key, mapping_value, tombstoned FROM `+s.table+` WHERE mapping_key COLLATE "C" >= $1 AND mapping_key COLLATE "C" < $2`, []any{prefix, upper}
+	q := `SELECT mapping_key, mapping_value, tombstoned FROM ` + s.table + ` WHERE mapping_key COLLATE "C" >= $1 AND mapping_key COLLATE "C" < $2`
+	args := []any{prefix}
+	if upper, ok := prefixUpperBound(prefix); ok {
+		args = append(args, upper)
+	} else {
+		q = `SELECT mapping_key, mapping_value, tombstoned FROM ` + s.table + ` WHERE left(mapping_key, length($1)) = $1`
 	}
 	rows, err := s.pool.Query(ctx, q, args...)
 	if err != nil {
@@ -199,38 +193,6 @@ func prefixUpperBound(prefix string) (string, bool) {
 	}
 	last := len(prefix) - 1
 	return prefix[:last] + string(prefix[last]+1), true
-}
-
-// keyCollationBytewise reports whether mapping_key's effective collation
-// orders strings byte-wise. Any lookup failure (including a server older than
-// PostgreSQL 15, which lacks datlocprovider) answers false, which only costs
-// the index.
-func (s *pgMappingStore) keyCollationBytewise(ctx context.Context) bool {
-	const q = `
-		SELECT CASE WHEN a.attcollation = 100 THEN d.datlocprovider::text ELSE c.collprovider::text END,
-		       CASE WHEN a.attcollation = 100 THEN d.datcollate ELSE c.collcollate END
-		FROM pg_attribute a
-		JOIN pg_collation c ON c.oid = a.attcollation
-		JOIN pg_database d ON d.datname = current_database()
-		WHERE a.attrelid = $1::regclass AND a.attname = 'mapping_key'`
-	var provider, collate *string
-	if err := s.pool.QueryRow(ctx, q, s.table).Scan(&provider, &collate); err != nil {
-		logger.With(errKey, err).DebugContext(ctx, "could not determine v1_mappings key collation; prefix scans will not use the index")
-		return false
-	}
-	return provider != nil && collate != nil && isBytewiseCollation(*provider, *collate)
-}
-
-// isBytewiseCollation reports whether a provider/collation pair sorts by byte
-// (libc C/POSIX/C.UTF-8, or the builtin provider's code-point order).
-func isBytewiseCollation(provider, collate string) bool {
-	switch provider {
-	case "b":
-		return true
-	case "c":
-		return collate == "C" || collate == "POSIX" || strings.HasPrefix(collate, "C.")
-	}
-	return false
 }
 
 // Put unconditionally upserts value at key and returns the new

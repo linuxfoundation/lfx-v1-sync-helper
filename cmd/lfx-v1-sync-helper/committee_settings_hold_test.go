@@ -7,7 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -410,3 +412,27 @@ func TestSettingsHoldDelayedEnableVotingEvent(t *testing.T) {
 }
 
 func ptrBool(v bool) *bool { return &v }
+
+func TestCommitteeSettingHeldWarnsOnStaleHold(t *testing.T) {
+	h := setupSyncTest(t, 200, `{}`)
+	var buf strings.Builder
+	origLogger := logger
+	logger = slog.New(slog.NewTextHandler(&buf, nil))
+	t.Cleanup(func() { logger = origLogger })
+
+	seedSettingsHold(t, h.store, committeeSettingsHold{
+		CommitteeUID: "fresh-uid", State: holdStateRelaxed, CreatedAt: time.Now(), RelaxedFields: []string{holdFieldEnableVoting},
+	})
+	if held, err := committeeSettingHeld(t.Context(), "fresh-uid", holdFieldEnableVoting); err != nil || !held || buf.Len() != 0 {
+		t.Fatalf("held = %v, err = %v, log = %q", held, err, buf.String())
+	}
+	seedSettingsHold(t, h.store, committeeSettingsHold{
+		CommitteeUID: "stale-uid", State: holdStateRelaxed, CreatedAt: time.Now().Add(-2 * settingsHoldStaleAfter), RelaxedFields: []string{holdFieldEnableVoting},
+	})
+	if held, err := committeeSettingHeld(t.Context(), "stale-uid", holdFieldEnableVoting); err != nil || !held {
+		t.Fatalf("held = %v, err = %v", held, err)
+	}
+	if !strings.Contains(buf.String(), "committee settings hold is still unrestored") || !strings.Contains(buf.String(), "stale-uid") {
+		t.Errorf("log = %q", buf.String())
+	}
+}

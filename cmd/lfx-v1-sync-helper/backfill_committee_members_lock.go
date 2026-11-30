@@ -25,7 +25,21 @@ const memberBackfillLockKey = "backfill.member_settings.lock"
 var (
 	memberBackfillLockHeartbeat = 30 * time.Second
 	memberBackfillLockStale     = 3 * time.Minute
+	// memberBackfillLockOpTimeout bounds each heartbeat write, so a hung store
+	// call cannot delay the give-up.
+	memberBackfillLockOpTimeout = 15 * time.Second
 )
+
+// memberBackfillLockGiveUp is how long the heartbeat may go without a
+// successful refresh before the run is cancelled, measured from the heartbeat
+// time last written. The run then notices within one heartbeat interval plus
+// one store op, and its deferred restore takes up to committeeRestoreTimeout;
+// all of that must end before another run may take the lock over
+// (memberBackfillLockStale). TestMemberBackfillLockTimingLeavesRoomForRestore
+// checks the sum.
+func memberBackfillLockGiveUp() time.Duration {
+	return memberBackfillLockStale / 3
+}
 
 type memberBackfillLock struct {
 	Owner       string    `json:"owner"`
@@ -89,27 +103,33 @@ func acquireMemberBackfillLock(ctx context.Context) (*memberBackfillLease, error
 
 // heartbeat refreshes the lock with a revision check. It gives up, closing
 // lost, when another owner took the lock or when it could not refresh for
-// half the stale window, before anyone else may take it over.
+// memberBackfillLockGiveUp, early enough that the run's restore finishes
+// before anyone else may take it over.
 func (l *memberBackfillLease) heartbeat(ctx context.Context, revision uint64, lost chan<- struct{}) {
 	defer l.done.Done()
 	ticker := time.NewTicker(memberBackfillLockHeartbeat)
 	defer ticker.Stop()
-	lastSuccess := time.Now()
+	// Measured from the heartbeat time written, which is what a takeover
+	// compares with, not from when the write returned.
+	lastWritten := time.Now()
 	for {
 		select {
 		case <-l.stop:
 			return
 		case <-ticker.C:
 		}
-		value, _ := json.Marshal(memberBackfillLock{Owner: l.owner, HeartbeatAt: time.Now().UTC()})
-		next, err := mappingStore.Update(context.WithoutCancel(ctx), memberBackfillLockKey, value, revision)
+		now := time.Now()
+		value, _ := json.Marshal(memberBackfillLock{Owner: l.owner, HeartbeatAt: now.UTC()})
+		opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), memberBackfillLockOpTimeout)
+		next, err := mappingStore.Update(opCtx, memberBackfillLockKey, value, revision)
+		cancel()
 		switch {
 		case err == nil:
-			revision, lastSuccess = next, time.Now()
+			revision, lastWritten = next, now
 			continue
 		case errors.Is(err, ErrRevisionMismatch):
 			logger.ErrorContext(ctx, "committee member backfill lock was taken by another run")
-		case time.Since(lastSuccess) < memberBackfillLockStale/2:
+		case time.Since(lastWritten) < memberBackfillLockGiveUp():
 			logger.With(errKey, err).WarnContext(ctx, "failed to refresh committee member backfill lock; retrying")
 			continue
 		default:
@@ -142,5 +162,23 @@ func (l *memberBackfillLease) Release(ctx context.Context) {
 	}
 	if _, err := mappingStore.Update(ctx, memberBackfillLockKey, value, entry.Revision); err != nil && !errors.Is(err, ErrRevisionMismatch) {
 		logger.With(errKey, err).WarnContext(ctx, "failed to release committee member backfill lock; it goes stale on its own")
+	}
+}
+
+// warnIfMemberBackfillRunning logs a warning when a live run holds a fresh
+// lock. A dry run takes no lock and reads v2 as it is, so a committee that run
+// has relaxed right now classifies its blocked members as not_blocked.
+func warnIfMemberBackfillRunning(ctx context.Context) {
+	entry, err := mappingStore.Get(ctx, memberBackfillLockKey)
+	if err != nil {
+		return
+	}
+	var current memberBackfillLock
+	if json.Unmarshal(entry.Value, &current) != nil || current.HeartbeatAt.IsZero() {
+		return
+	}
+	if age := time.Since(current.HeartbeatAt); age < memberBackfillLockStale {
+		logger.With("owner", current.Owner, "last_heartbeat_age", age.Round(time.Second).String()).
+			WarnContext(ctx, "a live committee member backfill is running; members of the committee it has relaxed are reported as not_blocked")
 	}
 }

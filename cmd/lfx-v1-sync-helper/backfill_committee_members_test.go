@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
+	sfutil "github.com/linuxfoundation/lfx-v1-sync-helper/internal/sfid"
 	committeeservice "github.com/linuxfoundation/lfx-v2-committee-service/gen/committee_service"
 	"github.com/nats-io/nats.go/jetstream"
 	"golang.org/x/time/rate"
@@ -203,14 +205,30 @@ func TestSelectAndGroupMemberCandidates(t *testing.T) {
 	}
 }
 
+// stubV1CommitteeProjects makes fetchV1CommitteeData return each committee's
+// project from projects (no row for a missing entry).
+func stubV1CommitteeProjects(t *testing.T, projects map[string]string) {
+	t.Helper()
+	orig := fetchV1CommitteeData
+	t.Cleanup(func() { fetchV1CommitteeData = orig })
+	fetchV1CommitteeData = func(_ context.Context, sfid string) (map[string]any, bool, error) {
+		project, ok := projects[sfid]
+		if !ok {
+			return nil, false, nil
+		}
+		return map[string]any{"project_name__c": project}, true, nil
+	}
+}
+
 func TestFilterMemberCommittees(t *testing.T) {
+	stubV1CommitteeProjects(t, map[string]string{"c1": "p1", "c2": "p2", "c3": "p1"})
 	committees := []*memberCommittee{
-		{sfid: "c1", uid: "u1", projectSFID: "p1"},
-		{sfid: "c2", uid: "u2", projectSFID: "p2"},
-		{sfid: "c3", uid: "u3", projectSFID: "p1"},
+		{sfid: "c1", uid: "u1"},
+		{sfid: "c2", uid: "u2"},
+		{sfid: "c3", uid: "u3"},
 	}
 	var res backfillCommitteeMembersResult
-	got := filterMemberCommittees(committees, backfillCommitteeMembersOptions{committees: []string{"c1", "u2"}, excludeProjects: []string{"p2"}}, &res)
+	got := filterMemberCommittees(t.Context(), committees, backfillCommitteeMembersOptions{committees: []string{"c1", "u2"}, excludeProjects: []string{"p2"}}, &res)
 	if len(got) != 1 || got[0].sfid != "c1" || res.committeesFiltered != 2 {
 		t.Errorf("filtered = %+v, counter %d", got, res.committeesFiltered)
 	}
@@ -741,20 +759,6 @@ func TestPrefixUpperBound(t *testing.T) {
 	for _, prefix := range []string{"", "caf\u00e9", "x\x7f"} {
 		if _, ok := prefixUpperBound(prefix); ok {
 			t.Errorf("prefixUpperBound(%q) must be undefined", prefix)
-		}
-	}
-}
-
-func TestIsBytewiseCollation(t *testing.T) {
-	for _, tt := range []struct {
-		provider, collate string
-		want              bool
-	}{
-		{"c", "C", true}, {"c", "POSIX", true}, {"c", "C.UTF-8", true}, {"c", "C.utf8", true}, {"b", "C.UTF-8", true},
-		{"c", "en_US.UTF-8", false}, {"i", "und-x-icu", false}, {"d", "C", false},
-	} {
-		if got := isBytewiseCollation(tt.provider, tt.collate); got != tt.want {
-			t.Errorf("isBytewiseCollation(%q, %q) = %v, want %v", tt.provider, tt.collate, got, tt.want)
 		}
 	}
 }
@@ -1362,5 +1366,198 @@ func (v *revisionedVoting) install(t *testing.T) {
 			}
 		}
 		return v.apply(p)
+	}
+}
+
+func TestFilterMemberCommitteesNormalizesSFIDs(t *testing.T) {
+	committee18, err := sfutil.Normalize18("a0B000000000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	project18, err := sfutil.Normalize18("a0P000000000002")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stubV1CommitteeProjects(t, map[string]string{committee18: "p-other", "a0B000000000003AAA": project18})
+	committees := []*memberCommittee{{sfid: committee18, uid: "u1"}, {sfid: "a0B000000000003AAA", uid: "u2"}}
+	// 15-char forms of an 18-char committee and project SFID match.
+	var res backfillCommitteeMembersResult
+	got := filterMemberCommittees(t.Context(), committees, backfillCommitteeMembersOptions{committees: []string{committee18[:15]}}, &res)
+	if len(got) != 1 || got[0].uid != "u1" {
+		t.Errorf("--committee with a 15-char SFID kept %+v", got)
+	}
+	res = backfillCommitteeMembersResult{}
+	got = filterMemberCommittees(t.Context(), committees, backfillCommitteeMembersOptions{excludeProjects: []string{project18[:15]}}, &res)
+	if len(got) != 1 || got[0].uid != "u1" || res.committeesFiltered != 1 {
+		t.Errorf("--exclude-project with a 15-char SFID kept %+v (filtered %d)", got, res.committeesFiltered)
+	}
+}
+
+func TestFilterMemberCommitteesLeavesOutUnknownProjectsWhenExcluding(t *testing.T) {
+	stubV1CommitteeProjects(t, map[string]string{"c2": "p2"})
+	committees := []*memberCommittee{
+		// No v1 committee row: the member row's project is not trusted.
+		{sfid: "c1", uid: "u1", projectSFID: "p-from-member"},
+		{sfid: "c2", uid: "u2", projectSFID: "p-from-member"},
+	}
+	var res backfillCommitteeMembersResult
+	got := filterMemberCommittees(t.Context(), committees, backfillCommitteeMembersOptions{excludeProjects: []string{"p-excluded"}}, &res)
+	if len(got) != 1 || got[0].uid != "u2" || res.committeesFiltered != 1 {
+		t.Errorf("kept %+v (filtered %d)", got, res.committeesFiltered)
+	}
+	// Without --exclude-project an unknown project does not filter.
+	res = backfillCommitteeMembersResult{}
+	if got := filterMemberCommittees(t.Context(), committees, backfillCommitteeMembersOptions{}, &res); len(got) != 2 {
+		t.Errorf("kept %+v", got)
+	}
+}
+
+func TestFilterMemberCommitteesReadsProjectsOnlyForIncludedCommittees(t *testing.T) {
+	// A pilot (--committee) must not fail on another committee's v1 read.
+	orig := fetchV1CommitteeData
+	t.Cleanup(func() { fetchV1CommitteeData = orig })
+	fetchV1CommitteeData = func(_ context.Context, sfid string) (map[string]any, bool, error) {
+		if sfid != "c1" {
+			return nil, false, errors.New("nats down")
+		}
+		return map[string]any{"project_name__c": "p1"}, true, nil
+	}
+	committees := []*memberCommittee{{sfid: "c1", uid: "u1"}, {sfid: "c2", uid: "u2"}}
+	var res backfillCommitteeMembersResult
+	got := filterMemberCommittees(t.Context(), committees, backfillCommitteeMembersOptions{committees: []string{"c1"}}, &res)
+	if len(got) != 1 || got[0].projectSFID != "p1" || res.errors != 0 {
+		t.Errorf("kept %+v, errors %d", got, res.errors)
+	}
+}
+
+func TestResolveMemberCommitteeProjects(t *testing.T) {
+	setupMemberBackfillTest(t)
+	fetchV1CommitteeData = func(_ context.Context, sfid string) (map[string]any, bool, error) {
+		switch sfid {
+		case "c-own":
+			return map[string]any{"project_name__c": " p-committee "}, true, nil
+		case "c-blank":
+			return map[string]any{"project_name__c": ""}, true, nil
+		case "c-deleted":
+			return nil, false, nil
+		}
+		return nil, false, errors.New("nats down")
+	}
+	committees := []*memberCommittee{
+		{sfid: "c-own", projectSFID: "p-member"},
+		{sfid: "c-blank", projectSFID: "p-member"},
+		{sfid: "c-deleted", projectSFID: "p-member"},
+		{sfid: "c-error", projectSFID: "p-member"},
+	}
+	var res backfillCommitteeMembersResult
+	resolveMemberCommitteeProjects(t.Context(), committees, &res)
+	if c := committees[0]; c.projectSFID != "p-committee" || !c.projectKnown {
+		t.Errorf("committee row project not used: %+v", c)
+	}
+	for _, c := range committees[1:] {
+		if c.projectKnown {
+			t.Errorf("%s: project must stay unknown: %+v", c.sfid, c)
+		}
+	}
+	if res.errors != 1 {
+		t.Errorf("errors = %d, want 1", res.errors)
+	}
+}
+
+func TestBackfillCommitteeMembersDryRunWritesNothing(t *testing.T) {
+	h := setupMemberBackfillTest(t)
+	memberRunObjects(t, h)
+	v2 := &fakeV2Committee{enableVoting: true}
+	v2.install(t)
+	seedSettingsHold(t, h.store, committeeSettingsHold{CommitteeUID: "other-uid", State: holdStateRelaxed, RelaxedFields: []string{holdFieldEnableVoting}})
+	h.store.mu.Lock()
+	puts, updates, creates, deletes := h.store.putCalls, h.store.updateCalls, h.store.createCalls, h.store.deleteCalls
+	h.store.mu.Unlock()
+	reEmitCommitteeMemberV1ObjectFn = func(context.Context, string, string) (string, error) {
+		t.Error("a dry run must not re-emit")
+		return "", nil
+	}
+
+	res, err := backfillCommitteeMembers(t.Context(), backfillCommitteeMembersOptions{dryRun: true, relaxSettings: true, emitRate: 1, settleTimeout: time.Second})
+	if err != nil || res.holdsPending != 1 || res.causes[memberCauseOrgMissing] != 1 {
+		t.Fatalf("res = %+v, err = %v", res, err)
+	}
+	h.store.mu.Lock()
+	defer h.store.mu.Unlock()
+	if h.store.putCalls != puts || h.store.updateCalls != updates || h.store.createCalls != creates || h.store.deleteCalls != deletes {
+		t.Errorf("a dry run wrote to the mapping store: put %d->%d update %d->%d create %d->%d delete %d->%d",
+			puts, h.store.putCalls, updates, h.store.updateCalls, creates, h.store.createCalls, deletes, h.store.deleteCalls)
+	}
+	if v2.baseWrites != 0 || v2.settingsWrites != 0 {
+		t.Errorf("a dry run wrote to v2: %+v", v2)
+	}
+}
+
+func TestBackfillCommitteeMembersLimitCountsCommitteesWithWork(t *testing.T) {
+	h := setupMemberBackfillTest(t)
+	v2 := &fakeV2Committee{enableVoting: true}
+	v2.install(t)
+	// c1 has only a blocked member, so without --relax-committee-settings it
+	// has nothing to re-emit and must not use up or count against --limit.
+	for _, c := range []string{"c1", "c2", "c3"} {
+		h.seed(t, "committee.sfid."+c, "uid-"+c)
+	}
+	memberBackfillLookupOrgFn = func(_ context.Context, sfid string) (*V1Organization, error) {
+		return &V1Organization{ID: sfid, Name: "Org", Domain: "example.org"}, nil
+	}
+	scanSubjectDataFn = func(context.Context, jetstream.JetStream, string, string, time.Duration) (map[string][]byte, error) {
+		return map[string][]byte{
+			committeeMemberObjectSubjectPrefix + "m1": memberObject(t, "m1", "c1", "k1", ""),
+			committeeMemberObjectSubjectPrefix + "m2": memberObject(t, "m2", "c2", "k2", "acct"),
+			committeeMemberObjectSubjectPrefix + "m3": memberObject(t, "m3", "c3", "k3", "acct"),
+		}, nil
+	}
+	reEmitCommitteeMemberV1ObjectFn = func(context.Context, string, string) (string, error) { return "", nil }
+	lookupCommitteeMemberMappingFn = func(context.Context, string) bool { return true }
+	opts := backfillCommitteeMembersOptions{dryRun: true, limit: 1, emitRate: 1000, settleTimeout: time.Second}
+
+	dry, err := backfillCommitteeMembers(t.Context(), opts)
+	if err != nil || dry.skippedLimit != 1 {
+		t.Fatalf("dry run: skipped_limit = %d, err = %v", dry.skippedLimit, err)
+	}
+	opts.dryRun = false
+	live, err := backfillCommitteeMembers(t.Context(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if live.skippedLimit != dry.skippedLimit || live.committeesProcessed != 1 || live.committeesSkippedBlocked != 1 || live.emitted != 1 {
+		t.Errorf("live = %+v, dry skipped_limit = %d", live, dry.skippedLimit)
+	}
+}
+
+func TestMemberBackfillLockTimingLeavesRoomForRestore(t *testing.T) {
+	// After its last heartbeat write a run notices a lost lease within the
+	// give-up time plus one heartbeat interval and one store op, then still
+	// restores the committee in progress. All of it must end before another
+	// run may take the lock over.
+	worst := memberBackfillLockGiveUp() + memberBackfillLockHeartbeat + memberBackfillLockOpTimeout + committeeRestoreTimeout
+	if worst >= memberBackfillLockStale {
+		t.Errorf("give-up %s + heartbeat %s + op timeout %s + restore %s = %s, must be under the takeover threshold %s",
+			memberBackfillLockGiveUp(), memberBackfillLockHeartbeat, memberBackfillLockOpTimeout, committeeRestoreTimeout, worst, memberBackfillLockStale)
+	}
+}
+
+func TestDryRunWarnsAboutRunningBackfill(t *testing.T) {
+	h := setupMemberBackfillTest(t)
+	h.seed(t, memberBackfillLockKey, lockJSON(t, memberBackfillLock{Owner: "live-run", HeartbeatAt: time.Now()}))
+	var buf strings.Builder
+	origLogger := logger
+	logger = slog.New(slog.NewTextHandler(&buf, nil))
+	t.Cleanup(func() { logger = origLogger })
+	warnIfMemberBackfillRunning(t.Context())
+	if !strings.Contains(buf.String(), "a live committee member backfill is running") {
+		t.Errorf("log = %q", buf.String())
+	}
+	// A released lock (zero heartbeat) is not a running backfill.
+	buf.Reset()
+	h.seed(t, memberBackfillLockKey, lockJSON(t, memberBackfillLock{Owner: "live-run"}))
+	warnIfMemberBackfillRunning(t.Context())
+	if buf.Len() != 0 {
+		t.Errorf("log = %q", buf.String())
 	}
 }

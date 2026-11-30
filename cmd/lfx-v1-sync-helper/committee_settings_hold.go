@@ -29,6 +29,9 @@ const (
 
 	// holdNoteCommitteeDeleted marks a hold whose committee was deleted from v2.
 	holdNoteCommitteeDeleted = "committee_deleted"
+	// holdNoteAbandoned marks a hold an operator released with --abandon-hold
+	// after fixing the committee's v2 settings by hand.
+	holdNoteAbandoned = "abandoned"
 
 	holdFieldEnableVoting          = "enable_voting"
 	holdFieldBusinessEmailRequired = "business_email_required"
@@ -37,6 +40,14 @@ const (
 // settingsHoldGrace keeps a restored hold active long enough to absorb indexer
 // echoes of the restore and late redeliveries of the earlier "off" events.
 var settingsHoldGrace = 10 * time.Minute
+
+// settingsHoldStaleAfter is how long a hold may stay unrestored before the
+// live guard logs a warning. A run holds each committee only for its settle
+// timeout plus the relax and restore writes, so an older hold means a run was
+// interrupted or its restore keeps failing: the live sync of the held fields
+// stays off and every later live run refuses to start until it is restored or
+// abandoned (--abandon-hold).
+var settingsHoldStaleAfter = time.Hour
 
 // committeeSettingsHold is stored as JSON at committeeSettingsHoldKey(uid).
 // Restored records are kept as an audit trail for post-run verification.
@@ -50,8 +61,6 @@ type committeeSettingsHold struct {
 	OriginalBusinessEmailRequired   bool       `json:"original_business_email_required"`
 	OriginalV1EnableVoting          *bool      `json:"original_v1_enable_voting,omitempty"`
 	OriginalV1BusinessEmailRequired *bool      `json:"original_v1_business_email_required,omitempty"`
-	BaseETag                        string     `json:"base_etag,omitempty"`
-	SettingsETag                    string     `json:"settings_etag,omitempty"`
 	RelaxedFields                   []string   `json:"relaxed_fields"`
 	State                           string     `json:"state"`
 	CreatedAt                       time.Time  `json:"created_at"`
@@ -116,8 +125,14 @@ var committeeSettingHeld = func(ctx context.Context, committeeUID, field string)
 	if err != nil {
 		return false, wrapTransientStoreErr(err)
 	}
-	if !hold.activeAt(time.Now()) {
+	now := time.Now()
+	if !hold.activeAt(now) {
 		return false, nil
+	}
+	if hold.State != holdStateRestored && !hold.CreatedAt.IsZero() && now.Sub(hold.CreatedAt) > settingsHoldStaleAfter {
+		logger.With("committee_uid", committeeUID, "committee_sfid", hold.CommitteeSFID, "state", hold.State,
+			"hold_age", now.Sub(hold.CreatedAt).Round(time.Second).String()).
+			WarnContext(ctx, "committee settings hold is still unrestored; re-run --backfill-committee-members to restore it, or fix v2 by hand and run --abandon-hold")
 	}
 	// A hold without recorded fields, or in an unknown state, holds both:
 	// failing closed only delays a sync.
