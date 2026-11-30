@@ -123,6 +123,15 @@ func handleKVPut(ctx context.Context, entry jetstream.KeyValueEntry) bool {
 		return handleProjectUpdateAtRevision(ctx, key, v1Data, entry.Revision())
 	case "platform-collaboration__c":
 		return handleCommitteeUpdate(ctx, key, v1Data)
+	case "platform-committee_audit":
+		if !cfg.CommitteeReviewSyncEnabled {
+			return false
+		}
+		if err := syncCommitteeReviewFromV1(ctx, v1Data); err != nil {
+			logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to sync v1 committee attestation")
+			return true
+		}
+		return false
 	case "platform-community__c":
 		return handleCommitteeMemberUpdate(ctx, key, v1Data)
 	case "itx-poll", "itx-poll-vote", "itx-poll-results":
@@ -230,6 +239,15 @@ func handleResourceDelete(ctx context.Context, key string, v1Data map[string]any
 		return handleProjectDelete(ctx, key, sfid, v1Principal)
 	case "platform-collaboration__c":
 		return handleCommitteeDelete(ctx, key, sfid, v1Principal)
+	case "platform-committee_audit":
+		if !cfg.CommitteeReviewSyncEnabled || v1Data == nil {
+			return false // A KV tombstone has no committee_id; WAL deletes retain the row data.
+		}
+		if err := syncCommitteeReviewDeletedFromV1(ctx, v1Data); err != nil {
+			logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to refresh committee review after v1 attestation delete")
+			return true
+		}
+		return false
 	case "platform-community__c":
 		return handleCommitteeMemberDelete(ctx, key, sfid, v1Principal)
 	case "salesforce-merged_user":

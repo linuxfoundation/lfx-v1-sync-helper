@@ -112,7 +112,8 @@ natsResources:
     compression: s2
 
   # stream_committee_events is the configuration for the JetStream stream that captures
-  # lfx.committee.*, lfx.committee_member.* and lfx.committee_settings.* indexer events.
+  # lfx.committee.*, lfx.committee_member.*, lfx.committee_settings.* indexer
+  # events and the committee-service settings old/new review event.
   # Owned here (v1-sync-helper chart) until the indexer service chart declares it.
   stream_committee_events:
     # creation is a boolean to determine if the JetStream stream should be created via the helm chart.
@@ -126,6 +127,7 @@ natsResources:
       - lfx.committee.>
       - lfx.committee_member.>
       - lfx.committee_settings.>
+      - lfx.committee-api.committee_settings.updated
     # storage is the storage type for the stream
     storage: file
     # retention is the retention policy type
@@ -433,6 +435,11 @@ walListener:
         tables:
           # platform.collaboration__c
           collaboration__c:
+            - insert
+            - update
+            - delete
+          # platform.committee_audit (review attestation, not committee_audit_log)
+          committee_audit:
             - insert
             - update
             - delete

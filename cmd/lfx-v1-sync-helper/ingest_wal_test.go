@@ -66,6 +66,24 @@ func TestWALEventGetSFID(t *testing.T) {
 			wantOK:   true,
 		},
 		{
+			name: "committee attestation uses its row id rather than committee id",
+			event: WALEvent{
+				Table: "committee_audit", Action: "INSERT",
+				Data: map[string]interface{}{"id": "review-1", "committee_id": "committee-sfid"},
+			},
+			wantSFID: "review-1",
+			wantOK:   true,
+		},
+		{
+			name: "committee attestation delete retains its row id",
+			event: WALEvent{
+				Table: "committee_audit", Action: "DELETE",
+				DataOld: map[string]interface{}{"id": "review-1", "committee_id": "committee-sfid"},
+			},
+			wantSFID: "review-1",
+			wantOK:   true,
+		},
+		{
 			name: "missing pk column returns not-ok",
 			event: WALEvent{
 				Table: "merged_user",
