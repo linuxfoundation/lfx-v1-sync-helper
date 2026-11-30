@@ -116,6 +116,16 @@ func memberObject(t *testing.T, sfid, committee, contact, account string) []byte
 	})
 }
 
+// serviceAuthored marks a member object as last written by this service
+// (cfg.Auth0ClientID "client").
+func serviceAuthored(raw []byte) []byte {
+	var data map[string]any
+	_ = json.Unmarshal(raw, &data)
+	data["lastmodifiedbyid"] = "client@clients"
+	out, _ := json.Marshal(data)
+	return out
+}
+
 func TestEvaluateMemberRow(t *testing.T) {
 	origCfg := cfg
 	cfg = &Config{Auth0ClientID: "client"}
@@ -171,16 +181,20 @@ func TestSelectAndGroupMemberCandidates(t *testing.T) {
 		obj("m7"): memberObject(t, "m7", "c2", "k7", ""),   // candidate
 		obj("m8"): memberObject(t, "m8", "c2", "k7", ""),   // duplicate of unmapped m7
 		obj("m9"): nil,
+		// Written by this service, so not re-emitted, but still a live
+		// membership that m11 would duplicate.
+		obj("m10"): serviceAuthored(memberObject(t, "m10", "c2", "k10", "")),
+		obj("m11"): memberObject(t, "m11", "c2", "k10", ""), // duplicate of the mapped m10
 	}
-	memberMappings := map[string][]byte{mapping("m2"): []byte("cu:mu"), mapping("m4"): []byte(tombstoneMarker)}
+	memberMappings := map[string][]byte{mapping("m2"): []byte("cu:mu"), mapping("m4"): []byte(tombstoneMarker), mapping("m10"): []byte("cu2:mu10")}
 	res := backfillCommitteeMembersResult{causes: map[string]int{}}
 	rows := selectMemberCandidates(t.Context(), objects, memberMappings, &res)
 	committees := groupMemberCandidates(rows, map[string]string{"c1": "uid-1", "c2": "uid-2"}, map[string]struct{}{"dead": {}}, &res)
 
-	if res.scanned != 9 || res.candidates != 6 || res.skippedMapped != 1 || res.skippedTombstoned != 1 || res.skippedEmptyValue != 1 {
+	if res.scanned != 11 || res.candidates != 7 || res.skippedMapped != 1 || res.skippedTombstoned != 1 || res.skippedEmptyValue != 1 || res.skippedV2Authored != 1 {
 		t.Errorf("unexpected counters %+v", res)
 	}
-	if res.causes[memberCauseDuplicateContact] != 2 || res.causes[memberCauseDeletedCommittee] != 1 || res.causes[memberCauseCommitteeUnmapped] != 1 {
+	if res.causes[memberCauseDuplicateContact] != 3 || res.causes[memberCauseDeletedCommittee] != 1 || res.causes[memberCauseCommitteeUnmapped] != 1 {
 		t.Errorf("unexpected causes %+v", res.causes)
 	}
 	if len(committees) != 2 || committees[0].uid != "uid-1" || len(committees[0].members) != 1 || committees[0].members[0].sfid != "m1" ||
@@ -1019,7 +1033,7 @@ func TestRestoreInvalidatesOutstandingRelaxWrite(t *testing.T) {
 		return apply(p)
 	}
 	seedSettingsHold(t, h.store, committeeSettingsHold{State: holdStateCaptured, OriginalEnableVoting: true, RelaxedFields: []string{holdFieldEnableVoting}})
-	if err := writeCommitteeSetting(t.Context(), "committee-uid", holdFieldEnableVoting, false, false); err == nil {
+	if err := writeCommitteeSetting(t.Context(), "committee-uid", holdFieldEnableVoting, false, false, nil); err == nil {
 		t.Fatal("the relax write should have timed out")
 	}
 	if err := restoreCommitteeSettings(t.Context(), "committee-uid", ""); err != nil {
@@ -1134,6 +1148,71 @@ func TestProcessMemberCommitteeRestoresOnlyItsOwnHold(t *testing.T) {
 			}
 			if hold.Owner != "run-a" || hold.State != holdStateRestored || !v2.enableVoting {
 				t.Errorf("hold = %+v, v2 = %+v", hold, v2)
+			}
+		})
+	}
+}
+
+func TestRestoreStopsWhenHoldReplacedMidRestore(t *testing.T) {
+	// Run A passes its restore's owner check, then stalls. Run B takes over
+	// the lease, restores and replaces A's hold and relaxes the committee
+	// again. A's restore must not turn the settings back on during B's import
+	// with the ETag it reads after the replacement.
+	replaceWithRunB := func(t *testing.T, h *syncTestHarness, v2 *fakeV2Committee) {
+		seedSettingsHold(t, h.store, committeeSettingsHold{
+			Owner: "run-b", State: holdStateRelaxed, OriginalEnableVoting: true, OriginalBusinessEmailRequired: true,
+			RelaxedFields: []string{holdFieldEnableVoting, holdFieldBusinessEmailRequired},
+		})
+		v2.enableVoting, v2.businessEmailRequired = false, false
+	}
+	for _, tt := range []struct {
+		name string
+		hook func(t *testing.T, h *syncTestHarness, v2 *fakeV2Committee)
+	}{
+		{name: "before the enable_voting read", hook: func(t *testing.T, h *syncTestHarness, v2 *fakeV2Committee) {
+			fetch := fetchCommitteeBase
+			fetchCommitteeBase = func(ctx context.Context, uid string) (*committeeservice.CommitteeBaseWithReadonlyAttributes, string, error) {
+				fetchCommitteeBase = fetch
+				replaceWithRunB(t, h, v2)
+				return fetch(ctx, uid)
+			}
+		}},
+		{name: "before the business_email_required read", hook: func(t *testing.T, h *syncTestHarness, v2 *fakeV2Committee) {
+			fetch := fetchCommitteeSettings
+			fetchCommitteeSettings = func(ctx context.Context, uid string) (*committeeservice.CommitteeSettingsWithReadonlyAttributes, string, error) {
+				fetchCommitteeSettings = fetch
+				replaceWithRunB(t, h, v2)
+				return fetch(ctx, uid)
+			}
+		}},
+		{name: "during a conflict retry", hook: func(t *testing.T, h *syncTestHarness, v2 *fakeV2Committee) {
+			update := updateCommitteeBaseFn
+			updateCommitteeBaseFn = func(context.Context, *committeeservice.UpdateCommitteeBasePayload) error {
+				updateCommitteeBaseFn = update
+				replaceWithRunB(t, h, v2)
+				return &committeeservice.ConflictError{Message: "revision mismatch"}
+			}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := setupMemberBackfillTest(t)
+			v2 := &fakeV2Committee{}
+			v2.install(t)
+			seedSettingsHold(t, h.store, committeeSettingsHold{
+				Owner: "run-a", State: holdStateRelaxed, OriginalEnableVoting: true, OriginalBusinessEmailRequired: true,
+				RelaxedFields: []string{holdFieldEnableVoting, holdFieldBusinessEmailRequired},
+			})
+			tt.hook(t, h, v2)
+			err := restoreCommitteeSettings(t.Context(), "committee-uid", "run-a")
+			if !errors.Is(err, errHoldOwnedByAnotherRun) {
+				t.Fatalf("err = %v, want errHoldOwnedByAnotherRun", err)
+			}
+			if v2.enableVoting || v2.businessEmailRequired {
+				t.Errorf("run B's relaxed settings were turned back on: %+v", v2)
+			}
+			hold, _, _ := getCommitteeSettingsHold(t.Context(), "committee-uid")
+			if hold.Owner != "run-b" || hold.State != holdStateRelaxed {
+				t.Errorf("run B's hold must be left alone: %+v", hold)
 			}
 		})
 	}

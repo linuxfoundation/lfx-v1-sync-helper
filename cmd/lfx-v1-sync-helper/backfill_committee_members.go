@@ -453,6 +453,23 @@ func evaluateMemberRow(ctx context.Context, key string, raw []byte) (memberRow, 
 	}, ""
 }
 
+// memberRowPair returns the sfid and committee+contact pair of a v1 member row
+// that is not soft-deleted, or an empty pair.
+func memberRowPair(raw []byte) (string, string) {
+	data, err := decodeV1CommitteeRow(raw)
+	if err != nil || v1RowIsSoftDeleted(data) {
+		return "", ""
+	}
+	sfid, _ := data["sfid"].(string)
+	committeeSFID, _ := data["collaboration_name__c"].(string)
+	contactSFID, _ := data["contact_name__c"].(string)
+	contactSFID = strings.TrimSpace(contactSFID)
+	if sfid == "" || committeeSFID == "" || contactSFID == "" {
+		return "", ""
+	}
+	return sfid, committeeSFID + ":" + contactSFID
+}
+
 // splitCommitteeMappings turns committee.sfid.* mappings into live
 // (sfid -> uid) and tombstoned sets.
 func splitCommitteeMappings(mappings map[string][]byte) (map[string]string, map[string]struct{}) {
@@ -510,6 +527,14 @@ func selectMemberCandidates(ctx context.Context, objects, memberMappings map[str
 		row, reason := evaluateMemberRow(ctx, key, raw)
 		if reason != "" {
 			res.recordSkip(reason)
+			// A row that is not re-emitted (for example one written by this
+			// service) can still be a live membership that a second row for
+			// the same contact would duplicate.
+			if sfid, pair := memberRowPair(raw); pair != "" {
+				if mapping := memberMappings[committeeMemberSFIDMappingPrefix+sfid]; len(mapping) > 0 && !isTombstonedMapping(mapping) {
+					mapped[pair] = true
+				}
+			}
 			continue
 		}
 		mapping, ok := memberMappings[committeeMemberSFIDMappingPrefix+row.sfid]
@@ -1040,8 +1065,13 @@ func restoreCommitteeSettings(ctx context.Context, committeeUID, expectedOwner s
 		holdFieldEnableVoting:          hold.OriginalEnableVoting,
 		holdFieldBusinessEmailRequired: hold.OriginalBusinessEmailRequired,
 	}
+	// Another run may take over the lease, restore this hold and relax the
+	// committee again while this restore is in flight. Each write checks,
+	// after its settings read, that the hold has not changed since it was
+	// read here, so it cannot turn a newer run's relaxed setting back on.
+	guard := holdRevisionGuard(committeeUID, revision)
 	for _, field := range hold.RelaxedFields {
-		if err := restoreCommitteeSetting(ctx, committeeUID, field, originals[field]); err != nil {
+		if err := restoreCommitteeSetting(ctx, committeeUID, field, originals[field], guard); err != nil {
 			if errors.As(err, &notFound) {
 				break // Confirmed by the read below.
 			}
@@ -1071,8 +1101,24 @@ func restoreCommitteeSettings(ctx context.Context, committeeUID, expectedOwner s
 // request that was cancelled or timed out may still commit later; it carries
 // the ETag it read, so this write, which advances the revision, makes it fail
 // instead of turning the setting off again after the hold is restored.
-func restoreCommitteeSetting(ctx context.Context, uid, field string, value bool) error {
-	return writeCommitteeSetting(ctx, uid, field, value, true)
+func restoreCommitteeSetting(ctx context.Context, uid, field string, value bool, guard func(context.Context) error) error {
+	return writeCommitteeSetting(ctx, uid, field, value, true, guard)
+}
+
+// holdRevisionGuard returns a write guard that fails with
+// errHoldOwnedByAnotherRun once the committee's hold has changed from
+// revision, meaning another run has restored or replaced it.
+func holdRevisionGuard(uid string, revision uint64) func(context.Context) error {
+	return func(ctx context.Context) error {
+		hold, current, err := getCommitteeSettingsHold(ctx, uid)
+		if err != nil {
+			return err
+		}
+		if current != revision {
+			return fmt.Errorf("%w (hold changed since it was read: owner %q, state %s)", errHoldOwnedByAnotherRun, hold.Owner, hold.State)
+		}
+		return nil
+	}
 }
 
 // errHoldNoLongerActive stops a relax write once the committee's hold has been
@@ -1082,44 +1128,33 @@ var errHoldNoLongerActive = errors.New("committee settings hold is no longer thi
 // relaxCommitteeSetting turns one setting off for this run's hold. A run that
 // stalls past the lease timeout can wake after the new lease owner has already
 // restored its hold; a plain retrying write would then turn the setting off
-// again with nothing left to restore it. So every attempt first checks that the
-// hold is still this run's and not restored, and after a successful write the
-// hold is checked again: if it was restored meanwhile, the original value is
-// written back at once.
+// again with nothing left to restore it. So every attempt checks, after its
+// settings read, that the hold is still this run's and not restored, and after
+// a successful write the hold is checked again: if it was restored meanwhile,
+// the original value is written back at once.
 func relaxCommitteeSetting(ctx context.Context, uid, field string, original bool, owner string) error {
-	var err error
-	for attempt := 0; attempt < committeeSettingMaxAttempts; attempt++ {
-		hold, _, holdErr := getCommitteeSettingsHold(ctx, uid)
-		if holdErr != nil {
-			return holdErr
+	active := func(ctx context.Context) error {
+		hold, _, err := getCommitteeSettingsHold(ctx, uid)
+		if err != nil {
+			return err
 		}
 		if hold.State == holdStateRestored || (owner != "" && hold.Owner != owner) {
 			return fmt.Errorf("%w (state %s, owner %q)", errHoldNoLongerActive, hold.State, hold.Owner)
 		}
-		switch field {
-		case holdFieldEnableVoting:
-			err = setCommitteeEnableVoting(ctx, uid, false, false)
-		case holdFieldBusinessEmailRequired:
-			err = setCommitteeBusinessEmailRequired(ctx, uid, false, false)
-		default:
-			return fmt.Errorf("unknown committee setting %q", field)
-		}
-		var conflict *committeeservice.ConflictError
-		if !errors.As(err, &conflict) {
-			break
-		}
+		return nil
 	}
-	if err != nil {
+	if err := writeCommitteeSetting(ctx, uid, field, false, false, active); err != nil {
 		return err
 	}
-	hold, _, err := getCommitteeSettingsHold(ctx, uid)
+	hold, revision, err := getCommitteeSettingsHold(ctx, uid)
 	if err != nil {
 		return err
 	}
 	if hold.State == holdStateRestored {
 		// Restored while this write was in flight. Another run's active hold
-		// (a new owner, not restored) wants the setting off, so it is left.
-		if undoErr := restoreCommitteeSetting(ctx, uid, field, original); undoErr != nil {
+		// (a new owner, not restored) wants the setting off, so it is left,
+		// including one that replaces the restored hold during the undo.
+		if undoErr := restoreCommitteeSetting(ctx, uid, field, original, holdRevisionGuard(uid, revision)); undoErr != nil {
 			return fmt.Errorf("%w; undoing the relax of %s: %w", errHoldNoLongerActive, field, undoErr)
 		}
 		return fmt.Errorf("%w (restored during the relax of %s; undone)", errHoldNoLongerActive, field)
@@ -1128,18 +1163,20 @@ func relaxCommitteeSetting(ctx context.Context, uid, field string, original bool
 }
 
 // writeCommitteeSetting sets one org-requiring setting with a fresh read and
-// its ETag, as the service principal, retrying a lost ETag race. Without force
-// it skips a write that would not change the value. Each write records the
-// v1→v2 pending marker first so the indexer echo is not sent to v1 (the hold
-// also blocks it) and removes the marker when the write fails.
-func writeCommitteeSetting(ctx context.Context, uid, field string, value, force bool) error {
+// its ETag, as the service principal, retrying a lost ETag race. A non-nil
+// guard runs after every settings read, before anything is written, and its
+// error stops the write. Without force it skips a write that would not change
+// the value. Each write records the v1→v2 pending marker first so the indexer
+// echo is not sent to v1 (the hold also blocks it) and removes the marker when
+// the write fails.
+func writeCommitteeSetting(ctx context.Context, uid, field string, value, force bool, guard func(context.Context) error) error {
 	var err error
 	for attempt := 0; attempt < committeeSettingMaxAttempts; attempt++ {
 		switch field {
 		case holdFieldEnableVoting:
-			err = setCommitteeEnableVoting(ctx, uid, value, force)
+			err = setCommitteeEnableVoting(ctx, uid, value, force, guard)
 		case holdFieldBusinessEmailRequired:
-			err = setCommitteeBusinessEmailRequired(ctx, uid, value, force)
+			err = setCommitteeBusinessEmailRequired(ctx, uid, value, force, guard)
 		default:
 			return fmt.Errorf("unknown committee setting %q", field)
 		}
@@ -1151,10 +1188,15 @@ func writeCommitteeSetting(ctx context.Context, uid, field string, value, force 
 	return err
 }
 
-func setCommitteeEnableVoting(ctx context.Context, uid string, value, force bool) error {
+func setCommitteeEnableVoting(ctx context.Context, uid string, value, force bool, guard func(context.Context) error) error {
 	base, etag, err := fetchCommitteeBase(ctx, uid)
 	if err != nil {
 		return err
+	}
+	if guard != nil {
+		if err := guard(ctx); err != nil {
+			return err
+		}
 	}
 	if base == nil {
 		return fmt.Errorf("empty committee base response for %s", uid)
@@ -1176,10 +1218,15 @@ func setCommitteeEnableVoting(ctx context.Context, uid string, value, force bool
 	return nil
 }
 
-func setCommitteeBusinessEmailRequired(ctx context.Context, uid string, value, force bool) error {
+func setCommitteeBusinessEmailRequired(ctx context.Context, uid string, value, force bool, guard func(context.Context) error) error {
 	current, etag, err := fetchCommitteeSettings(ctx, uid)
 	if err != nil {
 		return err
+	}
+	if guard != nil {
+		if err := guard(ctx); err != nil {
+			return err
+		}
 	}
 	if current.BusinessEmailRequired == value && !force {
 		return nil
