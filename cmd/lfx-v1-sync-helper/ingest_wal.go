@@ -58,7 +58,8 @@ func (w *WALEvent) IsValid() bool {
 // handful of tables that aren't Salesforce __c objects and so don't carry a
 // literal "sfid" column. Every other table defaults to "sfid".
 var walPKColumnOverrides = map[string]string{
-	"user_skills": "id",
+	"user_skills":     "id",
+	"committee_audit": "id",
 }
 
 // pkColumn returns the column GetSFID should read as the row's identity key
@@ -73,15 +74,23 @@ func (w *WALEvent) pkColumn() string {
 // walDeleteFallbackTables lists tables where handleWALDelete should build a
 // tombstone directly from a DELETE event's DataOld when no v1-objects KV
 // entry already exists for the row, instead of silently skipping the
-// delete. This matters for tables that (unlike Salesforce __c objects) are
-// not seeded by the Meltano backfill pipeline: a row that existed before the
-// table was added to the WAL filter, and is later deleted without ever
+// delete. This matters for rows missed by a Meltano seed: a row that existed
+// before the table was added to the WAL filter and is later deleted without ever
 // having triggered an INSERT/UPDATE WAL event first, would otherwise have no
 // KV entry to update, and the delete would be lost forever rather than
 // merely delayed. Relying on DataOld here requires REPLICA IDENTITY FULL on
 // the source table so the deleted row's non-PK columns are present.
 var walDeleteFallbackTables = map[string]bool{
-	"user_skills": true,
+	"user_skills":     true,
+	"committee_audit": true,
+}
+
+// walDeleteDataOldOverlayTables lists tables whose tombstones take the deleted
+// row's columns from DataOld even when a KV entry exists. A committee review
+// delete compares that row with V2, and the KV entry can be older than the row
+// the primary-reading handler already imported.
+var walDeleteDataOldOverlayTables = map[string]bool{
+	"committee_audit": true,
 }
 
 // walTimestamplessTables lists tables that never carry a "systemmodstamp" or
@@ -92,7 +101,8 @@ var walDeleteFallbackTables = map[string]bool{
 // shouldUpdateBasedOnCommitTime, so real UPDATEs after the initial INSERT
 // aren't silently dropped.
 var walTimestamplessTables = map[string]bool{
-	"user_skills": true,
+	"user_skills":     true,
+	"committee_audit": true,
 }
 
 // GetSFID extracts the row identity key from the appropriate data field based
@@ -407,6 +417,11 @@ func handleWALDelete(ctx context.Context, walEvent *WALEvent) bool {
 				return false
 			}
 		}
+		if walDeleteDataOldOverlayTables[walEvent.Table] {
+			for k, v := range walEvent.DataOld {
+				existingData[k] = v
+			}
+		}
 	}
 
 	// Update metadata fields.
@@ -574,6 +589,8 @@ func parseTimestamp(timestampStr string) (time.Time, error) {
 	formatsWithoutTZ := []string{
 		"2006-01-02T15:04:05.000000",
 		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
 	}
 
 	for _, format := range formatsWithoutTZ {

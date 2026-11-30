@@ -73,6 +73,9 @@ func okProc(_ context.Context, _ string, _ []byte) error {
 }
 
 func TestCommitteeEventsConsumerConfig(t *testing.T) {
+	origCfg := cfg
+	t.Cleanup(func() { cfg = origCfg })
+	cfg = &Config{}
 	config := committeeEventsConsumerConfig()
 	if config.Name != "v1-sync-helper-committee-events-consumer" || config.Durable != config.Name {
 		t.Fatal("existing durable consumer identity must not change")
@@ -87,6 +90,11 @@ func TestCommitteeEventsConsumerConfig(t *testing.T) {
 	if !reflect.DeepEqual(config.FilterSubjects, wantSubjects) {
 		t.Fatalf("FilterSubjects = %v, want %v", config.FilterSubjects, wantSubjects)
 	}
+	cfg = &Config{CommitteeReviewSyncEnabled: true}
+	wantSubjects = append(wantSubjects, "lfx.committee-api.committee_review.recorded")
+	if got := committeeEventsConsumerConfig().FilterSubjects; !reflect.DeepEqual(got, wantSubjects) {
+		t.Fatalf("FilterSubjects with the review bridge enabled = %v, want %v", got, wantSubjects)
+	}
 	if committeeEventsMappingRetryDelay != 70*time.Second || committeeEventsMappingRetryDelay <= committeeEventsProcessingTimeout {
 		t.Fatal("settings mapping retry must allow the full base-create deadline to finish")
 	}
@@ -96,7 +104,7 @@ func TestCommitteeEventsConsumerConfig(t *testing.T) {
 }
 
 func TestCommitteeEventsIngestHandler_ProcessingBudget(t *testing.T) {
-	for _, subject := range []string{"lfx.committee.created", "lfx.committee_member.created", "lfx.committee_settings.updated"} {
+	for _, subject := range []string{"lfx.committee.created", "lfx.committee_member.created", "lfx.committee_settings.updated", "lfx.committee-api.committee_review.recorded"} {
 		for _, timeout := range []bool{false, true} {
 			name := subject + "/slow-success"
 			if timeout {
@@ -144,6 +152,27 @@ func TestCommitteeEventsIngestHandler_ProcessingBudget(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+func TestCommitteeEventsIngestHandler_FutureReviewDelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		future := time.Now().Add(2 * time.Minute)
+		processor := func(context.Context, string, []byte) error { return &reviewNotYetDue{at: future} }
+		msg := &fakeMsg{subject: "lfx.committee-api.committee_review.recorded", data: []byte(`{}`)}
+		newCommitteeEventsIngestHandler(processor, processor, processor)(msg)
+		if msg.ackCalls != 0 || msg.nakCalls != 1 || msg.nakDelay != 2*time.Minute+time.Second {
+			t.Errorf("future review should delay one NAK until after its timestamp: ACK=%d NAK=%d delay=%s", msg.ackCalls, msg.nakCalls, msg.nakDelay)
+		}
+	})
+}
+
+func TestCommitteeEventsIngestHandler_ReviewMappingDelay(t *testing.T) {
+	processor := func(context.Context, string, []byte) error { return ErrKeyNotFound }
+	msg := &fakeMsg{subject: "lfx.committee-api.committee_review.recorded", data: []byte(`{}`)}
+	newCommitteeEventsIngestHandler(processor, processor, processor)(msg)
+	if msg.ackCalls != 0 || msg.nakCalls != 1 || msg.nakDelay != committeeEventsMappingRetryDelay {
+		t.Errorf("eligible review mapping race: ACK=%d NAK=%d delay=%s", msg.ackCalls, msg.nakCalls, msg.nakDelay)
 	}
 }
 

@@ -26,22 +26,26 @@ const (
 )
 
 func committeeEventsConsumerConfig() jetstream.ConsumerConfig {
+	subjects := []string{
+		"lfx.committee.>",
+		"lfx.committee_member.>",
+		"lfx.committee_settings.>",
+	}
+	if cfg != nil && cfg.CommitteeReviewSyncEnabled {
+		subjects = append(subjects, "lfx.committee-api.committee_review.recorded")
+	}
 	return jetstream.ConsumerConfig{
 		Name:    committeeEventsConsumerName,
 		Durable: committeeEventsConsumerName,
 		// Only deliver new messages on first creation; the durable resumes its
 		// existing checkpoint on restarts, including AckWait reconciliation.
-		DeliverPolicy: jetstream.DeliverNewPolicy,
-		AckPolicy:     jetstream.AckExplicitPolicy,
-		FilterSubjects: []string{
-			"lfx.committee.>",
-			"lfx.committee_member.>",
-			"lfx.committee_settings.>",
-		},
-		MaxDeliver:    3,
-		AckWait:       committeeEventsAckWait,
-		MaxAckPending: 100,
-		Description:   "Indexer committee/committee-member/settings event consumer for v1-sync-helper",
+		DeliverPolicy:  jetstream.DeliverNewPolicy,
+		AckPolicy:      jetstream.AckExplicitPolicy,
+		FilterSubjects: subjects,
+		MaxDeliver:     3,
+		AckWait:        committeeEventsAckWait,
+		MaxAckPending:  100,
+		Description:    "Indexer committee/committee-member/settings event consumer for v1-sync-helper",
 	}
 }
 
@@ -61,8 +65,8 @@ type committeeEventProcessor func(ctx context.Context, subject string, data []by
 
 // newCommitteeEventsIngestHandler returns a JetStream message handler for the
 // committee-events stream. committeeProc handles lfx.committee.* subjects;
-// memberProc handles lfx.committee_member.* and settingsProc handles
-// lfx.committee_settings.* subjects. On a transient error the
+// memberProc handles lfx.committee_member.* and settingsProc handles indexer
+// settings plus the committee-service old/new settings subject. On a transient error the
 // message is NAKed so JetStream redelivers up to MaxDeliver times; on success or
 // a permanent failure the message is ACKed.
 func newCommitteeEventsIngestHandler(committeeProc, memberProc, settingsProc committeeEventProcessor) func(jetstream.Msg) {
@@ -77,6 +81,8 @@ func newCommitteeEventsIngestHandler(committeeProc, memberProc, settingsProc com
 
 		var procErr error
 		switch {
+		case subject == "lfx.committee-api.committee_review.recorded":
+			procErr = settingsProc(ctx, subject, data)
 		case strings.HasPrefix(subject, "lfx.committee_settings."):
 			procErr = settingsProc(ctx, subject, data)
 		case strings.HasPrefix(subject, "lfx.committee_member."):
@@ -120,7 +126,15 @@ func newCommitteeEventsIngestHandler(committeeProc, memberProc, settingsProc com
 			eventLog.With(errKey, procErr).WarnContext(ctx, "transient processing error, NAKing committee-events message for retry")
 			// Transient failure: NAK so JetStream redelivers up to MaxDeliver times.
 			var nakErr error
-			if errors.Is(procErr, errCommitteeCreatePending) || (strings.HasPrefix(subject, "lfx.committee_settings.") && errors.Is(procErr, ErrKeyNotFound)) {
+			var future *reviewNotYetDue
+			if errors.As(procErr, &future) {
+				delay := time.Until(future.at) + time.Second
+				if delay < time.Second {
+					delay = time.Second
+				}
+				nakErr = msg.NakWithDelay(delay)
+			} else if errors.Is(procErr, errCommitteeCreatePending) ||
+				((strings.HasPrefix(subject, "lfx.committee_settings.") || subject == "lfx.committee-api.committee_review.recorded") && errors.Is(procErr, ErrKeyNotFound)) {
 				// Settings can be indexed before a v2-originated committee has been
 				// created in v1. Don't burn all three deliveries while that HTTP
 				// request is in flight (it may use the full processing deadline).

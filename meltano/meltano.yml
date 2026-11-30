@@ -21,6 +21,7 @@ plugins:
           - salesforce_b2b
       select:
         - platform-collaboration__c.*
+        - platform-committee_audit.*
         - platform-community__c.*
         - platform-organization_workspace.*
         - platform-organization_workspace_project.*
@@ -41,6 +42,8 @@ plugins:
           replication-key: lastmodifieddate
         platform-community__c:
           replication-key: systemmodstamp
+        platform-committee_audit:
+          replication-key: created_date
         platform-organization_workspace:
           replication-key: updated_at
         platform-organization_workspace_project:
