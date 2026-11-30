@@ -1004,6 +1004,38 @@ func TestBackfillCommitteeMembersClassifiesAfterResume(t *testing.T) {
 	}
 }
 
+func TestBackfillCommitteeMembersVerifiesResumedHoldBeforeRelaxingAgain(t *testing.T) {
+	// v1 enable_voting was turned off while an interrupted run held the
+	// committee. The same committee is relaxed again in this run, which
+	// replaces the hold with one that records the current v1 value, so the
+	// mismatch must be reported from the resumed hold before that happens.
+	h := setupMemberBackfillTest(t)
+	memberRunObjects(t, h)
+	v2 := &fakeV2Committee{} // still relaxed
+	v2.install(t)
+	original := true
+	seedSettingsHold(t, h.store, committeeSettingsHold{
+		CommitteeSFID: "committee-sfid", State: holdStateRelaxed, OriginalEnableVoting: true,
+		OriginalV1EnableVoting: &original, OriginalV1BusinessEmailRequired: &original, RelaxedFields: []string{holdFieldEnableVoting},
+	})
+	fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) {
+		return map[string]any{"enable_voting__c": false, "business_email_required__c": true}, true, nil
+	}
+	reEmitCommitteeMemberV1ObjectFn = func(context.Context, string, string) (string, error) { return "", nil }
+	lookupCommitteeMemberMappingFn = func(context.Context, string) bool { return true }
+	res, err := backfillCommitteeMembers(t.Context(), backfillCommitteeMembersOptions{relaxSettings: true, emitRate: 1000, settleTimeout: time.Second})
+	if err == nil || !strings.Contains(err.Error(), "do not match their recorded settings") {
+		t.Fatalf("err = %v, want a verification mismatch", err)
+	}
+	if res.holdsResumed != 1 || res.committeesRelaxed != 1 || res.verifyMismatches != 1 || res.verified != 2 {
+		t.Errorf("res = %+v", res)
+	}
+	hold, _, _ := getCommitteeSettingsHold(t.Context(), "committee-uid")
+	if hold.OriginalV1EnableVoting == nil || *hold.OriginalV1EnableVoting {
+		t.Errorf("the run should have replaced the hold with the current v1 value: %+v", hold)
+	}
+}
+
 func TestRestoreInvalidatesOutstandingRelaxWrite(t *testing.T) {
 	// A relax write that was cancelled on the client may still commit later
 	// with the ETag it read. The restore must advance the revision even when

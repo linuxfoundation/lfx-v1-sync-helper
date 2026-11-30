@@ -325,6 +325,16 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 		if ctx.Err() != nil {
 			return res, ctx.Err()
 		}
+		// Verify the resumed holds now, before any committee is processed: a
+		// committee relaxed again below replaces its hold with one that
+		// records the current v1 values, so a v1 edit made while the earlier
+		// hold was held would no longer show as a mismatch at the end of the
+		// run.
+		var resumed []string
+		for _, h := range pending {
+			resumed = append(resumed, h.CommitteeUID)
+		}
+		verifyCommitteeSettingsHolds(ctx, resumed, &res)
 	}
 
 	objects, err := scanSubjectDataFn(ctx, jsContext, kvObjectsStream, committeeMemberObjectSubject, opTimeout)
@@ -395,9 +405,8 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 		}
 	}
 
-	for _, h := range pending {
-		touched = append(touched, h.CommitteeUID)
-	}
+	// Resumed holds were verified before the loop; only this run's holds
+	// are verified here.
 	verifyCommitteeSettingsHolds(ctx, touched, &res)
 
 	logger.With(res.logFields()...).InfoContext(ctx, "committee member backfill summary")

@@ -63,7 +63,8 @@
 #   4. Dry run again: the imported members are no longer listed.
 #
 # After a live run, the summary log has verified / verify_mismatches: every
-# touched committee's v2 and v1 settings are compared with the hold. Also
+# resumed and relaxed committee's v2 and v1 settings are compared with the
+# hold (resumed holds before any committee is processed). Also
 # check the deployment logs for exhausted v2→v1 retries and member failures:
 #   kubectl --context lfx-v2-prod -n v1-sync-helper logs deploy/lfx-v1-sync-helper --since=2h \
 #     | grep -E 'failed to sync committee member|failed to update committee in v1|settings held by member backfill'
