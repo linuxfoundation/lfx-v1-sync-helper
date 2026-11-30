@@ -4,9 +4,12 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
+
+	committeeservice "github.com/linuxfoundation/lfx-v2-committee-service/gen/committee_service"
 )
 
 func TestAbandonCommitteeSettingsHolds(t *testing.T) {
@@ -88,5 +91,38 @@ func TestInitReadOnlyMappingStore(t *testing.T) {
 	}
 	if _, err := initReadOnlyMappingStore(t.Context(), &Config{V1MappingsStoreMode: "bogus"}, nil); err == nil {
 		t.Error("an invalid mode must fail")
+	}
+}
+
+func TestAbandonCommitteeSettingsHoldsStopsWhenLeaseIsLost(t *testing.T) {
+	h := setupMemberBackfillTest(t)
+	origBeat := memberBackfillLockHeartbeat
+	memberBackfillLockHeartbeat = 5 * time.Millisecond
+	t.Cleanup(func() { memberBackfillLockHeartbeat = origBeat })
+	v2 := &fakeV2Committee{enableVoting: true}
+	v2.install(t)
+	for _, uid := range []string{"first-uid", "second-uid"} {
+		seedSettingsHold(t, h.store, committeeSettingsHold{CommitteeUID: uid, State: holdStateRelaxed, RelaxedFields: []string{holdFieldEnableVoting}})
+	}
+	// Another run takes the lock while the first hold's v2 values are read.
+	installed := fetchCommitteeBase
+	fetchCommitteeBase = func(ctx context.Context, uid string) (*committeeservice.CommitteeBaseWithReadonlyAttributes, string, error) {
+		h.seed(t, memberBackfillLockKey, lockJSON(t, memberBackfillLock{Owner: "other-run", HeartbeatAt: time.Now()}))
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Error("losing the lease must cancel the abandon run")
+		}
+		return installed(ctx, uid)
+	}
+
+	err := abandonCommitteeSettingsHolds(t.Context(), []string{"first-uid", "second-uid"}, false)
+	if err == nil || !strings.Contains(err.Error(), "first-uid") || !strings.Contains(err.Error(), "second-uid") {
+		t.Fatalf("err = %v, want both holds reported as not abandoned", err)
+	}
+	for _, uid := range []string{"first-uid", "second-uid"} {
+		if hold, _, _ := getCommitteeSettingsHold(t.Context(), uid); hold.State != holdStateRelaxed {
+			t.Errorf("%s: a run that lost the lease must not abandon the hold: %+v", uid, hold)
+		}
 	}
 }

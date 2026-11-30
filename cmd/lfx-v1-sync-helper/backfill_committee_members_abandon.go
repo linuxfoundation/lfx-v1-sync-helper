@@ -19,8 +19,10 @@ import (
 // each listed committee's unrestored hold is marked restored with
 // restore_note=abandoned, without writing v2. The hold then stops guarding the
 // committee once settingsHoldGrace has passed. It takes the run lease, so no
-// live run restores a hold at the same time. A dry run only reports each hold
-// and the committee's current v2 settings.
+// live run restores a hold at the same time; losing the lease stops it before
+// its next write, since a run that took over may have replaced a hold with
+// one of its own. A dry run only reports each hold and the committee's
+// current v2 settings.
 func abandonCommitteeSettingsHolds(ctx context.Context, committeeUIDs []string, dryRun bool) error {
 	if len(committeeUIDs) == 0 {
 		return fmt.Errorf("--abandon-hold needs at least one committee UID")
@@ -31,9 +33,25 @@ func abandonCommitteeSettingsHolds(ctx context.Context, committeeUIDs []string, 
 			return err
 		}
 		defer lease.Release(context.WithoutCancel(ctx))
+		runCtx, cancelRun := context.WithCancel(ctx)
+		defer cancelRun()
+		go func() {
+			select {
+			case <-lease.Lost:
+				cancelRun()
+			case <-runCtx.Done():
+			}
+		}()
+		ctx = runCtx
 	}
 	var failed []string
-	for _, uid := range committeeUIDs {
+	for i, uid := range committeeUIDs {
+		if ctx.Err() != nil {
+			failed = append(failed, committeeUIDs[i:]...)
+			logger.With(errKey, ctx.Err(), "committee_uids", committeeUIDs[i:]).
+				ErrorContext(ctx, "stopped abandoning committee settings holds; the run lease was lost or the run was cancelled")
+			break
+		}
 		if err := abandonCommitteeSettingsHold(ctx, uid, dryRun); err != nil {
 			failed = append(failed, uid)
 			logger.With(errKey, err, "committee_uid", uid).ErrorContext(ctx, "failed to abandon committee settings hold")
@@ -67,6 +85,11 @@ func abandonCommitteeSettingsHold(ctx context.Context, committeeUID string, dryR
 	if dryRun {
 		log.InfoContext(ctx, "dry run: would abandon committee settings hold")
 		return nil
+	}
+	// The lease heartbeat gives up well before another run may take over, so
+	// a write made while ctx is live cannot touch a successor run's hold.
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("not abandoning: %w", err)
 	}
 	now := time.Now().UTC()
 	hold.State, hold.RestoredAt, hold.RestoreNote = holdStateRestored, &now, holdNoteAbandoned
