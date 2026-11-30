@@ -471,6 +471,116 @@ func TestCommitteeSettingsV1CreateEcho(t *testing.T) {
 	}
 }
 
+func TestCommitteeCreateImportsV1ReviewAfterMapping(t *testing.T) {
+	h := setupSyncTest(t, 200, `{}`)
+	cfg.CommitteeReviewSyncEnabled = true
+	h.seed(t, "project.sfid.project-sfid", "project-uid")
+	origFetch := fetchLatestV1CommitteeReview
+	fetchLatestV1CommitteeReview = func(context.Context, string) (*v1CommitteeReview, error) {
+		return &v1CommitteeReview{ID: "review-1", Username: "first-last", ReviewedAt: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)}, nil
+	}
+	t.Cleanup(func() { fetchLatestV1CommitteeReview = origFetch })
+	var puts int
+	failPut := true
+	setupSettingsClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		response := settingsResponse(true)
+		delete(response, "last_reviewed_at")
+		delete(response, "last_reviewed_by")
+		if r.Method == http.MethodGet {
+			w.Header().Set("ETag", "42")
+		} else {
+			puts++
+			if failPut {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		_ = json.NewEncoder(w).Encode(response)
+	})
+	var creates int
+	committeeClient.CreateCommitteeEndpoint = func(context.Context, any) (any, error) {
+		creates++
+		return &committeeservice.CommitteeFullWithReadonlyAttributes{UID: sptr("committee-uid")}, nil
+	}
+	committeeClient.GetCommitteeBaseEndpoint = func(context.Context, any) (any, error) {
+		return &committeeservice.GetCommitteeBaseResult{
+			CommitteeBase: &committeeservice.CommitteeBaseWithReadonlyAttributes{UID: sptr("committee-uid"), ProjectUID: sptr("project-uid"), Name: sptr("Committee"), Category: sptr("Other")},
+			Etag:          sptr("1"),
+		}, nil
+	}
+	committeeClient.UpdateCommitteeBaseEndpoint = func(context.Context, any) (any, error) {
+		return &committeeservice.CommitteeBaseWithReadonlyAttributes{UID: sptr("committee-uid")}, nil
+	}
+	v1Data := map[string]any{"sfid": "committee-sfid", "project_name__c": "project-sfid", "mailing_list__c": "Committee", "type__c": "Other"}
+	fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) { return v1Data, true, nil }
+	if !handleCommitteeUpdate(t.Context(), "platform-collaboration__c.committee-sfid", v1Data) {
+		t.Fatal("failed review import for a newly mapped committee should redeliver")
+	}
+	h.assertMapping(t, "committee.sfid.committee-sfid", "committee-uid")
+	failPut = false
+	if handleCommitteeUpdate(t.Context(), "platform-collaboration__c.committee-sfid", v1Data) {
+		t.Fatal("redelivered committee event should ACK after importing the review")
+	}
+	if creates != 1 || puts != 2 {
+		t.Fatalf("creates=%d review PUTs=%d; want one create and a retried import", creates, puts)
+	}
+	if _, err := h.store.Get(t.Context(), committeeReviewReconcileKey("committee-sfid")); !errors.Is(err, ErrKeyNotFound) {
+		t.Errorf("review reconcile obligation not cleared: %v", err)
+	}
+}
+
+type failingReviewObligationStore struct {
+	MappingStore
+	failures int
+}
+
+func (s *failingReviewObligationStore) Put(ctx context.Context, key string, value []byte) (uint64, error) {
+	if key == committeeReviewReconcileKey("committee-sfid") && s.failures > 0 {
+		s.failures--
+		return 0, errors.New("synthetic obligation write failure")
+	}
+	return s.MappingStore.Put(ctx, key, value)
+}
+
+func TestCommitteeCreateImportsV1ReviewWhenObligationWriteFails(t *testing.T) {
+	setupSyncTest(t, 200, `{}`)
+	cfg.CommitteeReviewSyncEnabled = true
+	if _, err := mappingStore.Put(t.Context(), "project.sfid.project-sfid", []byte("project-uid")); err != nil {
+		t.Fatal(err)
+	}
+	mappingStore = &failingReviewObligationStore{MappingStore: mappingStore, failures: 1}
+	origFetch := fetchLatestV1CommitteeReview
+	fetchLatestV1CommitteeReview = func(context.Context, string) (*v1CommitteeReview, error) {
+		return &v1CommitteeReview{ID: "review-1", Username: "first-last", ReviewedAt: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)}, nil
+	}
+	t.Cleanup(func() { fetchLatestV1CommitteeReview = origFetch })
+	var puts int
+	setupSettingsClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		response := settingsResponse(true)
+		delete(response, "last_reviewed_at")
+		delete(response, "last_reviewed_by")
+		if r.Method == http.MethodGet {
+			w.Header().Set("ETag", "42")
+		} else {
+			puts++
+		}
+		_ = json.NewEncoder(w).Encode(response)
+	})
+	committeeClient.CreateCommitteeEndpoint = func(context.Context, any) (any, error) {
+		return &committeeservice.CommitteeFullWithReadonlyAttributes{UID: sptr("committee-uid")}, nil
+	}
+	if handleCommitteeUpdate(t.Context(), "platform-collaboration__c.committee-sfid", map[string]any{
+		"sfid": "committee-sfid", "project_name__c": "project-sfid", "mailing_list__c": "Committee", "type__c": "Other",
+	}) {
+		t.Fatal("successful import should ACK")
+	}
+	if puts != 1 {
+		t.Fatalf("review PUTs = %d, want the create path to import without its obligation", puts)
+	}
+}
+
 func TestCommitteeSettingsUpdateDoesNotConsumeCreateMarker(t *testing.T) {
 	h := setupSyncTest(t, 200, `{}`)
 	h.seed(t, "committee.uid.committee-uid", "project-sfid:committee-sfid")

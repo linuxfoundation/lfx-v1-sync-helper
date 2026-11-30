@@ -304,6 +304,71 @@ accepts `MembersCanViewSocialListening`, then this service (the create-recovery
 snapshot query reads the new column). An older v1 API that ignores the field is
 harmless; v1 simply keeps NULL/false until it is deployed.
 
+#### Committee review attestations (opt-in)
+
+`COMMITTEE_REVIEW_SYNC_ENABLED` defaults to false. When enabled, v1
+`platform.committee_audit` rows (not `committee_audit_log`) are keyed by row
+`id` in `v1-objects`. On each row event the helper reads the complete live
+attestation set from the **v1 primary** (`created_date DESC, id DESC`). It
+verifies the configured DB connection is primary when the bridge starts and
+again on every read, including an empty result; standby reads fail closed. It
+sets v2 settings `last_reviewed_at` to its UTC RFC3339 timestamp and
+`last_reviewed_by` to its LF `username`. It does not use the v1 committee
+response's `AuditedBy` display name or no-review 1970 sentinel. Older events
+cannot replace a newer V2 review. Historical LF usernames with internal
+spaces are accepted. A same-time/different-user conflict is reported, not
+silently chosen. Inserts re-read the primary after a V2 PUT to catch a
+concurrent deletion. When the latest v1 row is deleted, the helper obtains the
+surviving predecessor from the primary (never from one tombstone), then restores it or
+clears the pair only when V2 still names the deleted row. An independent newer
+V2 review is preserved.
+
+In the other direction, only a changed old/new review pair on the committee
+service's durable `lfx.committee-api.committee_review.recorded` event can
+trigger a v1 write. An indexer snapshot from an unrelated settings update
+cannot attest. V2 `POST /committees/{uid}/review` stamps a human review from
+the verified token principal and current server time; historical v1 import/clear
+is allowed only with X-Sync
+from the exact `COMMITTEE_REVIEW_IMPORT_PRINCIPAL` M2M principal configured in
+the committee-service chart. The helper also requires event `updated_by` to
+match `last_reviewed_by` and rejects machine-authored reverse events. An
+eligible event arriving before its committee mapping uses the existing delayed
+retry instead of exhausting the three deliveries immediately. A newer V2
+review calls the existing v1
+`POST /v1/projects/{projectID}/committees/{committeeID}/committee-audit` with
+the reviewer's **active verified v1 email**. The v1 endpoint stamps its own
+current time, and the ensuing v1 event brings that time back to V2 so the two
+systems converge. The endpoint may also turn on the legacy `is_audit` flag.
+It does not accept an idempotency key: a fresh v1 read avoids ordinary retry
+duplicates, but an ambiguous POST or concurrent in-flight
+requests can still produce duplicate attestation rows. Do not enable until
+the gateway's M2M authorization and trusted `X-EMAIL`/`X-USERNAME`/`X-ACL`
+header behavior for this endpoint has been verified in the target environment.
+Confirm the v1 database session timezone for the timezone-less `created_date`
+column before interpreting it as UTC in a deployed backfill.
+If the V2 review time is ahead of the helper's clock, the domain-event consumer
+delays redelivery until after that time rather than posting repeatedly.
+
+Rollout needs `committee_audit` in the v1 `wal-listener` publication, with
+`REPLICA IDENTITY FULL` if delete fallback is required; the chart's WAL table
+filter; and regeneration of the per-environment Meltano tap catalog from the
+`created_date`-keyed selection. The chart-owned `committee_events` stream
+must also capture `lfx.committee-api.committee_review.recorded`. Before
+enabling the helper, deploy the committee-service provenance boundary and
+configure it to publish that subject. Review recording requires
+`STORAGE_MODE=postgres` or `dual-pg` with `COMMITTEE_AUDIT_ENABLED=true`, and
+the event is published only by the audit outbox dispatcher. That requires
+`COMMITTEE_AUDIT_DISPATCH_ENABLED=true`, an explicit
+`COMMITTEE_AUDIT_OUTBOX_RETENTION`, relay credentials
+(`COMMITTEE_AUDIT_TOKEN_FILE` or `COMMITTEE_AUDIT_SIGNER_KEY_FILE`), and
+`COMMITTEE_AUDIT_PRINCIPAL`/`COMMITTEE_AUDIT_AUDIENCE`. Set
+`COMMITTEE_REVIEW_IMPORT_PRINCIPAL` to this helper's identity. See the
+[committee-service configuration](https://github.com/linuxfoundation/lfx-v2-committee-service/blob/main/cmd/committee-api/README.md)
+for details. Compare existing reviews *before* enabling
+the flag, then re-emit historical `platform-committee_audit.*` KV rows (or run
+an equivalent controlled reconciliation) **after** enabling it. Events already
+ACKed while the flag was off will not replay themselves.
+
 #### Committee member role and term dates
 
 Member create and update events (including coordinated bulk adds, which publish

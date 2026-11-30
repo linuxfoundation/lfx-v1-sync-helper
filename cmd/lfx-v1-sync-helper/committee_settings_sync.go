@@ -123,11 +123,15 @@ func updateCommitteeSettingsFromV1(ctx context.Context, uid string, data map[str
 	return nil
 }
 
-// processCommitteeSettingsIndexingEvent handles the indexer's settings envelope,
-// not the differently-shaped lfx.committee-api.committee_settings.updated event.
+// processCommitteeSettingsIndexingEvent handles indexer settings snapshots for
+// scalar fields and the separately-shaped committee-service old/new event for
+// verified review writes.
 // A settings create can precede the committee create/mapping; return an error
 // on a missing mapping so JetStream retries instead of permanently losing it.
 func processCommitteeSettingsIndexingEvent(ctx context.Context, subject string, data []byte) error {
+	if subject == "lfx.committee-api.committee_review.recorded" {
+		return processCommitteeReviewEvent(ctx, data)
+	}
 	var event indexingEvent
 	if err := json.Unmarshal(data, &event); err != nil {
 		logger.With(errKey, err, "subject", subject).WarnContext(ctx, "invalid committee settings indexing event")
@@ -140,8 +144,9 @@ func processCommitteeSettingsIndexingEvent(ctx context.Context, subject string, 
 	if err := json.Unmarshal(event.Body, &body); err != nil {
 		return nil
 	}
-	if _, ok := body.Data["business_email_required"].(bool); !ok {
-		return nil // Partial/legacy or malformed event: do not infer false.
+	_, hasBusinessEmail := body.Data["business_email_required"].(bool)
+	if !hasBusinessEmail {
+		return nil // Partial/legacy event with no sync-managed fields.
 	}
 	op := markerOpUpdate
 	if event.Action == "created" {

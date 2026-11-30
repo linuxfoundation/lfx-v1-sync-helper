@@ -366,3 +366,46 @@ func TestCommitteeCurrentPayloadNormalizationAndReadErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestCommitteeCreateFromV2ImportsV1ReviewAfterMapping(t *testing.T) {
+	setupSyncTest(t, 201, `{"ID":"committee-sfid"}`)
+	recoveryTestState(t)
+	cfg.CommitteeReviewSyncEnabled = true
+	origFetch := fetchLatestV1CommitteeReview
+	fetchLatestV1CommitteeReview = func(_ context.Context, committeeSFID string) (*v1CommitteeReview, error) {
+		if committeeSFID != "committee-sfid" {
+			t.Errorf("review read for %q", committeeSFID)
+		}
+		return &v1CommitteeReview{ID: "review-1", Username: "first-last", ReviewedAt: time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)}, nil
+	}
+	t.Cleanup(func() { fetchLatestV1CommitteeReview = origFetch })
+	var puts int
+	failPut := true
+	setupSettingsClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		response := settingsResponse(true)
+		delete(response, "last_reviewed_at")
+		delete(response, "last_reviewed_by")
+		if r.Method == http.MethodGet {
+			w.Header().Set("ETag", "42")
+		} else {
+			puts++
+			if failPut {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		_ = json.NewEncoder(w).Encode(response)
+	})
+	if err := createOrRecoverCommittee(t.Context(), "committee-uid", "project-sfid", recoveryTestPayload()); err == nil {
+		t.Fatal("failed review import after mapping completion should redeliver the create event")
+	}
+	failPut = false
+	// The redelivered create event sees the reverse mapping and finishes the recorded create.
+	if err := finishRecordedCommitteeCreate(t.Context(), "committee-uid", "project-sfid", "project-sfid:committee-sfid", recoveryTestPayload().Name); err != nil {
+		t.Fatal(err)
+	}
+	if puts != 2 {
+		t.Fatalf("review PUTs = %d, want a failed import and its retry", puts)
+	}
+}

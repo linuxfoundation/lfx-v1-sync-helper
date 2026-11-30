@@ -307,15 +307,21 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 		// CreateCommittee already copied the setting. Its separate settings-created
 		// event is an echo; mark it before exposing the new reverse mapping.
 		writePendingMarker(ctx, markerV1ToV2, markerOpCreate, markerResourceCommitteeSettings, uid)
+		if err := markCommitteeReviewReconcile(ctx, sfid, uid); err != nil {
+			logger.With(errKey, err, "sfid", sfid, "uid", uid).WarnContext(ctx, "failed to record committee review reconcile obligation")
+		}
 	}
 
 	// Store the SFID mapping and reverse mapping before the writeback PATCH.
 	// This must happen first: the PATCH can trigger a v1 WAL event, and without
 	// the reverse mapping the indexer would see no committee.uid.* entry and
 	// attempt a duplicate v2 create.
+	mappingStored := existingUID != ""
 	if uid != "" {
 		if _, err := mappingStore.Put(ctx, mappingKey, []byte(uid)); err != nil {
 			logger.With(errKey, err, "sfid", sfid, "uid", uid).WarnContext(ctx, "failed to store committee mapping")
+		} else {
+			mappingStored = true
 		}
 
 		// Store reverse mapping (v2 UID -> v1 project:committee SFID).
@@ -343,6 +349,22 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 	if existingUID != "" {
 		if settingsErr := updateCommitteeSettingsFromV1(ctx, existingUID, v1Data, v1Principal); settingsErr != nil {
 			logger.With(errKey, settingsErr, "committee_uid", existingUID).ErrorContext(ctx, "failed to sync committee settings; redelivering")
+			return true
+		}
+	}
+
+	// Redelivery is safe only once the forward mapping exists; without it a
+	// retry would take the create path again.
+	if mappingStored {
+		created := existingUID == ""
+		if reviewErr := runCommitteeReviewReconcile(ctx, sfid, created); reviewErr != nil {
+			if created {
+				// The first obligation write may have failed; the retry takes the update path.
+				if err := markCommitteeReviewReconcile(ctx, sfid, uid); err != nil {
+					logger.With(errKey, err, "sfid", sfid, "uid", uid).ErrorContext(ctx, "failed to record committee review reconcile obligation")
+				}
+			}
+			logger.With(errKey, reviewErr, "sfid", sfid).ErrorContext(ctx, "failed to import v1 committee review for newly mapped committee; redelivering")
 			return true
 		}
 	}
