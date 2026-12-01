@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"strings"
 	"time"
@@ -23,7 +24,14 @@ import (
 // its next write, since a run that took over may have replaced a hold with
 // one of its own. A dry run only reports each hold and the committee's
 // current v2 settings.
-func abandonCommitteeSettingsHolds(ctx context.Context, committeeUIDs []string, dryRun bool) error {
+//
+// Unless force is set, a hold is not abandoned while v2 cannot be read or a
+// relaxed field's v2 value differs from the recorded original
+// (checkAbandonedHoldV2): once the hold's grace ends, the next v2 settings
+// event would send that "off" value to v1, dropping the requirement on both
+// sides. A dry run reports the same refusal, so it fails when the live run
+// would.
+func abandonCommitteeSettingsHolds(ctx context.Context, committeeUIDs []string, dryRun, force bool) error {
 	if len(committeeUIDs) == 0 {
 		return fmt.Errorf("--abandon-hold needs at least one committee UID")
 	}
@@ -52,7 +60,7 @@ func abandonCommitteeSettingsHolds(ctx context.Context, committeeUIDs []string, 
 				ErrorContext(ctx, "stopped abandoning committee settings holds; the run lease was lost or the run was cancelled")
 			break
 		}
-		if err := abandonCommitteeSettingsHold(ctx, uid, dryRun); err != nil {
+		if err := abandonCommitteeSettingsHold(ctx, uid, dryRun, force); err != nil {
 			failed = append(failed, uid)
 			logger.With(errKey, err, "committee_uid", uid).ErrorContext(ctx, "failed to abandon committee settings hold")
 		}
@@ -63,7 +71,26 @@ func abandonCommitteeSettingsHolds(ctx context.Context, committeeUIDs []string, 
 	return nil
 }
 
-func abandonCommitteeSettingsHold(ctx context.Context, committeeUID string, dryRun bool) error {
+// memberBackfillRunFlags are the --backfill-committee-members flags that
+// --abandon-hold would ignore; main rejects them with it.
+var memberBackfillRunFlags = []string{"relax-committee-settings", "committee", "exclude-project", "settle-timeout", "limit", "emit-rate"}
+
+// setFlagsAmong returns the names in names that were set on the command line.
+func setFlagsAmong(names []string) []string {
+	want := map[string]bool{}
+	for _, n := range names {
+		want[n] = true
+	}
+	var set []string
+	flag.Visit(func(f *flag.Flag) {
+		if want[f.Name] {
+			set = append(set, "--"+f.Name)
+		}
+	})
+	return set
+}
+
+func abandonCommitteeSettingsHold(ctx context.Context, committeeUID string, dryRun, force bool) error {
 	hold, revision, err := getCommitteeSettingsHold(ctx, committeeUID)
 	if err != nil {
 		return fmt.Errorf("reading committee settings hold: %w", err)
@@ -77,10 +104,19 @@ func abandonCommitteeSettingsHold(ctx context.Context, committeeUID string, dryR
 	}
 	// Show the current v2 values next to the recorded ones, so the operator
 	// can confirm the manual fix.
-	if enableVoting, businessEmailRequired, err := readCommitteeOrgSettings(ctx, committeeUID); err != nil {
-		log = log.With("v2_read_error", err.Error())
+	enableVoting, businessEmailRequired, readErr := readCommitteeOrgSettings(ctx, committeeUID)
+	if readErr != nil {
+		log = log.With("v2_read_error", readErr.Error())
 	} else {
 		log = log.With("v2_enable_voting", enableVoting, "v2_business_email_required", businessEmailRequired)
+	}
+	if checkErr := checkAbandonedHoldV2(hold, enableVoting, businessEmailRequired, readErr); checkErr != nil {
+		if !force {
+			log.With(errKey, checkErr).ErrorContext(ctx, "not abandoning committee settings hold: fix the committee's v2 settings first, or pass --force")
+			return fmt.Errorf("not abandoning: %w", checkErr)
+		}
+		log = log.With("forced_over", checkErr.Error())
+		log.WarnContext(ctx, "--force: abandoning committee settings hold although v2 was not confirmed fixed")
 	}
 	if dryRun {
 		log.InfoContext(ctx, "dry run: would abandon committee settings hold")
@@ -97,5 +133,26 @@ func abandonCommitteeSettingsHold(ctx context.Context, committeeUID string, dryR
 		return fmt.Errorf("marking hold abandoned: %w", err)
 	}
 	log.WarnContext(ctx, "abandoned committee settings hold without writing v2; its settings are what the operator set")
+	return nil
+}
+
+// checkAbandonedHoldV2 reports why v2 is not confirmed fixed for a hold: the
+// v2 read failed, or a relaxed field's v2 value differs from its recorded
+// original. A hold without recorded fields relaxes both, as in the guards.
+func checkAbandonedHoldV2(hold *committeeSettingsHold, enableVoting, businessEmailRequired bool, readErr error) error {
+	if readErr != nil {
+		return fmt.Errorf("cannot read the committee's v2 settings: %w", readErr)
+	}
+	relaxes := func(field string) bool { return len(hold.RelaxedFields) == 0 || hold.relaxes(field) }
+	var differing []string
+	if relaxes(holdFieldEnableVoting) && enableVoting != hold.OriginalEnableVoting {
+		differing = append(differing, fmt.Sprintf("%s (v2 %t, original %t)", holdFieldEnableVoting, enableVoting, hold.OriginalEnableVoting))
+	}
+	if relaxes(holdFieldBusinessEmailRequired) && businessEmailRequired != hold.OriginalBusinessEmailRequired {
+		differing = append(differing, fmt.Sprintf("%s (v2 %t, original %t)", holdFieldBusinessEmailRequired, businessEmailRequired, hold.OriginalBusinessEmailRequired))
+	}
+	if len(differing) > 0 {
+		return fmt.Errorf("v2 differs from the hold's original values: %s", strings.Join(differing, ", "))
+	}
 	return nil
 }

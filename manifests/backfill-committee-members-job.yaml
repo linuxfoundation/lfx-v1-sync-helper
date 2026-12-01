@@ -104,6 +104,10 @@
 #      to check the recorded and current v2 values side by side, then again
 #      without "--dry-run". The hold is marked restored
 #      (restore_note=abandoned) without writing v2; later runs start normally.
+#      Both runs refuse while v2 cannot be read or a relaxed setting in v2
+#      still differs from its original_* value: go back to step 2. Only if the
+#      committee must keep a different value on purpose, add "--force".
+#      Pass no other flag (e.g. --committee) with --abandon-hold; it is rejected.
 #   4. Check the committee's v1 values against original_v1_* in the hold.
 #
 # Abort: deleting the Job sends SIGTERM; the run stops and restores the

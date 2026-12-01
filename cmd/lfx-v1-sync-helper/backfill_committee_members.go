@@ -47,12 +47,14 @@ const (
 	committeeSettingMaxAttempts = 3
 )
 
-// Member causes. The first three are reported only and never emitted.
+// Member causes. The first three, committee_not_in_v2 and
+// settings_read_error are reported only and never emitted.
 const (
 	memberCauseDeletedCommittee  = "deleted_committee"
 	memberCauseCommitteeUnmapped = "committee_unmapped"
 	memberCauseDuplicateContact  = "duplicate_contact"
 	memberCauseCommitteeNotInV2  = "committee_not_in_v2"
+	memberCauseSettingsReadError = "settings_read_error"
 	memberCauseOrgMissing        = "org_missing"
 	memberCauseOrgNotB2BNoDomain = "org_not_b2b_no_domain"
 	memberCauseOrgLookupFailed   = "org_lookup_failed"
@@ -64,6 +66,7 @@ const (
 var memberCauseOrder = []string{
 	memberCauseOrgMissing, memberCauseOrgNotB2BNoDomain, memberCauseOrgLookupFailed, memberCauseNotBlocked, memberCauseOrgLookupError,
 	memberCauseDeletedCommittee, memberCauseCommitteeUnmapped, memberCauseDuplicateContact, memberCauseCommitteeNotInV2,
+	memberCauseSettingsReadError,
 }
 
 // memberCauseBlocked reports whether a cause needs the committee's settings relaxed.
@@ -678,14 +681,23 @@ func hasKey(set map[string]struct{}, key string) bool {
 // resolveMemberCommitteeProjects sets each committee's project from its own
 // v1 row (platform-collaboration__c project_name__c). A member row's
 // project_name__c can be blank or stale, and --exclude-project must not let a
-// committee through on it. A read error is counted in errors.
-func resolveMemberCommitteeProjects(ctx context.Context, committees []*memberCommittee, res *backfillCommitteeMembersResult) {
+// committee through on it. The project is also recorded in the committee's
+// settings hold, so it is read on every run. A read error is counted in
+// errors only when excluding is set, since only --exclude-project depends on
+// it; otherwise it is logged and the member row's project stays as the
+// hold's project_sfid.
+func resolveMemberCommitteeProjects(ctx context.Context, committees []*memberCommittee, excluding bool, res *backfillCommitteeMembersResult) {
 	for _, c := range committees {
 		data, exists, err := fetchV1CommitteeData(ctx, c.sfid)
 		if err != nil {
-			res.errors++
-			logger.With(errKey, err, "committee_uid", c.uid, "committee_sfid", c.sfid).
-				ErrorContext(ctx, "failed to read the v1 committee; its project is unknown")
+			log := logger.With(errKey, err, "committee_uid", c.uid, "committee_sfid", c.sfid)
+			if excluding {
+				res.errors++
+				log.ErrorContext(ctx, "failed to read the v1 committee; its project is unknown")
+			} else {
+				log.With("project_sfid", c.projectSFID).
+					WarnContext(ctx, "failed to read the v1 committee; keeping the member row's project, no --exclude-project depends on it")
+			}
 			continue
 		}
 		project, _ := data["project_name__c"].(string)
@@ -733,7 +745,7 @@ func filterMemberCommittees(ctx context.Context, committees []*memberCommittee, 
 		}
 		included = append(included, c)
 	}
-	resolveMemberCommitteeProjects(ctx, included, res)
+	resolveMemberCommitteeProjects(ctx, included, len(exclude) > 0, res)
 	var kept []*memberCommittee
 	for _, c := range included {
 		if len(exclude) > 0 {
@@ -789,11 +801,14 @@ func classifyMemberCommittees(ctx context.Context, committees []*memberCommittee
 				c.members[i].cause = memberCauseCommitteeNotInV2
 			}
 		} else if err != nil {
+			// Counted in errors as well as in its own cause, so the per-committee
+			// report does not read as a committee missing from v2.
 			res.errors++
 			logger.With(errKey, err, "committee_uid", c.uid, "committee_sfid", c.sfid).
 				ErrorContext(ctx, "failed to read committee settings; leaving its members unclassified")
 			for i := range c.members {
-				c.members[i].cause = memberCauseCommitteeNotInV2
+				c.members[i].cause = memberCauseSettingsReadError
+				res.causes[memberCauseSettingsReadError]++
 			}
 			continue
 		}
