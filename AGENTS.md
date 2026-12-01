@@ -552,6 +552,13 @@ Runs `syncSingleUser` for each username listed in a newline-delimited file (blan
 - **Summary log fields**: `processed`, `succeeded`, `failed`.
 - **LFXV2-1507**: this is the targeted-cohort replacement for the retired Auth0-cursor-driven "all users" backfills (`--backfill-alternate-emails` / `--backfill-profiles`, removed). Those walked the *entire* Auth0 population via a persisted `updated_at` cursor in `v1-mappings`; `--sync-users-file` instead takes an explicit username list (e.g. a wave or chunk of affected users identified ad hoc), which is both faster (skips users with nothing to sync) and avoids depending on a v1-mappings cursor across the ongoing KV→Postgres migration (LFXV2-2985). There is intentionally no equivalent full-population walk anymore — operators are expected to build the username list themselves (e.g. from a query against the affected population) and drive it through this flag.
 
+### `--sync-committee <committee_uid> [--dry-run]` (`sync_committee.go`)
+
+Performs a targeted v2→v1 sync for a single committee identified by its v2 UID, reusing the same durable `syncCommitteeCreateToV1` → `createOrRecoverCommittee` path the live `lfx.committee.created` indexer event uses. No-ops if the committee already has a non-tombstoned `committee.uid.<uid>` mapping. Useful for repairing a committee that has no v1 mapping in either direction at all — most commonly one created before the durable create/retry path existed, whose one-shot sync attempt was missed with nothing ever revisiting it (`--backfill-committees` only covers the v1-originated half of that same class of gap, by re-emitting from `v1-objects`; a v2-originated orphan has no v1 record to re-emit from, so it needs this flag instead).
+
+- **Dry-run**: fetches and logs the resolved project SFID, name and category without calling the v1 API or writing any mapping.
+- Requires full config (committee-service, v1 project-service clients), same init path as `--sync-user`.
+
 ### `--backfill-v1-mappings-to-postgres [--dry-run]` (`backfill_v1_mappings_pg.go`)
 
 One-shot copy of the entire `v1-mappings` NATS KV bucket into the Postgres `v1_mappings` table. First step of the LFXV2-2985 migration off NATS KV; runs before the online dual-write / cutover paths land.

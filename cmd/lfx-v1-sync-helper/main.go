@@ -100,7 +100,8 @@ func main() {
 	var forceBackfill = flag.Bool("force", false, "bypass the minimum-mappings safety floor (applicable with --backfill-projects and --backfill-committees)")
 	var syncUser = flag.String("sync-user", "", "sync profile and alternate emails for a single user by username, then exit")
 	var syncUsersFile = flag.String("sync-users-file", "", "sync profile and alternate emails for each username listed in a file (one per line), then exit")
-	var dryRun = flag.Bool("dry-run", false, "log changes without writing them (applicable with --backfill-*, --reconcile-committee-member-voting, --sync-user, and --sync-users-file; rejected with --apply-project-staff)")
+	var syncCommittee = flag.String("sync-committee", "", "sync a single committee from v2 to v1 by its v2 UID (repairs a committee with no committee.uid.* mapping at all), then exit")
+	var dryRun = flag.Bool("dry-run", false, "log changes without writing them (applicable with --backfill-*, --reconcile-committee-member-voting, --sync-user, --sync-users-file, and --sync-committee; rejected with --apply-project-staff)")
 	var backfillLimit = flag.Int("limit", 1000, "maximum number of records (projects or committees) to process per backfill run (applicable with --backfill-projects and --backfill-committees; 0 = unlimited)")
 	var auth0Rate = flag.Float64("auth0-rate", defaultAuth0RateLimit, "users per second to pace the --sync-users-file loop")
 
@@ -138,13 +139,13 @@ func main() {
 		dryRun:           *dryRun,
 		emitRate:         *emitRate,
 	}
-	for _, b := range []bool{*doBackfillACSProject, *doBackfillACSOrg, *doBackfillWorkspaces, *syncUser != "", *syncUsersFile != "", *doBackfillCommitteeMemberMappings, *doBackfillCommitteeMemberNames, *doReconcileCommitteeMemberVoting, *doBackfillV1MappingsToPG, *doBackfillProjects, *doBackfillFormationLeads, *doBackfillProjectClassifications, *doBackfillCommittees, staffOpts.requested()} {
+	for _, b := range []bool{*doBackfillACSProject, *doBackfillACSOrg, *doBackfillWorkspaces, *syncUser != "", *syncUsersFile != "", *syncCommittee != "", *doBackfillCommitteeMemberMappings, *doBackfillCommitteeMemberNames, *doReconcileCommitteeMemberVoting, *doBackfillV1MappingsToPG, *doBackfillProjects, *doBackfillFormationLeads, *doBackfillProjectClassifications, *doBackfillCommittees, staffOpts.requested()} {
 		if b {
 			oneShotCount++
 		}
 	}
 	if oneShotCount > 1 {
-		fmt.Fprintln(os.Stderr, "error: one-shot --backfill-*, --reconcile-*, --sync-user, and --sync-users-file modes are mutually exclusive")
+		fmt.Fprintln(os.Stderr, "error: one-shot --backfill-*, --reconcile-*, --sync-user, --sync-users-file, and --sync-committee modes are mutually exclusive")
 		os.Exit(2)
 	}
 
@@ -513,6 +514,15 @@ func main() {
 			"users_failed", result.failed,
 		).Info("batch user sync completed")
 		if result.failed > 0 {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
+	// Handle --sync-committee flag: sync a single committee from v2 to v1, then exit.
+	if *syncCommittee != "" {
+		if err := syncSingleCommittee(ctx, *syncCommittee, *dryRun); err != nil {
+			logger.With(errKey, err, "committee_uid", *syncCommittee).Error("error during single-committee sync")
 			os.Exit(1)
 		}
 		os.Exit(0)
