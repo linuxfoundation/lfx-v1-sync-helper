@@ -117,3 +117,46 @@ func TestPreservePendingFormationLead(t *testing.T) {
 		t.Errorf("pending lead preservation changed unrelated settings: settings=%+v clears=%+v", settings, clears)
 	}
 }
+
+func TestCalculatePublicStatus(t *testing.T) {
+	const parentUID = "00000000-0000-0000-0000-000000000001"
+	isPublic, isPrivate := true, false
+	publicParent := &projectservice.ProjectBase{Public: &isPublic}
+	privateParent := &projectservice.ProjectBase{Public: &isPrivate}
+
+	tests := []struct {
+		name            string
+		stage           string
+		legalEntityType string
+		checkParentUID  string
+		parent          *projectservice.ProjectBase
+		want            bool
+	}{
+		{name: "active under root is public", stage: "Active", want: true},
+		{name: "active under public parent is public", stage: "Active", checkParentUID: parentUID, parent: publicParent, want: true},
+		{name: "active under private parent is not public", stage: "Active", checkParentUID: parentUID, parent: privateParent, want: false},
+		{name: "non-active under root is not public", stage: "Formation - Exploratory", want: false},
+		{name: "other legal entity type keeps existing rule", stage: "Active", legalEntityType: "Series LLC", want: true},
+		{name: "internal allocation under root is not public", stage: "Active", legalEntityType: "Internal Allocation", want: false},
+		{name: "internal allocation under public parent is not public", stage: "Active", legalEntityType: "Internal Allocation", checkParentUID: parentUID, parent: publicParent, want: false},
+		{name: "internal allocation match ignores case and whitespace", stage: "Active", legalEntityType: " internal allocation ", want: false},
+	}
+
+	origFetch := fetchProjectBase
+	t.Cleanup(func() { fetchProjectBase = origFetch })
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fetchProjectBase = func(_ context.Context, uid string) (*projectservice.ProjectBase, string, error) {
+				if tt.parent == nil || uid != parentUID {
+					t.Fatalf("unexpected parent fetch for %q", uid)
+				}
+				return tt.parent, "1", nil
+			}
+
+			if got := calculatePublicStatus(context.Background(), tt.stage, tt.legalEntityType, tt.checkParentUID); got != tt.want {
+				t.Errorf("calculatePublicStatus() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

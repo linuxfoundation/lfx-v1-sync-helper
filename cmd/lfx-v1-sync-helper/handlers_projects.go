@@ -834,10 +834,10 @@ func mapV1DataToProjectCreatePayload(ctx context.Context, v1Data map[string]any)
 		payload.Stage = &stage
 	}
 
-	// Calculate Public status based on Stage and any non-root parent project.
+	// Calculate Public status based on legal entity type, Stage and any non-root parent project.
 	var isPublic bool
 	if payload.Stage != nil {
-		isPublic = calculatePublicStatus(ctx, *payload.Stage, checkPublicParentUID)
+		isPublic = calculatePublicStatus(ctx, *payload.Stage, stringPtrToString(payload.LegalEntityType), checkPublicParentUID)
 	}
 	payload.Public = &isPublic
 
@@ -1002,10 +1002,10 @@ func mapV1DataToProjectUpdateBasePayload(ctx context.Context, projectUID string,
 		payload.Stage = &stage
 	}
 
-	// Calculate Public status based on Stage and any non-root parent project.
+	// Calculate Public status based on legal entity type, Stage and any non-root parent project.
 	var isPublic bool
 	if payload.Stage != nil {
-		isPublic = calculatePublicStatus(ctx, *payload.Stage, checkPublicParentUID)
+		isPublic = calculatePublicStatus(ctx, *payload.Stage, stringPtrToString(payload.LegalEntityType), checkPublicParentUID)
 	}
 	payload.Public = &isPublic
 
@@ -1162,9 +1162,20 @@ func lookupOpportunityOwner(ctx context.Context, v1Data map[string]any) *project
 	return info
 }
 
-// calculatePublicStatus determines if a project should be public based on its stage and parent's public status.
-// Returns true if the stage is "Active" and the parent is either the root project (checkParentUID is empty) or is public.
-func calculatePublicStatus(ctx context.Context, stage, checkParentUID string) bool {
+// legalEntityTypeInternalAllocation is the v1 category__c value for internal-only
+// projects, which must never be public.
+const legalEntityTypeInternalAllocation = "Internal Allocation"
+
+// calculatePublicStatus determines if a project should be public based on its legal entity type, stage and
+// parent's public status. Internal Allocation projects are never public. Otherwise, returns true if the stage is
+// "Active" and the parent is either the root project (checkParentUID is empty) or is public.
+func calculatePublicStatus(ctx context.Context, stage, legalEntityType, checkParentUID string) bool {
+	// Internal Allocation projects are internal-only, regardless of stage or parent.
+	if strings.EqualFold(strings.TrimSpace(legalEntityType), legalEntityTypeInternalAllocation) {
+		logger.With("legal_entity_type", legalEntityType).DebugContext(ctx, "project is an Internal Allocation, setting public to false")
+		return false
+	}
+
 	// Only Active projects can be public.
 	if stage != "Active" {
 		logger.With("stage", stage).DebugContext(ctx, "project stage is not Active, setting public to false")
