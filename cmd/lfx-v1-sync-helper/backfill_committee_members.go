@@ -90,9 +90,11 @@ type memberRow struct {
 	sfid          string
 	committeeSFID string
 	contactSFID   string
-	accountSFID   string
-	projectSFID   string
-	cause         string
+	// email is the trimmed, lowercased contactemail__c.
+	email       string
+	accountSFID string
+	projectSFID string
+	cause       string
 }
 
 // memberCommittee groups the unmapped members of one mapped committee.
@@ -463,7 +465,8 @@ func evaluateMemberRow(ctx context.Context, key string, raw []byte) (memberRow, 
 	if sfid == "" {
 		return memberRow{}, "no_sfid"
 	}
-	if email, _ := data["contactemail__c"].(string); email == "" {
+	email, _ := data["contactemail__c"].(string)
+	if email == "" {
 		return memberRow{}, "blank_email"
 	}
 	committeeSFID, _ := data["collaboration_name__c"].(string)
@@ -478,26 +481,51 @@ func evaluateMemberRow(ctx context.Context, key string, raw []byte) (memberRow, 
 		sfid:          sfid,
 		committeeSFID: committeeSFID,
 		contactSFID:   strings.TrimSpace(contactSFID),
+		email:         normalizeMemberEmail(email),
 		accountSFID:   strings.TrimSpace(accountSFID),
 		projectSFID:   strings.TrimSpace(projectSFID),
 	}, ""
 }
 
-// memberRowPair returns the sfid and committee+contact pair of a v1 member row
-// that is not soft-deleted, or an empty pair.
-func memberRowPair(raw []byte) (string, string) {
+// normalizeMemberEmail trims and lowercases a member email for duplicate
+// detection.
+func normalizeMemberEmail(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
+}
+
+// memberContactKey and memberEmailKey identify a membership by committee and
+// contact, or by committee and normalized email. Either is empty when its
+// part is blank, and an empty key never matches.
+func memberContactKey(committeeSFID, contactSFID string) string {
+	if committeeSFID == "" || contactSFID == "" {
+		return ""
+	}
+	return committeeSFID + ":" + contactSFID
+}
+
+func memberEmailKey(committeeSFID, email string) string {
+	if committeeSFID == "" || email == "" {
+		return ""
+	}
+	return committeeSFID + ":" + email
+}
+
+// memberRowKeys returns the sfid and the committee+contact and
+// committee+email keys of a v1 member row that is not soft-deleted, or empty
+// values.
+func memberRowKeys(raw []byte) (sfid, contactKey, emailKey string) {
 	data, err := decodeV1CommitteeRow(raw)
 	if err != nil || v1RowIsSoftDeleted(data) {
-		return "", ""
+		return "", "", ""
 	}
-	sfid, _ := data["sfid"].(string)
+	sfid, _ = data["sfid"].(string)
+	if sfid == "" {
+		return "", "", ""
+	}
 	committeeSFID, _ := data["collaboration_name__c"].(string)
 	contactSFID, _ := data["contact_name__c"].(string)
-	contactSFID = strings.TrimSpace(contactSFID)
-	if sfid == "" || committeeSFID == "" || contactSFID == "" {
-		return "", ""
-	}
-	return sfid, committeeSFID + ":" + contactSFID
+	email, _ := data["contactemail__c"].(string)
+	return sfid, memberContactKey(committeeSFID, strings.TrimSpace(contactSFID)), memberEmailKey(committeeSFID, normalizeMemberEmail(email))
 }
 
 // splitCommitteeMappings turns committee.sfid.* mappings into live
@@ -544,10 +572,20 @@ func listMappingsWithPrefix(ctx context.Context, prefix string) (map[string][]by
 
 // selectMemberCandidates returns the rows with no live or tombstoned member
 // mapping. Rows that already have a live mapping are kept as committee+contact
-// pairs so a second v1 row for the same person can be reported as a duplicate.
+// and committee+email keys so a second v1 row for the same person can be
+// reported as a duplicate. committee-service allows one member per email per
+// committee (a second create is rejected with a 409), and one person can have
+// two v1 contacts with the same email on a committee.
 func selectMemberCandidates(ctx context.Context, objects, memberMappings map[string][]byte, res *backfillCommitteeMembersResult) []memberRow {
 	res.scanned = len(objects)
 	mapped := map[string]bool{}
+	markMapped := func(keys ...string) {
+		for _, key := range keys {
+			if key != "" {
+				mapped[key] = true
+			}
+		}
+	}
 	var unmapped []memberRow
 	for subject, raw := range objects {
 		if !strings.HasPrefix(subject, committeeMemberObjectSubjectPrefix) {
@@ -560,9 +598,9 @@ func selectMemberCandidates(ctx context.Context, objects, memberMappings map[str
 			// A row that is not re-emitted (for example one written by this
 			// service) can still be a live membership that a second row for
 			// the same contact would duplicate.
-			if sfid, pair := memberRowPair(raw); pair != "" {
+			if sfid, contactKey, emailKey := memberRowKeys(raw); sfid != "" {
 				if mapping := memberMappings[committeeMemberSFIDMappingPrefix+sfid]; len(mapping) > 0 && !isTombstonedMapping(mapping) {
-					mapped[pair] = true
+					markMapped(contactKey, emailKey)
 				}
 			}
 			continue
@@ -573,22 +611,24 @@ func selectMemberCandidates(ctx context.Context, objects, memberMappings map[str
 			res.skippedTombstoned++
 		case ok && len(mapping) > 0:
 			res.skippedMapped++
-			mapped[row.committeeSFID+":"+row.contactSFID] = true
+			markMapped(memberContactKey(row.committeeSFID, row.contactSFID), memberEmailKey(row.committeeSFID, row.email))
 		default:
 			unmapped = append(unmapped, row)
 		}
 	}
 	sort.Slice(unmapped, func(i, j int) bool { return unmapped[i].sfid < unmapped[j].sfid })
 
-	// A second unmapped row for the same committee and contact would be
-	// rejected as a duplicate member, so only the first one is a candidate.
+	// A second unmapped row for the same committee and contact, or the same
+	// committee and email, would be rejected as a duplicate member, so only the
+	// first one (by sfid) is a candidate.
 	var rows []memberRow
 	for _, row := range unmapped {
-		pair := row.committeeSFID + ":" + row.contactSFID
-		if row.contactSFID != "" && mapped[pair] {
+		contactKey := memberContactKey(row.committeeSFID, row.contactSFID)
+		emailKey := memberEmailKey(row.committeeSFID, row.email)
+		if (contactKey != "" && mapped[contactKey]) || (emailKey != "" && mapped[emailKey]) {
 			row.cause = memberCauseDuplicateContact
-		} else if row.contactSFID != "" {
-			mapped[pair] = true
+		} else {
+			markMapped(contactKey, emailKey)
 		}
 		rows = append(rows, row)
 	}

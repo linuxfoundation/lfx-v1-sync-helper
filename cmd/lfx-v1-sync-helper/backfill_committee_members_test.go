@@ -205,6 +205,63 @@ func TestSelectAndGroupMemberCandidates(t *testing.T) {
 	}
 }
 
+// TestSelectMemberCandidatesSameEmail covers committee-service's one member
+// per email per committee: a second row on the same committee with the same
+// email (trimmed, case-insensitive) is a duplicate even for another contact.
+func TestSelectMemberCandidatesSameEmail(t *testing.T) {
+	origCfg := cfg
+	cfg = &Config{Auth0ClientID: "client"}
+	t.Cleanup(func() { cfg = origCfg })
+	obj := func(sfid string) string { return committeeMemberObjectSubjectPrefix + sfid }
+	mapping := func(sfid string) string { return committeeMemberSFIDMappingPrefix + sfid }
+	withEmail := func(raw []byte, email string) []byte {
+		var data map[string]any
+		_ = json.Unmarshal(raw, &data)
+		data["contactemail__c"] = email
+		out, _ := json.Marshal(data)
+		return out
+	}
+	objects := map[string][]byte{
+		// Mapped; a1 has the same email on another contact.
+		obj("a0"): withEmail(memberObject(t, "a0", "c1", "k1", ""), "Person@Example.org"),
+		obj("a1"): withEmail(memberObject(t, "a1", "c1", "k2", ""), "  person@example.ORG "),
+		// Mapped but service-authored (skipped); a3 still duplicates it by email.
+		obj("a2"): serviceAuthored(withEmail(memberObject(t, "a2", "c1", "k3", ""), "svc@example.org")),
+		obj("a3"): withEmail(memberObject(t, "a3", "c1", "k4", ""), "SVC@example.org"),
+		// Two unmapped rows with the same email: b1 is a candidate, b2 a duplicate.
+		obj("b1"): withEmail(memberObject(t, "b1", "c2", "k5", ""), "dup@example.org"),
+		obj("b2"): withEmail(memberObject(t, "b2", "c2", "k6", ""), "Dup@Example.org"),
+		// The same email on another committee is not a duplicate.
+		obj("b3"): withEmail(memberObject(t, "b3", "c3", "k7", ""), "dup@example.org"),
+		// Contact-based duplicate of b1 with a different email.
+		obj("b4"): withEmail(memberObject(t, "b4", "c2", "k5", ""), "other@example.org"),
+		// Whitespace-only emails never match each other.
+		obj("b5"): withEmail(memberObject(t, "b5", "c2", "k8", ""), "  "),
+		obj("b6"): withEmail(memberObject(t, "b6", "c2", "k9", ""), " "),
+	}
+	memberMappings := map[string][]byte{mapping("a0"): []byte("cu1:mu0"), mapping("a2"): []byte("cu1:mu2")}
+	res := backfillCommitteeMembersResult{causes: map[string]int{}}
+	rows := selectMemberCandidates(t.Context(), objects, memberMappings, &res)
+
+	got := map[string]string{}
+	for _, row := range rows {
+		got[row.sfid] = row.cause
+	}
+	want := map[string]string{
+		"a1": memberCauseDuplicateContact, "a3": memberCauseDuplicateContact,
+		"b1": "", "b2": memberCauseDuplicateContact, "b3": "", "b4": memberCauseDuplicateContact,
+		"b5": "", "b6": "",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("rows = %+v, want %+v", got, want)
+	}
+	for sfid, cause := range want {
+		if c, ok := got[sfid]; !ok || c != cause {
+			t.Errorf("row %s cause = %q (present %v), want %q", sfid, c, ok, cause)
+		}
+	}
+}
+
 // stubV1CommitteeProjects makes fetchV1CommitteeData return each committee's
 // project from projects (no row for a missing entry).
 func stubV1CommitteeProjects(t *testing.T, projects map[string]string) {
