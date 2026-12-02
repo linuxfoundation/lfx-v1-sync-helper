@@ -67,7 +67,7 @@ func seedNoopMemberRecord(t *testing.T, h *syncTestHarness, record map[string]an
 	h.v1.rev[v1CommitteeMemberObjectKeyPrefix+noopRecordSFID] = 1
 }
 
-func runNoopMemberUpdate(t *testing.T, h *syncTestHarness, data map[string]any) {
+func runNoopMemberUpdate(t *testing.T, _ *syncTestHarness, data map[string]any) {
 	t.Helper()
 	if err := syncCommitteeMemberUpdateToV1(t.Context(), noopMemberUID, noopProjectSFID, noopCommitteeSFID, noopContactSFID, "", data); err != nil {
 		t.Fatalf("syncCommitteeMemberUpdateToV1: %v", err)
