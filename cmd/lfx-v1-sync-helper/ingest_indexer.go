@@ -258,7 +258,7 @@ func processCommitteeMemberIndexingEvent(ctx context.Context, subject string, da
 		}
 		logger.With("member_uid", event.ObjectID, "member_sfid", memberSFID, "committee_sfid", committeeSFID, "project_sfid", projectSFID).
 			InfoContext(ctx, "committee member updated in v2 — syncing to v1")
-		return syncCommitteeMemberUpdateToV1(ctx, event.ObjectID, projectSFID, committeeSFID, memberSFID, body.Data)
+		return syncCommitteeMemberUpdateToV1(ctx, event.ObjectID, projectSFID, committeeSFID, memberSFID, recordSFID, body.Data)
 
 	case "deleted":
 		// Suppress the indexer echo of our own v1→v2 DELETE at the
@@ -1000,7 +1000,15 @@ func completeMemberCreate(ctx context.Context, memberUID string, recorded *membe
 }
 
 // syncCommitteeMemberUpdateToV1 patches a v1 committee member to match the v2 state.
-func syncCommitteeMemberUpdateToV1(ctx context.Context, memberUID, projectSFID, committeeSFID, memberSFID string, data map[string]any) error {
+// memberSFID is the PATCH path id (the contact SFID, or the record SFID for
+// legacy reverse mappings). recordSFID is the platform-community__c record SFID
+// when the reverse mapping carries it; otherwise it is resolved from the
+// committee_member.record_sfid.<uid> companion for the no-op check.
+//
+// The PATCH is skipped when the member's current v1 record already holds every
+// field it would send (see v1CommitteeMemberPatchIsNoop). If the record cannot
+// be read, the PATCH is sent as before.
+func syncCommitteeMemberUpdateToV1(ctx context.Context, memberUID, projectSFID, committeeSFID, memberSFID, recordSFID string, data map[string]any) error {
 	log := logger.With("member_uid", memberUID, "project_sfid", projectSFID, "committee_sfid", committeeSFID, "member_sfid", memberSFID)
 
 	// Suppress the indexer echo of our own v1→v2 UPDATE. See
@@ -1014,6 +1022,10 @@ func syncCommitteeMemberUpdateToV1(ctx context.Context, memberUID, projectSFID, 
 	payload, err := mapV2MemberUpdatePayload(ctx, data)
 	if err != nil {
 		return err
+	}
+	if v1CommitteeMemberPatchIsNoop(ctx, log, memberUID, committeeSFID, memberSFID, recordSFID, payload) {
+		log.DebugContext(ctx, "v1 committee member already matches the v2 update, skipping PATCH")
+		return nil
 	}
 	if err := updateV1CommitteeMember(ctx, projectSFID, committeeSFID, memberSFID, payload); err != nil {
 		log.With(errKey, err).ErrorContext(ctx, "failed to update committee member in v1")

@@ -1,0 +1,324 @@
+// Copyright The Linux Foundation and each contributor to LFX.
+// SPDX-License-Identifier: MIT
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"net/http"
+	"testing"
+
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+const (
+	noopMemberUID     = "member-uid"
+	noopProjectSFID   = "project-sfid"
+	noopCommitteeSFID = "a0B000000000001AAA"
+	noopContactSFID   = "003000000000001AAA"
+	noopRecordSFID    = "a0C000000000001AAA"
+)
+
+// noopMemberEventData is a full committee-service member snapshot whose every
+// PATCH field matches noopMemberRecord.
+func noopMemberEventData(t *testing.T) map[string]any {
+	t.Helper()
+	return committeeServiceMemberEventData(t,
+		`"agency":"Example Agency","country":"US",`+
+			`"role":{"name":"Chair","start_date":"2026-01-01","end_date":"2027-12-31"},`+
+			`"voting":{"status":"Voting Rep","start_date":"2026-02-01","end_date":"2027-06-30"}`)
+}
+
+// noopMemberRecord is the v1-objects platform-community__c record matching
+// noopMemberEventData, using the columns project-management's PATCH writes.
+func noopMemberRecord() map[string]any {
+	return map[string]any{
+		"sfid":                  noopRecordSFID,
+		"collaboration_name__c": noopCommitteeSFID,
+		"contact_name__c":       noopContactSFID,
+		"contactemail__c":       "member@example.com",
+		"title":                 "Engineer",
+		"role__c":               "Chair",
+		"start_date__c":         "2026-01-01",
+		"end_date__c":           "2027-12-31",
+		"status__c":             "Active",
+		"appointed_by__c":       "Community",
+		"voting_status__c":      "Voting Rep",
+		"votind_start_date__c":  "2026-02-01",
+		"voting_end_date__c":    "2027-06-30",
+		"account__c":            testMemberOrgSFID,
+		"agency":                "Example Agency",
+		"country":               "US",
+	}
+}
+
+func seedNoopMemberRecord(t *testing.T, h *syncTestHarness, record map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.v1.data[v1CommitteeMemberObjectKeyPrefix+noopRecordSFID] = raw
+	h.v1.rev[v1CommitteeMemberObjectKeyPrefix+noopRecordSFID] = 1
+}
+
+func runNoopMemberUpdate(t *testing.T, h *syncTestHarness, data map[string]any) {
+	t.Helper()
+	if err := syncCommitteeMemberUpdateToV1(t.Context(), noopMemberUID, noopProjectSFID, noopCommitteeSFID, noopContactSFID, "", data); err != nil {
+		t.Fatalf("syncCommitteeMemberUpdateToV1: %v", err)
+	}
+}
+
+func assertNoopRequests(t *testing.T, h *syncTestHarness, wantPatch bool) {
+	t.Helper()
+	requests := h.recordedRequests()
+	if !wantPatch {
+		if len(requests) != 0 {
+			t.Fatalf("requests = %+v; want no v1 request", requests)
+		}
+		return
+	}
+	if len(requests) != 1 || requests[0].Method != http.MethodPatch {
+		t.Fatalf("requests = %+v; want one PATCH", requests)
+	}
+}
+
+// TestSyncCommitteeMemberUpdateToV1SkipsNoopPatch verifies that a v2 member
+// update whose PATCH fields already match the v1 record sends no request
+// (e.g. committee-service#300 re-index events), and that any real difference
+// is still PATCHed.
+func TestSyncCommitteeMemberUpdateToV1SkipsNoopPatch(t *testing.T) {
+	tests := []struct {
+		name      string
+		event     func(map[string]any)
+		record    func(map[string]any)
+		wantPatch bool
+	}{
+		{name: "all fields equal", wantPatch: false},
+		{
+			name:   "email differs only in case and whitespace",
+			record: func(r map[string]any) { r["contactemail__c"] = " Member@Example.COM " },
+		},
+		{
+			name: "same dates in other formats",
+			record: func(r map[string]any) {
+				r["start_date__c"] = "2026-01-01T00:00:00.000Z"
+				r["voting_end_date__c"] = "2027-06-30 00:00:00"
+			},
+		},
+		{
+			name:   "15-char v1 account SFID equals 18-char org ID",
+			record: func(r map[string]any) { r["account__c"] = testMemberOrgSFID[:15] },
+		},
+		{
+			name:   "legacy voting_start_date__c column",
+			record: func(r map[string]any) { delete(r, "votind_start_date__c"); r["voting_start_date__c"] = "2026-02-01" },
+		},
+		{name: "email differs", record: func(r map[string]any) { r["contactemail__c"] = "other@example.com" }, wantPatch: true},
+		{name: "job title differs", record: func(r map[string]any) { r["title"] = "Manager" }, wantPatch: true},
+		{name: "role differs", record: func(r map[string]any) { r["role__c"] = "Vice Chair" }, wantPatch: true},
+		{name: "role start date differs", record: func(r map[string]any) { r["start_date__c"] = "2025-01-01" }, wantPatch: true},
+		{name: "role end date cleared in v2", event: func(d map[string]any) { delete(d["role"].(map[string]any), "end_date") }, wantPatch: true},
+		{name: "status differs", record: func(r map[string]any) { r["status__c"] = "Inactive" }, wantPatch: true},
+		{name: "appointed_by differs", record: func(r map[string]any) { r["appointed_by__c"] = "Board" }, wantPatch: true},
+		{name: "agency differs", record: func(r map[string]any) { r["agency"] = "Other Agency" }, wantPatch: true},
+		{name: "country differs", record: func(r map[string]any) { r["country"] = "CA" }, wantPatch: true},
+		{name: "voting status differs", record: func(r map[string]any) { r["voting_status__c"] = "Observer" }, wantPatch: true},
+		{name: "voting start date differs", record: func(r map[string]any) { r["votind_start_date__c"] = nil }, wantPatch: true},
+		{name: "voting end date differs", record: func(r map[string]any) { r["voting_end_date__c"] = "2028-06-30" }, wantPatch: true},
+		{name: "org differs", record: func(r map[string]any) { r["account__c"] = "001000000000002AAA" }, wantPatch: true},
+		{name: "v1 column absent cannot be verified", record: func(r map[string]any) { delete(r, "agency") }, wantPatch: true},
+		{name: "v1 column has unexpected type", record: func(r map[string]any) { r["title"] = 42.0 }, wantPatch: true},
+		{name: "unparseable v1 date", record: func(r map[string]any) { r["end_date__c"] = "not-a-date" }, wantPatch: true},
+		{name: "record belongs to another committee", record: func(r map[string]any) { r["collaboration_name__c"] = "a0B000000000002AAA" }, wantPatch: true},
+		{name: "record belongs to another contact", record: func(r map[string]any) { r["contact_name__c"] = "003000000000002AAA" }, wantPatch: true},
+		{name: "soft-deleted v1 record", record: func(r map[string]any) { r["_sdc_deleted_at"] = "2026-01-01T00:00:00Z" }, wantPatch: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := setupSyncTest(t, http.StatusOK, `{}`)
+			h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+			record := noopMemberRecord()
+			if tt.record != nil {
+				tt.record(record)
+			}
+			seedNoopMemberRecord(t, h, record)
+			data := noopMemberEventData(t)
+			if tt.event != nil {
+				tt.event(data)
+			}
+			runNoopMemberUpdate(t, h, data)
+			assertNoopRequests(t, h, tt.wantPatch)
+		})
+	}
+}
+
+// TestSyncCommitteeMemberUpdateToV1NoopVoting covers the voting status
+// equivalences: a v2 member with no voting status (sent as v1NoVotingStatus)
+// equals a v1 "", "None", null or "Observer".
+func TestSyncCommitteeMemberUpdateToV1NoopVoting(t *testing.T) {
+	tests := []struct {
+		name      string
+		v2Voting  any
+		v1Status  any
+		wantPatch bool
+	}{
+		{"v2 empty vs v1 empty", map[string]any{"status": ""}, "", false},
+		{"v2 empty vs v1 None", map[string]any{"status": ""}, "None", false},
+		{"v2 empty vs v1 Observer", map[string]any{"status": ""}, "Observer", false},
+		{"v2 empty vs v1 null", map[string]any{"status": ""}, nil, false},
+		{"v2 None vs v1 empty", map[string]any{"status": "None"}, "", false},
+		{"v2 None vs v1 Observer", map[string]any{"status": "None"}, "Observer", false},
+		{"v2 null voting vs v1 None", nil, "None", false},
+		{"v2 Observer vs v1 observer", map[string]any{"status": "Observer"}, "observer", false},
+		{"v2 Voting Rep vs v1 Observer", map[string]any{"status": "Voting Rep"}, "Observer", true},
+		{"v2 Voting Rep vs v1 None", map[string]any{"status": "Voting Rep"}, "None", true},
+		{"v2 empty vs v1 Voting Rep", map[string]any{"status": ""}, "Voting Rep", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := setupSyncTest(t, http.StatusOK, `{}`)
+			h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+			record := noopMemberRecord()
+			record["voting_status__c"] = tt.v1Status
+			record["votind_start_date__c"] = nil
+			record["voting_end_date__c"] = ""
+			seedNoopMemberRecord(t, h, record)
+			data := noopMemberEventData(t)
+			data["voting"] = tt.v2Voting
+			runNoopMemberUpdate(t, h, data)
+			assertNoopRequests(t, h, tt.wantPatch)
+		})
+	}
+}
+
+// TestSyncCommitteeMemberUpdateToV1NoopOmittedFields verifies that fields the
+// PATCH omits are not compared, so v1 values the event does not carry never
+// force a PATCH.
+func TestSyncCommitteeMemberUpdateToV1NoopOmittedFields(t *testing.T) {
+	t.Run("absent voting and role keys", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+		record := noopMemberRecord()
+		record["voting_status__c"] = "Alternate Voting Rep"
+		record["voting_end_date__c"] = "2030-01-01"
+		record["start_date__c"] = "2020-01-01"
+		seedNoopMemberRecord(t, h, record)
+		data := noopMemberEventData(t)
+		delete(data, "voting")
+		data["role"] = "Chair" // legacy string role: no role dates sent
+		runNoopMemberUpdate(t, h, data)
+		assertNoopRequests(t, h, false)
+	})
+	t.Run("sparse event", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+		record := noopMemberRecord()
+		record["contactemail__c"] = "someone-else@example.com"
+		delete(record, "agency")
+		seedNoopMemberRecord(t, h, record)
+		runNoopMemberUpdate(t, h, map[string]any{"job_title": "Engineer"})
+		assertNoopRequests(t, h, false)
+	})
+	t.Run("empty v2 role name equals empty v1 role", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+		record := noopMemberRecord()
+		record["role__c"] = ""
+		record["start_date__c"] = nil
+		record["end_date__c"] = nil
+		seedNoopMemberRecord(t, h, record)
+		runNoopMemberUpdate(t, h, map[string]any{"role": map[string]any{"name": ""}})
+		assertNoopRequests(t, h, false)
+	})
+}
+
+// errGetKV is a v1-objects KV whose Get always fails.
+type errGetKV struct{ jetstream.KeyValue }
+
+func (errGetKV) Get(context.Context, string) (jetstream.KeyValueEntry, error) {
+	return nil, errors.New("nats: timeout")
+}
+
+// TestSyncCommitteeMemberUpdateToV1NoopFallback verifies that the update is
+// PATCHed as before whenever the v1 record cannot be read, and that a record
+// SFID from the reverse mapping is used when the companion key is absent.
+func TestSyncCommitteeMemberUpdateToV1NoopFallback(t *testing.T) {
+	t.Run("v1 record missing", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+		runNoopMemberUpdate(t, h, noopMemberEventData(t))
+		assertNoopRequests(t, h, true)
+	})
+	t.Run("v1 KV error", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+		seedNoopMemberRecord(t, h, noopMemberRecord())
+		v1KV = errGetKV{}
+		runNoopMemberUpdate(t, h, noopMemberEventData(t))
+		assertNoopRequests(t, h, true)
+	})
+	t.Run("undecodable v1 record", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+		h.v1.data[v1CommitteeMemberObjectKeyPrefix+noopRecordSFID] = []byte{0xc1}
+		runNoopMemberUpdate(t, h, noopMemberEventData(t))
+		assertNoopRequests(t, h, true)
+	})
+	t.Run("no record SFID mapping", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		seedNoopMemberRecord(t, h, noopMemberRecord())
+		runNoopMemberUpdate(t, h, noopMemberEventData(t))
+		assertNoopRequests(t, h, true)
+	})
+	t.Run("tombstoned record SFID mapping", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), string(tombstoneMarker))
+		seedNoopMemberRecord(t, h, noopMemberRecord())
+		runNoopMemberUpdate(t, h, noopMemberEventData(t))
+		assertNoopRequests(t, h, true)
+	})
+	t.Run("record SFID from legacy reverse mapping", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		seedNoopMemberRecord(t, h, noopMemberRecord())
+		// Legacy reverse mappings carry the record SFID, which is also the
+		// PATCH path id.
+		if err := syncCommitteeMemberUpdateToV1(t.Context(), noopMemberUID, noopProjectSFID, noopCommitteeSFID, noopRecordSFID, noopRecordSFID, noopMemberEventData(t)); err != nil {
+			t.Fatalf("syncCommitteeMemberUpdateToV1: %v", err)
+		}
+		assertNoopRequests(t, h, false)
+	})
+	t.Run("pending v1_to_v2 marker still suppresses the echo", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+		record := noopMemberRecord()
+		record["title"] = "Manager"
+		seedNoopMemberRecord(t, h, record)
+		writePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, noopMemberUID)
+		runNoopMemberUpdate(t, h, noopMemberEventData(t))
+		assertNoopRequests(t, h, false)
+		key := pendingMarkerKey(markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, noopMemberUID)
+		if _, err := h.store.Get(t.Context(), key); !errors.Is(err, ErrKeyNotFound) {
+			t.Errorf("echo marker not deleted: %v", err)
+		}
+	})
+}
+
+// TestCommitteeMemberPatchDiffs checks the per-field comparison directly,
+// including that an empty payload reports no differences.
+func TestCommitteeMemberPatchDiffs(t *testing.T) {
+	if diffs := committeeMemberPatchDiffs(projectServiceCommitteeMemberUpdate{}, map[string]any{}); len(diffs) != 0 {
+		t.Errorf("empty payload diffs = %v; want none", diffs)
+	}
+	record := noopMemberRecord()
+	start, end := "2026-01-01", ""
+	p := projectServiceCommitteeMemberUpdate{Title: "Manager", RoleStartDate: &start, RoleEndDate: &end}
+	got := committeeMemberPatchDiffs(p, maps.Clone(record))
+	want := []string{"Title", "RoleEndDate"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("diffs = %v; want %v", got, want)
+	}
+}

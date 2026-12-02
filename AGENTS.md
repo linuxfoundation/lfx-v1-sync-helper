@@ -187,6 +187,13 @@ Boot ordering (`main.go`): NATS + KV bucket handles → a KV-backed `mappingStor
   - The v1 PATCH/DELETE member endpoints take the contact SFID (`MemberID`) as the path id, not `ID`.
   - Members created before this change are repaired by `--reconcile-committee-member-voting`.
 
+#### Committee member no-op PATCH skip — lfx-self-serve-ops#2100
+
+- **v2 → v1** (`syncCommitteeMemberUpdateToV1`, `member_update_noop.go`): after the pending-marker consume and payload build, the member's current `platform-community__c` record is read from `v1-objects` (`getV1ObjectData`), located by the record SFID from a legacy reverse mapping or the `committee_member.record_sfid.<uid>` companion. When every field the PATCH sets already matches, the PATCH is skipped (debug log, ACK).
+- **Why:** committee-service #300 re-indexes members after a committee settings toggle, changing only `data_issues`. indexer-service republishes each as `lfx.committee_member.updated` with no origin marker, so each used to become a v1 PATCH that rewrote a None/empty voting status to `"Observer"` under the service identity. The check does not depend on any marker, and also drops other no-op PATCHes.
+- **Compared** (only fields the payload sets; v1 columns from project-management's member PATCH): `Email`↔`contactemail__c` (trimmed, case-insensitive), `OrganizationID`↔`account__c` (15/18-char `sfid.Normalize18`), `Title`↔`title`, `Role`↔`role__c` (`"None"` = empty), `RoleStartDate`/`RoleEndDate`↔`start_date__c`/`end_date__c`, `Status`↔`status__c`, `AppointedBy`↔`appointed_by__c`, `VotingStatus`↔`voting_status__c` (`normalizeVotingStatus`; the `v1NoVotingStatus` sent for an empty v2 status equals v1 `""`/`"None"`/`"Observer"`), `VotingStartDate`↔`votind_start_date__c` (v1's misspelled column; `voting_start_date__c` fallback), `VotingEndDate`↔`voting_end_date__c`, `Agency`↔`agency`, `Country`↔`country`. Strings are trimmed; dates compare by calendar date, and empty/`None`/`null` equals a null column.
+- **Fallback:** an unresolvable record SFID, a missing/soft-deleted/undecodable record, a KV error, a record that does not belong to the mapped committee and contact, or an absent/mistyped column all PATCH as before. A read failure never drops an update.
+
 #### Committee public visibility — lfx-self-serve-ops#945
 
 - **v2 → v1** (`syncCommitteeCreateToV1` / `mapV2DataToV1CommitteeUpdatePayload`): v2 `public` is sent as `PublicEnabled` and v2 `display_name` as `PublicName`. v1 project-service defaults `public_enabled` to `false` when it is omitted, so a v2-created public committee was previously stored as private in v1.
