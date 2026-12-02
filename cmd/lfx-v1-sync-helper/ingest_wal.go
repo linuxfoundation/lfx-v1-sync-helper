@@ -213,7 +213,7 @@ func handleWALUpsert(ctx context.Context, walEvent *WALEvent) bool {
 	// Reject a key the sender sized or shaped before any KV operation
 	// (lfx-self-serve-ops#1933). Permanent: retrying cannot fix the event.
 	if err := validateObjectKey(key); err != nil {
-		logger.With(errKey, err, "table", walEvent.Table, "action", walEvent.Action).WarnContext(ctx, "WAL event yields an invalid v1-objects key, skipping")
+		logger.With(errKey, err, "table_length", len(walEvent.Table), "action", walEvent.Action).WarnContext(ctx, "WAL event yields an invalid v1-objects key, skipping")
 		return false
 	}
 
@@ -368,7 +368,7 @@ func handleWALDelete(ctx context.Context, walEvent *WALEvent) bool {
 	// Reject a key the sender sized or shaped before any KV operation
 	// (lfx-self-serve-ops#1933). Permanent: retrying cannot fix the event.
 	if err := validateObjectKey(key); err != nil {
-		logger.With(errKey, err, "table", walEvent.Table, "action", walEvent.Action).WarnContext(ctx, "WAL event yields an invalid v1-objects key, skipping")
+		logger.With(errKey, err, "table_length", len(walEvent.Table), "action", walEvent.Action).WarnContext(ctx, "WAL event yields an invalid v1-objects key, skipping")
 		return false
 	}
 

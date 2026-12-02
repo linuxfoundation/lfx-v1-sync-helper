@@ -118,11 +118,11 @@ func handleKVPut(ctx context.Context, entry jetstream.KeyValueEntry) bool {
 	}
 
 	// Reference fields of the synced record types become mapping keys; skip a
-	// record whose ids are not Salesforce IDs (lfx-self-serve-ops#1933).
+	// record whose ids are not of the field's format (lfx-self-serve-ops#1933).
 	if field := invalidV1ReferenceField(prefix, v1Data); field != "" {
 		value, _ := v1Data[field].(string)
 		logger.With("key", key, "field", field, "value_length", len(value)).
-			WarnContext(ctx, "v1 record reference field is not a Salesforce ID, skipping")
+			WarnContext(ctx, "v1 record reference field is not a valid id, skipping")
 		return false
 	}
 
@@ -226,10 +226,11 @@ func handleResourceDelete(ctx context.Context, key string, v1Data map[string]any
 		logger.With("key", key).WarnContext(ctx, "cannot extract SFID from key for deletion")
 		return false
 	}
-	// The SFID becomes a mapping key for the synced record types
-	// (lfx-self-serve-ops#1933).
-	if _, synced := v1ReferenceFields[prefix]; synced && !isSalesforceID(sfid) {
-		logger.With("key", key, "sfid_length", len(sfid)).WarnContext(ctx, "v1 record key is not a Salesforce ID, skipping deletion")
+	// The record id becomes a mapping key for the synced record types
+	// (lfx-self-serve-ops#1933): a Salesforce ID for projects, a UUID (or
+	// Salesforce ID) for committees and committee members.
+	if invalidV1RecordKeyID(prefix, sfid) {
+		logger.With("key", key, "sfid_length", len(sfid)).WarnContext(ctx, "v1 record key id is not a valid record id, skipping deletion")
 		return false
 	}
 

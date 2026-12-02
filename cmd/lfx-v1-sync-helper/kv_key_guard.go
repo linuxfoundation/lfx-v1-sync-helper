@@ -264,25 +264,6 @@ func (b *boundedKeyValue) ListKeysFiltered(ctx context.Context, filters ...strin
 	return b.KeyValue.ListKeysFiltered(ctx, filters...)
 }
 
-// invalidSFIDField returns the name of the first field in fields whose value
-// in data is a non-blank string that is not exactly a 15- or 18-character
-// Salesforce ID, or "" when every present field is well formed. Blank
-// (empty or whitespace-only) and non-string values are ignored here; the
-// handlers already treat them as absent. A non-blank value with surrounding
-// whitespace is invalid, because some handlers build keys from it untrimmed.
-func invalidSFIDField(data map[string]any, fields ...string) string {
-	for _, field := range fields {
-		value, ok := data[field].(string)
-		if !ok || strings.TrimSpace(value) == "" {
-			continue
-		}
-		if !sfid.IsValid(value) {
-			return field
-		}
-	}
-	return ""
-}
-
 // invalidUIDField returns the name of the first field in data whose value is a
 // non-blank string that is not exactly a canonical UUID, or "" when every
 // present field is well formed. A blank (empty or whitespace-only) value keeps
@@ -320,27 +301,78 @@ func rejectIndexingEventIDs(ctx context.Context, subject string, event indexingE
 	return false
 }
 
+// v1RefKind is the id format a v1 reference field holds.
+type v1RefKind int
+
+const (
+	// refSFID is a 15- or 18-character Salesforce ID.
+	refSFID v1RefKind = iota
+	// refRecordID is the id of a v1 committee or committee member record.
+	// Despite the "sfid" column name these are UUIDs (README "Available
+	// Lookup Patterns"); a Salesforce ID is also accepted. Both formats are
+	// at most 36 characters of legal key characters.
+	refRecordID
+)
+
+// v1RefField is a reference field of a synced v1 record and its id format.
+type v1RefField struct {
+	name string
+	kind v1RefKind
+}
+
 // v1ReferenceFields lists, per v1-objects key prefix of a record type synced
-// to v2, the fields holding Salesforce IDs that become mapping keys.
-var v1ReferenceFields = map[string][]string{
-	"salesforce-project__c":     {"sfid", "parent_project__c", "parent_entity_relationship__c", "opportunity_owner__c"},
-	"platform-collaboration__c": {"sfid", "project_name__c", "committee_id"},
-	"platform-community__c":     {"sfid", "project_name__c", "collaboration_name__c", "contact_name__c", "account__c"},
+// to v2, the fields holding ids that become mapping keys. The "sfid" entry is
+// also the id in the record's v1-objects key.
+var v1ReferenceFields = map[string][]v1RefField{
+	"salesforce-project__c": {
+		{"sfid", refSFID}, {"parent_project__c", refSFID},
+		{"parent_entity_relationship__c", refSFID}, {"opportunity_owner__c", refSFID},
+	},
+	"platform-collaboration__c": {
+		{"sfid", refRecordID}, {"project_name__c", refSFID}, {"committee_id", refRecordID},
+	},
+	"platform-community__c": {
+		{"sfid", refRecordID}, {"project_name__c", refSFID}, {"collaboration_name__c", refRecordID},
+		{"contact_name__c", refSFID}, {"account__c", refSFID},
+	},
+}
+
+// isValidV1Ref reports whether s is exactly an id of the given kind, with no
+// surrounding whitespace.
+func isValidV1Ref(kind v1RefKind, s string) bool {
+	if kind == refRecordID {
+		return isUUID(s) || sfid.IsValid(s)
+	}
+	return sfid.IsValid(s)
 }
 
 // invalidV1ReferenceField returns the first reference field of a synced v1
-// record that is not a Salesforce ID, or "" when all are well formed or the
-// prefix is not a synced record type.
+// record whose value is not of its id format, or "" when all are well formed
+// or the prefix is not a synced record type. Blank (empty or whitespace-only)
+// and non-string values are ignored; the handlers already treat them as
+// absent. A non-blank value with surrounding whitespace is invalid, because
+// some handlers build keys from it untrimmed.
 func invalidV1ReferenceField(prefix string, v1Data map[string]any) string {
-	fields, ok := v1ReferenceFields[prefix]
-	if !ok {
-		return ""
+	for _, field := range v1ReferenceFields[prefix] {
+		value, ok := v1Data[field.name].(string)
+		if !ok || strings.TrimSpace(value) == "" {
+			continue
+		}
+		if !isValidV1Ref(field.kind, value) {
+			return field.name
+		}
 	}
-	return invalidSFIDField(v1Data, fields...)
+	return ""
 }
 
-// isSalesforceID reports whether s is a 15- or 18-character Salesforce ID. It
-// exists for files where a local variable named sfid shadows the package.
-func isSalesforceID(s string) bool {
-	return sfid.IsValid(s)
+// invalidV1RecordKeyID reports whether id, taken from the v1-objects key of a
+// record with the given prefix, is not of that record type's "sfid" format.
+// It returns false for prefixes that are not synced record types.
+func invalidV1RecordKeyID(prefix, id string) bool {
+	for _, field := range v1ReferenceFields[prefix] {
+		if field.name == "sfid" {
+			return !isValidV1Ref(field.kind, id)
+		}
+	}
+	return false
 }

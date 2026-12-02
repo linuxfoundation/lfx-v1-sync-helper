@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -397,6 +399,7 @@ func TestKVMessageHandlerAcksInvalidSubjectKey(t *testing.T) {
 
 func TestInvalidV1ReferenceField(t *testing.T) {
 	const sf = "a0a000000000001AAA"
+	const uid = "123e4567-e89b-12d3-a456-426614174003"
 	for _, tt := range []struct {
 		prefix string
 		field  string
@@ -414,16 +417,42 @@ func TestInvalidV1ReferenceField(t *testing.T) {
 		{"platform-community__c", "contact_name__c"},
 		{"platform-community__c", "account__c"},
 	} {
-		data := map[string]any{}
+		kinds := map[string]v1RefKind{}
 		for _, f := range v1ReferenceFields[tt.prefix] {
-			data[f] = sf
+			kinds[f.name] = f.kind
 		}
-		if got := invalidV1ReferenceField(tt.prefix, data); got != "" {
-			t.Fatalf("%s: well-formed record rejected on %q", tt.prefix, got)
+		kind, ok := kinds[tt.field]
+		if !ok {
+			t.Fatalf("%s: %s is not a reference field", tt.prefix, tt.field)
 		}
-		data[tt.field] = hugeKeyPart
-		if got := invalidV1ReferenceField(tt.prefix, data); got != tt.field {
-			t.Errorf("%s %s: invalidV1ReferenceField = %q, want %q", tt.prefix, tt.field, got, tt.field)
+		valid := []string{sf}
+		if kind == refRecordID {
+			// Committee and member record ids are UUIDs in v1.
+			valid = append(valid, uid, strings.ToUpper(uid))
+		}
+		for _, good := range valid {
+			data := map[string]any{}
+			for name := range kinds {
+				data[name] = sf
+			}
+			data[tt.field] = good
+			if got := invalidV1ReferenceField(tt.prefix, data); got != "" {
+				t.Fatalf("%s %s=%q: well-formed record rejected on %q", tt.prefix, tt.field, good, got)
+			}
+		}
+		data := map[string]any{}
+		for name := range kinds {
+			data[name] = sf
+		}
+		bad := []string{hugeKeyPart, "not an id"}
+		if kind == refSFID {
+			bad = append(bad, uid)
+		}
+		for _, b := range bad {
+			data[tt.field] = b
+			if got := invalidV1ReferenceField(tt.prefix, data); got != tt.field {
+				t.Errorf("%s %s=%.40q: invalidV1ReferenceField = %q, want %q", tt.prefix, tt.field, b, got, tt.field)
+			}
 		}
 		for _, blank := range []string{"", "  ", "\t"} {
 			data[tt.field] = blank
@@ -431,13 +460,14 @@ func TestInvalidV1ReferenceField(t *testing.T) {
 				t.Errorf("%s %s: blank value %q rejected", tt.prefix, tt.field, blank)
 			}
 		}
-		for _, padded := range []string{" " + sf, sf + " ", "\t" + sf + "\n"} {
-			data[tt.field] = padded
-			if got := invalidV1ReferenceField(tt.prefix, data); got != tt.field {
-				t.Errorf("%s %s: padded value %q: invalidV1ReferenceField = %q, want %q", tt.prefix, tt.field, padded, got, tt.field)
+		for _, good := range valid {
+			for _, padded := range []string{" " + good, good + " ", "\t" + good + "\n"} {
+				data[tt.field] = padded
+				if got := invalidV1ReferenceField(tt.prefix, data); got != tt.field {
+					t.Errorf("%s %s: padded value %q: invalidV1ReferenceField = %q, want %q", tt.prefix, tt.field, padded, got, tt.field)
+				}
 			}
 		}
-		data[tt.field] = sf
 	}
 	// Unsynced record types are not shape-checked here (the key guard still
 	// bounds them).
@@ -446,12 +476,65 @@ func TestInvalidV1ReferenceField(t *testing.T) {
 	}
 }
 
-func TestHandleKVPutSkipsInvalidReferenceField(t *testing.T) {
-	const project = "a0a000000000001AAA"
+func TestInvalidV1RecordKeyID(t *testing.T) {
+	const sf = "a0a000000000001AAA"
+	const uid = "123e4567-e89b-12d3-a456-426614174003"
+	for _, tt := range []struct {
+		prefix, id string
+		invalid    bool
+	}{
+		{"salesforce-project__c", sf, false},
+		{"salesforce-project__c", uid, true},
+		{"platform-collaboration__c", uid, false},
+		{"platform-collaboration__c", sf, false},
+		{"platform-collaboration__c", "not-an-id", true},
+		{"platform-collaboration__c", hugeKeyPart, true},
+		{"platform-community__c", uid, false},
+		{"platform-community__c", sf, false},
+		{"platform-community__c", " " + uid, true},
+		{"salesforce_b2b-Account", "anything", false},
+	} {
+		if got := invalidV1RecordKeyID(tt.prefix, tt.id); got != tt.invalid {
+			t.Errorf("invalidV1RecordKeyID(%q, %.40q) = %v, want %v", tt.prefix, tt.id, got, tt.invalid)
+		}
+	}
+}
+
+// keyRecordingStore records the keys passed to Get, to show that a handler
+// was reached.
+type keyRecordingStore struct {
+	*fakeMappingStore
+	mu   sync.Mutex
+	gets []string
+}
+
+func (s *keyRecordingStore) Get(ctx context.Context, key string) (MappingEntry, error) {
+	s.mu.Lock()
+	s.gets = append(s.gets, key)
+	s.mu.Unlock()
+	return s.fakeMappingStore.Get(ctx, key)
+}
+
+func (s *keyRecordingStore) got(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Contains(s.gets, key)
+}
+
+func setupKeyRecordingStore(t *testing.T) *keyRecordingStore {
+	t.Helper()
+	fake := setupPendingMarkerTest(t)
+	rec := &keyRecordingStore{fakeMappingStore: fake}
+	mappingStore = rec
 	origCfg := cfg
 	cfg = &Config{}
 	t.Cleanup(func() { cfg = origCfg })
-	store := setupPendingMarkerTest(t)
+	return rec
+}
+
+func TestHandleKVPutSkipsInvalidReferenceField(t *testing.T) {
+	const project = "a0a000000000001AAA"
+	store := setupKeyRecordingStore(t)
 	value, err := json.Marshal(map[string]any{"sfid": project, "name": "P", "slug__c": "p", "parent_project__c": hugeKeyPart})
 	if err != nil {
 		t.Fatal(err)
@@ -464,13 +547,73 @@ func TestHandleKVPutSkipsInvalidReferenceField(t *testing.T) {
 	}
 }
 
-func TestHandleResourceDeleteSkipsInvalidSFID(t *testing.T) {
-	store := setupPendingMarkerTest(t)
-	if handleResourceDelete(t.Context(), "platform-collaboration__c.not-an-sfid", nil) {
-		t.Fatal("handleResourceDelete asked for a retry, want permanent skip")
+// v1 committees and committee members store UUIDs in their "sfid" columns;
+// their records must reach the handlers (lfx-self-serve-ops#1933 review).
+func TestHandleKVPutAcceptsUUIDCommitteeAndMemberRecords(t *testing.T) {
+	const (
+		project   = "a0a000000000001AAA"
+		contact   = "0030000000000AAAAA"
+		committee = "123e4567-e89b-12d3-a456-426614174003"
+		parent    = "123e4567-e89b-12d3-a456-426614174004"
+		member    = "123e4567-e89b-12d3-a456-426614174005"
+	)
+	for _, tt := range []struct {
+		key     string
+		data    map[string]any
+		wantGet string
+	}{
+		{
+			key:     "platform-collaboration__c." + committee,
+			data:    map[string]any{"sfid": committee, "project_name__c": project, "committee_id": parent, "mailing_list__c": "Committee"},
+			wantGet: "committee.sfid." + committee,
+		},
+		{
+			key: "platform-community__c." + member,
+			data: map[string]any{"sfid": member, "project_name__c": project, "collaboration_name__c": committee,
+				"contact_name__c": contact, "contactemail__c": "member@example.org"},
+			wantGet: "committee.sfid." + committee,
+		},
+	} {
+		store := setupKeyRecordingStore(t)
+		value, err := json.Marshal(tt.data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		handleKVPut(t.Context(), &fakeKVEntry{key: tt.key, value: value})
+		if !store.got(tt.wantGet) {
+			t.Errorf("%s: handler not reached, mapping gets = %v", tt.key, store.gets)
+		}
 	}
-	if calls := store.getCalls + store.putCalls + store.createCalls + store.updateCalls + store.deleteCalls; calls != 0 {
-		t.Fatalf("mapping store called %d times", calls)
+}
+
+func TestHandleResourceDeleteAcceptsUUIDCommitteeAndMemberKeys(t *testing.T) {
+	const id = "123e4567-e89b-12d3-a456-426614174003"
+	for _, tt := range []struct{ key, wantGet string }{
+		{"platform-collaboration__c." + id, "committee.sfid." + id},
+		{"platform-community__c." + id, "committee_member.sfid." + id},
+	} {
+		store := setupKeyRecordingStore(t)
+		if handleResourceDelete(t.Context(), tt.key, nil) {
+			t.Errorf("%s: unexpected retry with no mapping", tt.key)
+		}
+		if !store.got(tt.wantGet) {
+			t.Errorf("%s: delete handler not reached, mapping gets = %v", tt.key, store.gets)
+		}
+	}
+}
+
+func TestHandleResourceDeleteSkipsInvalidSFID(t *testing.T) {
+	for _, key := range []string{
+		"platform-collaboration__c.not-an-sfid",
+		"salesforce-project__c.123e4567-e89b-12d3-a456-426614174003",
+	} {
+		store := setupPendingMarkerTest(t)
+		if handleResourceDelete(t.Context(), key, nil) {
+			t.Fatalf("%s: handleResourceDelete asked for a retry, want permanent skip", key)
+		}
+		if calls := store.getCalls + store.putCalls + store.createCalls + store.updateCalls + store.deleteCalls; calls != 0 {
+			t.Fatalf("%s: mapping store called %d times", key, calls)
+		}
 	}
 }
 
