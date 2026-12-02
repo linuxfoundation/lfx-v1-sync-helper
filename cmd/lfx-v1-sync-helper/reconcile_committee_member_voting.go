@@ -499,6 +499,13 @@ func applyVotingReconcilePatch(ctx context.Context, item votingReconcileItem, fo
 		return
 	}
 
+	// Record the write first so a v2 revert arriving before the replica
+	// reflects it is not mistaken for a no-op by the live sync.
+	if err := recordV1CommitteeMemberWrite(ctx, item.memberUID); err != nil {
+		log.With(errKey, err).WarnContext(ctx, "reconcile: failed to record v1 committee member write, not patching")
+		res.errored++
+		return
+	}
 	if err := reconcileUpdateV1MemberFn(ctx, item.projectSFID, item.committeeSFID, item.contactSFID, projectServiceCommitteeMemberUpdate{VotingStatus: target}); err != nil {
 		log.With(errKey, err).WarnContext(ctx, "reconcile: failed to PATCH v1 committee member voting status")
 		res.errored++

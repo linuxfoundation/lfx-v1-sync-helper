@@ -9,7 +9,9 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -158,7 +160,8 @@ func TestSyncCommitteeMemberUpdateToV1SkipsNoopPatch(t *testing.T) {
 
 // TestSyncCommitteeMemberUpdateToV1NoopVoting covers the voting status
 // equivalences: a v2 member with no voting status (sent as v1NoVotingStatus)
-// equals a v1 "", "None", null or "Observer".
+// equals a v1 "", "None", null or "Observer", while an explicit v2 "Observer"
+// equals only a v1 "Observer".
 func TestSyncCommitteeMemberUpdateToV1NoopVoting(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -174,6 +177,11 @@ func TestSyncCommitteeMemberUpdateToV1NoopVoting(t *testing.T) {
 		{"v2 None vs v1 Observer", map[string]any{"status": "None"}, "Observer", false},
 		{"v2 null voting vs v1 None", nil, "None", false},
 		{"v2 Observer vs v1 observer", map[string]any{"status": "Observer"}, "observer", false},
+		// An explicit v2 Observer is a real status, unlike an unset one, so
+		// it is written over a v1 empty/None (as classifyVotingReconcile).
+		{"v2 Observer vs v1 empty", map[string]any{"status": "Observer"}, "", true},
+		{"v2 Observer vs v1 None", map[string]any{"status": "Observer"}, "None", true},
+		{"v2 Observer vs v1 null", map[string]any{"status": "Observer"}, nil, true},
 		{"v2 Voting Rep vs v1 Observer", map[string]any{"status": "Voting Rep"}, "Observer", true},
 		{"v2 Voting Rep vs v1 None", map[string]any{"status": "Voting Rep"}, "None", true},
 		{"v2 empty vs v1 Voting Rep", map[string]any{"status": ""}, "Voting Rep", true},
@@ -310,15 +318,95 @@ func TestSyncCommitteeMemberUpdateToV1NoopFallback(t *testing.T) {
 // TestCommitteeMemberPatchDiffs checks the per-field comparison directly,
 // including that an empty payload reports no differences.
 func TestCommitteeMemberPatchDiffs(t *testing.T) {
-	if diffs := committeeMemberPatchDiffs(projectServiceCommitteeMemberUpdate{}, map[string]any{}); len(diffs) != 0 {
+	if diffs := committeeMemberPatchDiffs(projectServiceCommitteeMemberUpdate{}, map[string]any{}, false); len(diffs) != 0 {
 		t.Errorf("empty payload diffs = %v; want none", diffs)
 	}
 	record := noopMemberRecord()
 	start, end := "2026-01-01", ""
 	p := projectServiceCommitteeMemberUpdate{Title: "Manager", RoleStartDate: &start, RoleEndDate: &end}
-	got := committeeMemberPatchDiffs(p, maps.Clone(record))
+	got := committeeMemberPatchDiffs(p, maps.Clone(record), false)
 	want := []string{"Title", "RoleEndDate"}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Errorf("diffs = %v; want %v", got, want)
 	}
+}
+
+// TestSyncCommitteeMemberUpdateToV1NoopAfterRecentWrite verifies the no-op
+// check is bypassed while an earlier PATCH may not be replicated: an A→B→A
+// edit with the v1-objects replica still at A must PATCH v1 back to A.
+func TestSyncCommitteeMemberUpdateToV1NoopAfterRecentWrite(t *testing.T) {
+	h := setupSyncTest(t, http.StatusOK, `{}`)
+	h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+	seedNoopMemberRecord(t, h, noopMemberRecord()) // replica held at A
+
+	toB := noopMemberEventData(t)
+	toB["job_title"] = "Manager"
+	runNoopMemberUpdate(t, h, toB)
+	if _, err := h.store.Get(t.Context(), v1CommitteeMemberWriteKey(noopMemberUID)); err != nil {
+		t.Fatalf("PATCH to B not recorded: %v", err)
+	}
+	runNoopMemberUpdate(t, h, noopMemberEventData(t)) // back to A
+
+	requests := h.recordedRequests()
+	if len(requests) != 2 || requests[0].Method != http.MethodPatch || requests[1].Method != http.MethodPatch {
+		t.Fatalf("requests = %+v; want two PATCHes", requests)
+	}
+}
+
+// TestRecentV1CommitteeMemberWrite covers the freshness window of the
+// recorded member write and its fail-closed cases.
+func TestRecentV1CommitteeMemberWrite(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name  string
+		value string
+		want  bool
+	}{
+		{"fresh write", strconv.FormatInt(now.Unix(), 10), true},
+		{"write at the freshness edge", strconv.FormatInt(now.Add(-v1MemberWriteFreshness+5*time.Second).Unix(), 10), true},
+		{"stale write", strconv.FormatInt(now.Add(-v1MemberWriteFreshness-time.Minute).Unix(), 10), false},
+		{"unparseable write", "not-a-timestamp", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := setupSyncTest(t, http.StatusOK, `{}`)
+			h.seed(t, v1CommitteeMemberWriteKey(noopMemberUID), tt.value)
+			if got := recentV1CommitteeMemberWrite(t.Context(), logger, noopMemberUID); got != tt.want {
+				t.Errorf("recentV1CommitteeMemberWrite = %v; want %v", got, tt.want)
+			}
+		})
+	}
+	t.Run("no write recorded", func(t *testing.T) {
+		setupSyncTest(t, http.StatusOK, `{}`)
+		if recentV1CommitteeMemberWrite(t.Context(), logger, noopMemberUID) {
+			t.Error("want false with no recorded write")
+		}
+	})
+	t.Run("store read error", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		h.store.nextGetErr = errors.New("store unavailable")
+		if !recentV1CommitteeMemberWrite(t.Context(), logger, noopMemberUID) {
+			t.Error("want true (send PATCH) when the write record cannot be read")
+		}
+	})
+	t.Run("record failure sends no PATCH", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+		record := noopMemberRecord()
+		record["title"] = "Manager"
+		seedNoopMemberRecord(t, h, record)
+		h.store.nextPutErr = errors.New("store unavailable")
+		if err := syncCommitteeMemberUpdateToV1(t.Context(), noopMemberUID, noopProjectSFID, noopCommitteeSFID, noopContactSFID, "", noopMemberEventData(t)); err == nil {
+			t.Fatal("want an error so the event is retried")
+		}
+		assertNoopRequests(t, h, false)
+	})
+	t.Run("stale write lets a no-op skip", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+		h.seed(t, v1CommitteeMemberWriteKey(noopMemberUID), strconv.FormatInt(now.Add(-v1MemberWriteFreshness-time.Minute).Unix(), 10))
+		seedNoopMemberRecord(t, h, noopMemberRecord())
+		runNoopMemberUpdate(t, h, noopMemberEventData(t))
+		assertNoopRequests(t, h, false)
+	})
 }

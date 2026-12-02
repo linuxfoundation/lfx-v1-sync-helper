@@ -1007,7 +1007,8 @@ func completeMemberCreate(ctx context.Context, memberUID string, recorded *membe
 //
 // The PATCH is skipped when the member's current v1 record already holds every
 // field it would send (see v1CommitteeMemberPatchIsNoop). If the record cannot
-// be read, the PATCH is sent as before.
+// be read, or an earlier PATCH may not be replicated yet, the PATCH is sent.
+// Each PATCH is recorded first (recordV1CommitteeMemberWrite).
 func syncCommitteeMemberUpdateToV1(ctx context.Context, memberUID, projectSFID, committeeSFID, memberSFID, recordSFID string, data map[string]any) error {
 	log := logger.With("member_uid", memberUID, "project_sfid", projectSFID, "committee_sfid", committeeSFID, "member_sfid", memberSFID)
 
@@ -1023,9 +1024,13 @@ func syncCommitteeMemberUpdateToV1(ctx context.Context, memberUID, projectSFID, 
 	if err != nil {
 		return err
 	}
-	if v1CommitteeMemberPatchIsNoop(ctx, log, memberUID, committeeSFID, memberSFID, recordSFID, payload) {
+	if v1CommitteeMemberPatchIsNoop(ctx, log, memberUID, committeeSFID, memberSFID, recordSFID, payload, v2MemberVotingUnset(data)) {
 		log.DebugContext(ctx, "v1 committee member already matches the v2 update, skipping PATCH")
 		return nil
+	}
+	if err := recordV1CommitteeMemberWrite(ctx, memberUID); err != nil {
+		log.With(errKey, err).ErrorContext(ctx, "failed to record v1 committee member write, not sending PATCH")
+		return err
 	}
 	if err := updateV1CommitteeMember(ctx, projectSFID, committeeSFID, memberSFID, payload); err != nil {
 		log.With(errKey, err).ErrorContext(ctx, "failed to update committee member in v1")

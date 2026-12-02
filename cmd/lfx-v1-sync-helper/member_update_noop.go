@@ -6,7 +6,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +18,13 @@ import (
 // v1CommitteeMemberObjectKeyPrefix is the v1-objects key prefix of a
 // platform.community__c (committee member) record, keyed on its record SFID.
 const v1CommitteeMemberObjectKeyPrefix = "platform-community__c."
+
+// v1MemberWriteFreshness bounds how long a v2→v1 member PATCH this service
+// sent is assumed not yet reflected in the v1-objects replica. While it is
+// fresh the no-op check is bypassed, so a replica still holding the pre-PATCH
+// value cannot make a later revert look like a no-op (A→B→A). It covers WAL
+// replication lag with margin, like v1StaffWriteFreshness.
+const v1MemberWriteFreshness = v1StaffWriteFreshness
 
 // v1CommitteeMemberPatchIsNoop reports whether a v2→v1 committee member PATCH
 // would change nothing, by comparing every field the payload sets against the
@@ -30,8 +39,17 @@ const v1CommitteeMemberObjectKeyPrefix = "platform-community__c."
 // It returns false (PATCH) whenever the record cannot be located or read: an
 // unresolvable record SFID, a missing/deleted/undecodable record, a record that
 // does not belong to this committee and member, or a column that is absent or
-// has an unexpected type. A read failure must never drop an update.
-func v1CommitteeMemberPatchIsNoop(ctx context.Context, log *slog.Logger, memberUID, committeeSFID, memberSFID, recordSFID string, payload projectServiceCommitteeMemberUpdate) bool {
+// has an unexpected type. A read failure must never drop an update. It also
+// returns false while an earlier PATCH for this member may not have reached
+// the replica yet (recentV1CommitteeMemberWrite).
+//
+// votingUnset reports that the v2 member has no voting status, so the
+// v1NoVotingStatus the payload carries may equal a v1 "" or "None". An
+// explicit v2 "Observer" must still be written over a v1 "" or "None".
+func v1CommitteeMemberPatchIsNoop(ctx context.Context, log *slog.Logger, memberUID, committeeSFID, memberSFID, recordSFID string, payload projectServiceCommitteeMemberUpdate, votingUnset bool) bool {
+	if recentV1CommitteeMemberWrite(ctx, log, memberUID) {
+		return false
+	}
 	if recordSFID == "" {
 		recordSFID = lookupCommitteeMemberRecordSFID(ctx, log, memberUID)
 	}
@@ -59,12 +77,81 @@ func v1CommitteeMemberPatchIsNoop(ctx context.Context, log *slog.Logger, memberU
 		return false
 	}
 
-	diffs := committeeMemberPatchDiffs(payload, record)
+	diffs := committeeMemberPatchDiffs(payload, record, votingUnset)
 	if len(diffs) > 0 {
 		log.With("differing_fields", diffs).DebugContext(ctx, "v1 committee member differs from the PATCH payload")
 		return false
 	}
 	return true
+}
+
+// v1CommitteeMemberWriteKey is the v1-mappings key recording when this
+// service last sent a v1 PATCH for a v2 committee member. It is the
+// v2_to_v1.update pending-marker key for the member, but it is never
+// consumed: it is overwritten by the next PATCH and only read by the no-op
+// check. Stored in the shared mapping store so every replica sees it.
+func v1CommitteeMemberWriteKey(memberUID string) string {
+	return pendingMarkerKey(markerV2ToV1, markerOpUpdate, markerResourceCommitteeMember, memberUID)
+}
+
+// recordV1CommitteeMemberWrite records a v1 member PATCH attempt. It runs
+// before the request, so an attempt whose outcome is unknown (timeout, 5xx)
+// still bypasses the no-op check until v1MemberWriteFreshness passes. An
+// error must stop the PATCH: an unrecorded write would let a later revert
+// be compared against the stale replica and dropped.
+func recordV1CommitteeMemberWrite(ctx context.Context, memberUID string) error {
+	if memberUID == "" {
+		return nil
+	}
+	value := strconv.FormatInt(time.Now().Unix(), 10)
+	if _, err := mappingStore.Put(ctx, v1CommitteeMemberWriteKey(memberUID), []byte(value)); err != nil {
+		return fmt.Errorf("record v1 committee member write for %s: %w", memberUID, err)
+	}
+	return nil
+}
+
+// recentV1CommitteeMemberWrite reports whether a v1 PATCH for the member was
+// sent within v1MemberWriteFreshness, so the v1-objects replica may not yet
+// reflect it. An unreadable or unparseable record counts as recent, so the
+// PATCH is sent.
+func recentV1CommitteeMemberWrite(ctx context.Context, log *slog.Logger, memberUID string) bool {
+	if memberUID == "" {
+		return false
+	}
+	entry, err := mappingStore.Get(ctx, v1CommitteeMemberWriteKey(memberUID))
+	if errors.Is(err, ErrKeyNotFound) {
+		return false
+	}
+	if err != nil {
+		log.With(errKey, err).WarnContext(ctx, "failed to read last v1 committee member write, sending PATCH without no-op check")
+		return true
+	}
+	ts, err := strconv.ParseInt(strings.TrimSpace(string(entry.Value)), 10, 64)
+	if err != nil {
+		log.With(errKey, err).WarnContext(ctx, "unparseable last v1 committee member write, sending PATCH without no-op check")
+		return true
+	}
+	if age := time.Since(time.Unix(ts, 0)); age <= v1MemberWriteFreshness {
+		log.With("last_write_age", age.String()).DebugContext(ctx, "recent v1 committee member write may not be replicated yet, sending PATCH without no-op check")
+		return true
+	}
+	return false
+}
+
+// v2MemberVotingUnset reports whether a v2 member event carries a voting
+// object with no status (absent, empty, "None" or a null voting object). It
+// is false when the event has no "voting" key, since no status is sent then.
+func v2MemberVotingUnset(data map[string]any) bool {
+	raw, ok := data["voting"]
+	if !ok {
+		return false
+	}
+	voting, isMap := raw.(map[string]any)
+	if raw != nil && !isMap {
+		return false
+	}
+	status, _ := voting["status"].(string)
+	return normalizeVotingStatus(status) == ""
 }
 
 // lookupCommitteeMemberRecordSFID reads the committee_member.record_sfid.<uid>
@@ -102,7 +189,8 @@ func v1MemberRecordMatches(record map[string]any, committeeSFID, memberSFID stri
 // the v1 record. Only fields the payload sets are compared; the v1 columns are
 // the ones project-management's member PATCH writes. Empty strings and nil
 // date pointers are omitted from the PATCH body, so they never differ.
-func committeeMemberPatchDiffs(p projectServiceCommitteeMemberUpdate, record map[string]any) []string {
+// votingUnset is passed to votingStatusesEqual.
+func committeeMemberPatchDiffs(p projectServiceCommitteeMemberUpdate, record map[string]any, votingUnset bool) []string {
 	var diffs []string
 	check := func(field string, set bool, equal func() bool) {
 		if set && !equal() {
@@ -128,7 +216,9 @@ func committeeMemberPatchDiffs(p projectServiceCommitteeMemberUpdate, record map
 	check("RoleEndDate", p.RoleEndDate != nil, date(p.RoleEndDate, "end_date__c"))
 	check("Status", p.Status != "", str("status__c", p.Status, exact))
 	check("AppointedBy", p.AppointedBy != "", str("appointed_by__c", p.AppointedBy, exact))
-	check("VotingStatus", p.VotingStatus != "", str("voting_status__c", p.VotingStatus, votingStatusesEqual))
+	check("VotingStatus", p.VotingStatus != "", str("voting_status__c", p.VotingStatus, func(want, got string) bool {
+		return votingStatusesEqual(want, got, votingUnset)
+	}))
 	// project-management stores the voting start date in the misspelled
 	// "votind_start_date__c" column; "voting_start_date__c" is a fallback.
 	check("VotingStartDate", p.VotingStartDate != nil, date(p.VotingStartDate, "votind_start_date__c", "voting_start_date__c"))
@@ -199,10 +289,12 @@ func normalizeMemberDate(s string) (string, bool) {
 // votingStatusesEqual compares voting statuses the way both sync directions
 // normalize them: case-insensitive, with "None" and empty meaning no voting
 // status. The PATCH sends v1NoVotingStatus for a v2 member with no voting
-// status, which equals a v1 "", "None" or "Observer".
-func votingStatusesEqual(want, got string) bool {
+// status (votingUnset), which equals a v1 "", "None" or "Observer". An
+// explicit v2 "Observer" equals only a v1 "Observer", as in
+// classifyVotingReconcile.
+func votingStatusesEqual(want, got string, votingUnset bool) bool {
 	want, got = normalizeVotingStatus(want), normalizeVotingStatus(got)
-	if strings.EqualFold(want, v1NoVotingStatus) && got == "" {
+	if votingUnset && strings.EqualFold(want, v1NoVotingStatus) && got == "" {
 		return true
 	}
 	return strings.EqualFold(want, got)
