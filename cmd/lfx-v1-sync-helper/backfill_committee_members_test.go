@@ -346,7 +346,7 @@ func TestClassifyMemberCommittees(t *testing.T) {
 	want := map[string]string{
 		"a": memberCauseOrgMissing, "b": memberCauseOrgLookupFailed, "c": memberCauseOrgLookupError, "j": memberCauseOrgLookupError, "k": memberCauseOrgNotB2BNoDomain,
 		"d": memberCauseOrgNotB2BNoDomain, "e": memberCauseNotBlocked, "f": memberCauseNotBlocked,
-		"g": memberCauseNotBlocked, "h": memberCauseCommitteeNotInV2, "i": memberCauseCommitteeNotInV2,
+		"g": memberCauseNotBlocked, "h": memberCauseCommitteeNotInV2, "i": memberCauseSettingsReadError,
 	}
 	for _, c := range committees {
 		for _, m := range c.members {
@@ -356,8 +356,9 @@ func TestClassifyMemberCommittees(t *testing.T) {
 		}
 	}
 	// The two lookup errors and the unreadable committee are errors; the
-	// broken committee's member is not counted in the causes.
-	if res.errors != 3 || res.causes[memberCauseOrgLookupError] != 2 || res.causes[memberCauseNotBlocked] != 3 || res.causes[memberCauseCommitteeNotInV2] != 1 {
+	// broken committee's member has its own settings_read_error cause.
+	if res.errors != 3 || res.causes[memberCauseOrgLookupError] != 2 || res.causes[memberCauseNotBlocked] != 3 ||
+		res.causes[memberCauseCommitteeNotInV2] != 1 || res.causes[memberCauseSettingsReadError] != 1 {
 		t.Errorf("errors = %d, causes = %+v", res.errors, res.causes)
 	}
 	if !committees[0].enableVoting || !committees[1].businessEmailRequired {
@@ -1507,7 +1508,7 @@ func TestResolveMemberCommitteeProjects(t *testing.T) {
 		{sfid: "c-error", projectSFID: "p-member"},
 	}
 	var res backfillCommitteeMembersResult
-	resolveMemberCommitteeProjects(t.Context(), committees, &res)
+	resolveMemberCommitteeProjects(t.Context(), committees, true, &res)
 	if c := committees[0]; c.projectSFID != "p-committee" || !c.projectKnown {
 		t.Errorf("committee row project not used: %+v", c)
 	}
@@ -1518,6 +1519,15 @@ func TestResolveMemberCommitteeProjects(t *testing.T) {
 	}
 	if res.errors != 1 {
 		t.Errorf("errors = %d, want 1", res.errors)
+	}
+
+	// Without --exclude-project nothing depends on the read, so an error is
+	// only logged and the member row's project is kept for the hold.
+	failed := &memberCommittee{sfid: "c-error", projectSFID: "p-member"}
+	res = backfillCommitteeMembersResult{}
+	resolveMemberCommitteeProjects(t.Context(), []*memberCommittee{failed}, false, &res)
+	if res.errors != 0 || failed.projectKnown || failed.projectSFID != "p-member" {
+		t.Errorf("errors = %d, committee = %+v", res.errors, failed)
 	}
 }
 
