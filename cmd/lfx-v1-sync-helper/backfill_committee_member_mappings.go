@@ -49,48 +49,39 @@ type backfillCommitteeMemberMappingsResult struct {
 // forward mapping "committee_member.sfid.<recordSFID>" written by
 // handlers_committees.go.
 //
-// Enumeration uses ScanSubjectData (sequential GetMsg / next_by_subj), NOT an
-// ephemeral consumer: KV_v1-mappings has ~34M sequences and consumer enumeration
-// saturates the NATS server (see nats_scan.go). The authoritative contact SFID is
+// Reverse mappings are enumerated from the mode-configured store with
+// listMappingsWithPrefix: Postgres in postgres mode, otherwise ScanSubjectData
+// (sequential GetMsg / next_by_subj), NOT an ephemeral consumer: KV_v1-mappings
+// has ~34M sequences and consumer enumeration saturates the NATS server (see
+// nats_scan.go). The authoritative contact SFID is
 // read from the member's v1-objects platform-community__c record via a single
 // direct Get, and only for poisoned (recordSFID-only) mappings. Writes are guarded
-// by the KV revision read during repair (KeyValue.Update), so a concurrent write by
+// by the store revision read during repair (mappingStore.Update), so a concurrent write by
 // the live sync-helper is reported as conflicted rather than overwritten.
 func backfillCommitteeMemberMappings(ctx context.Context, dryRun bool) (backfillCommitteeMemberMappingsResult, error) {
 	const (
-		// kvMappingsStream is the JetStream stream backing the v1-mappings KV bucket.
-		kvMappingsStream = "KV_v1-mappings"
-
-		// reverseSubject is the next_by_subj filter for committee-member reverse
-		// mappings. The v2 member UID contains no dots, so a single-token wildcard
-		// matches every entry.
-		reverseSubject = "$KV.v1-mappings.committee_member.uid.*"
-
-		// reversePrefix is stripped from the subject to recover the v2 member UID.
-		reversePrefix = "$KV.v1-mappings.committee_member.uid."
+		// reversePrefix is the committee-member reverse mapping key prefix,
+		// stripped to recover the v2 member UID. The UID contains no dots, so
+		// the single-token listing matches every entry.
+		reversePrefix = "committee_member.uid."
 
 		// v1ObjectKeyPrefix is the v1-objects key prefix for committee-member
 		// (platform-community__c) records, keyed by their record sfid.
 		v1ObjectKeyPrefix = "platform-community__c."
 	)
 
-	opTimeout := cfg.NATSFetchMaxWait
-	if opTimeout <= 0 {
-		opTimeout = defaultNATSFetchMaxWait
-	}
-
-	subjectData, err := ScanSubjectData(ctx, jsContext, kvMappingsStream, reverseSubject, opTimeout)
+	mappings, err := listMappingsWithPrefix(ctx, reversePrefix)
 	if err != nil {
 		return backfillCommitteeMemberMappingsResult{}, fmt.Errorf("failed to scan committee member reverse mappings: %w", err)
 	}
 
 	var res backfillCommitteeMemberMappingsResult
-	for subject, data := range subjectData {
-		if !strings.HasPrefix(subject, reversePrefix) {
+	for key, data := range mappings {
+		if !strings.HasPrefix(key, reversePrefix) {
 			continue
 		}
 		res.inspected++
-		memberUID := subject[len(reversePrefix):]
+		memberUID := key[len(reversePrefix):]
 
 		class := classifyReverseMapping(data)
 		switch class.outcome {
@@ -331,7 +322,7 @@ type reverseMappingClassification struct {
 //
 //   - reverseMappingTombstoned: explicitly tombstoned value (tombstoneMarker).
 //   - reverseMappingMalformed: empty, or neither a record nor a contact SFID can be
-//     parsed out. ScanSubjectData already filters out native KV deletes/purges before
+//     parsed out. listMappingsWithPrefix already omits native KV deletes/purges before
 //     this is called, so an empty value here is not a legitimate tombstone — it can
 //     only be a corrupted/malformed write, and is surfaced accordingly rather than
 //     silently skipped as already-handled.

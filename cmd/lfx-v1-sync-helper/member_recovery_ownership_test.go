@@ -121,3 +121,57 @@ func TestMemberRecoveryDetectsReplacementDuringPatch(t *testing.T) {
 		t.Fatal("replacement replay sent another PATCH")
 	}
 }
+
+// failingKeyPutStore fails every Put of key.
+type failingKeyPutStore struct {
+	MappingStore
+	key string
+}
+
+func (s *failingKeyPutStore) Put(ctx context.Context, key string, value []byte) (uint64, error) {
+	if key == s.key {
+		return 0, errors.New("synthetic write record failure")
+	}
+	return s.MappingStore.Put(ctx, key, value)
+}
+
+// TestMemberRecoveryReplayRecordsV1Write verifies that the replay PATCH is
+// recorded for the member no-op check before it is sent, and that a failed
+// record stops the PATCH.
+func TestMemberRecoveryReplayRecordsV1Write(t *testing.T) {
+	for _, recordFails := range []bool{false, true} {
+		name := "recorded"
+		if recordFails {
+			name = "record failure sends no PATCH"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := setupMemberLifecycle(t)
+			mappingStore = &failingCommitteeClaimStore{MappingStore: h.store, key: "committee_member.sfid.record-sfid"}
+			if err := createLifecycleMember(t); err == nil {
+				t.Fatal("expected mapping failure after POST")
+			}
+			readMemberCleanupState = func(context.Context, *memberCreateResult) (memberCleanupState, error) {
+				return memberCleanupState{Primary: true, Rows: []memberCleanupRow{{ID: "record-sfid", CommitteeID: "a0a000000000002AAA", ContactID: "contact-sfid"}}}, nil
+			}
+			if recordFails {
+				mappingStore = &failingKeyPutStore{MappingStore: mappingStore, key: v1CommitteeMemberWriteKey("00000000-0000-4000-8000-0000000000e1")}
+				if err := createLifecycleMember(t); err == nil {
+					t.Fatal("want an error when the write cannot be recorded")
+				}
+				if len(h.recordedRequests()) != 1 {
+					t.Fatalf("requests = %+v; want no PATCH after the POST", h.recordedRequests())
+				}
+				return
+			}
+			if err := createLifecycleMember(t); err != nil {
+				t.Fatal(err)
+			}
+			if requests := h.recordedRequests(); len(requests) != 2 || requests[1].Method != http.MethodPatch {
+				t.Fatalf("requests = %+v", requests)
+			}
+			if _, err := h.store.Get(t.Context(), v1CommitteeMemberWriteKey("00000000-0000-4000-8000-0000000000e1")); err != nil {
+				t.Fatalf("replay PATCH not recorded: %v", err)
+			}
+		})
+	}
+}

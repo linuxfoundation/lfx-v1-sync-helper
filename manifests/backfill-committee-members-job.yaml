@@ -62,9 +62,9 @@
 #      "--exclude-project", "<project sfid,...>" to leave projects out.
 #   4. Dry run again: the imported members are no longer listed.
 #
-# A dry run writes nothing: it opens the mapping store read-only (no schema
-# apply) and takes no lock. Do not run it while a live run is in progress: it
-# reads v2 as it is, so the committee the live run has relaxed right now
+# A dry run writes nothing: it opens the same mapping store as a live run (no
+# schema apply; it fails if v1_mappings is missing) and takes no lock. Do not
+# run it while a live run is in progress: it reads v2 as it is, so the committee the live run has relaxed right now
 # reports its blocked members as cause_not_blocked (the dry run logs a warning
 # when it finds a live run's lock).
 #

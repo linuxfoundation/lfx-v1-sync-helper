@@ -24,9 +24,11 @@ var pgPool *pgxpool.Pool
 // own pool lifecycle; typical usage is a `defer pool.Close()` in the caller.
 //
 // This helper is intentionally not called from the main hot path (NATS
-// watchers, request/reply handlers). Postgres is only required by the
-// one-shot migration paths introduced in LFXV2-2985 and, later, the online
-// dual-write / read cutover.
+// watchers, request/reply handlers). It opens the pool once at start-up for
+// the online store (initMappingStore, via initPGPoolWithSchema), for one-shot
+// jobs in dual and postgres mode (openOneShotMappingStore), for the
+// postgres-mode reader of --reconcile-project-staff-file, and for
+// --backfill-v1-mappings-to-postgres.
 //
 // Schema bootstrap is intentionally NOT run here — see initPGPoolWithSchema.
 // Splitting the two lets callers (--backfill-v1-mappings-to-postgres --dry-run
@@ -64,8 +66,8 @@ func initPGPoolWithSchema(ctx context.Context, cfg *Config) (*pgxpool.Pool, erro
 // initMappingStore constructs the online MappingStore selected by
 // cfg.V1MappingsStoreMode. In kv mode no Postgres pool is opened — the
 // returned store is a straight adapter over kv. In dual and postgres
-// mode a pgxpool is opened via initPGPool (which also applies the
-// embedded schema) and stored in the process-wide pgPool for graceful
+// mode a pgxpool is opened via initPGPoolWithSchema (which also applies
+// the embedded schema) and stored in the process-wide pgPool for graceful
 // shutdown by main.
 //
 // Boot-time contract:
@@ -93,27 +95,6 @@ func initMappingStore(ctx context.Context, cfg *Config, kv jetstream.KeyValue) (
 		// parseV1MappingsStoreModeEnv guards against this on boot, but
 		// keep the fallback defensive so an out-of-band field mutation
 		// cannot silently disable dual-write.
-		return nil, fmt.Errorf("invalid v1-mappings store mode %q", cfg.V1MappingsStoreMode)
-	}
-}
-
-// initReadOnlyMappingStore opens the backend a dry run reads, without the
-// writes initMappingStore makes on start: no schema.Apply (DDL under an
-// advisory lock) and no dual-store mirror worker. In dual mode reads go to the
-// authoritative KV bucket, so no Postgres pool is opened; in postgres mode the
-// pool is opened as is and stored in pgPool for the caller to close.
-func initReadOnlyMappingStore(ctx context.Context, cfg *Config, kv jetstream.KeyValue) (MappingStore, error) {
-	switch cfg.V1MappingsStoreMode {
-	case V1MappingsStoreModeKV, V1MappingsStoreModeDual:
-		return newKVMappingStore(kv), nil
-	case V1MappingsStoreModePostgres:
-		pool, err := initPGPool(ctx, cfg)
-		if err != nil {
-			return nil, fmt.Errorf("v1-mappings store (%s): %w", cfg.V1MappingsStoreMode, err)
-		}
-		pgPool = pool
-		return newPGMappingStore(pool), nil
-	default:
 		return nil, fmt.Errorf("invalid v1-mappings store mode %q", cfg.V1MappingsStoreMode)
 	}
 }

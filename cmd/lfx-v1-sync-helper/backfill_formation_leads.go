@@ -43,9 +43,6 @@ func backfillFormationLeads(ctx context.Context, dryRun bool, limit int, emitRat
 		interval < 1 || interval >= float64(time.Duration(1<<63-1)) {
 		return result, fmt.Errorf("--limit must be nonnegative and --emit-rate must yield a finite, positive ticker interval")
 	}
-	if cfg.V1MappingsStoreMode == V1MappingsStoreModePostgres {
-		return result, fmt.Errorf("formation lead backfill reads v1-mappings KV; cannot run in postgres-only mappings mode")
-	}
 	opTimeout := cfg.NATSFetchMaxWait
 	if opTimeout <= 0 {
 		opTimeout = defaultNATSFetchMaxWait

@@ -210,36 +210,16 @@ func tombstoneFormationLeadReconcile(ctx context.Context, uid string) error {
 }
 
 // listFormationLeadReconciles enumerates the currently selected MappingStore
-// backend. PG-only mode must not silently fall back to an old KV bucket.
+// backend via listMappingsWithPrefix. PG-only mode must not silently fall back
+// to an old KV bucket.
 func listFormationLeadReconciles(ctx context.Context) (map[string][]byte, error) {
-	if cfg.V1MappingsStoreMode == V1MappingsStoreModePostgres {
-		rows, err := pgPool.Query(ctx, `SELECT mapping_key, mapping_value FROM v1_mappings WHERE mapping_key LIKE 'formation-lead-reconcile.%' AND NOT tombstoned`)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		result := map[string][]byte{}
-		for rows.Next() {
-			var key, value string
-			if err := rows.Scan(&key, &value); err != nil {
-				return nil, err
-			}
-			result[key] = []byte(value)
-		}
-		return result, rows.Err()
-	}
-	timeout := cfg.NATSFetchMaxWait
-	if timeout <= 0 {
-		timeout = defaultNATSFetchMaxWait
-	}
-	entries, err := ScanSubjectData(ctx, jsContext, "KV_v1-mappings", "$KV.v1-mappings."+formationReconcilePrefix+"*", timeout)
+	entries, err := listMappingsWithPrefix(ctx, formationReconcilePrefix)
 	if err != nil {
 		return nil, err
 	}
 	result := map[string][]byte{}
-	for subject, data := range entries {
-		key, ok := strings.CutPrefix(subject, "$KV.v1-mappings.")
-		if ok && !isTombstonedMapping(data) {
+	for key, data := range entries {
+		if !isTombstonedMapping(data) {
 			result[key] = data
 		}
 	}

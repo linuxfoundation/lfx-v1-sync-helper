@@ -83,6 +83,9 @@ func reconcileRecordedMemberCreate(ctx context.Context, uid string, result *memb
 		}
 		// Do not consume a v1-originated update marker here: this is mandatory
 		// current-state reconciliation, not an indexer echo of an event body.
+		if err := recordV1CommitteeMemberWrite(ctx, uid); err != nil {
+			return err
+		}
 		if err := updateV1CommitteeMember(ctx, result.ProjectSFID, result.CommitteeSFID, result.MemberID, payload); err != nil {
 			return err
 		}

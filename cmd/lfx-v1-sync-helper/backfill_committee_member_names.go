@@ -292,7 +292,7 @@ func backfillCommitteeMemberNames(ctx context.Context, dryRun bool) (*backfillCo
 // v1-objects KV record. Returns ("", nil) when the contact SFID cannot be
 // determined but no transient error occurred.
 //
-// kvGet fetches a raw value from the mappings KV (nil, ErrKeyNotFound means
+// kvGet fetches a raw value from the v1-mappings store (nil, ErrKeyNotFound means
 // absent). v1ObjectLookup reads a V1 WAL object by key; (nil, false, nil) means
 // not found. Both are injected to allow unit testing without live NATS/KV.
 func resolveContactSFIDForMember(
