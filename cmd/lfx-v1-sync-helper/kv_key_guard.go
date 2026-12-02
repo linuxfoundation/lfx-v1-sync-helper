@@ -21,12 +21,21 @@ import (
 // WAL/DynamoDB rows, v1 record reference fields) are concatenated into KV
 // keys. A key of a few kilobytes makes the helper emit a subject longer than
 // the server's max_control_line, the server closes the connection, and the
-// ClosedHandler exits the process. Every key is therefore checked before any
-// NATS operation, so that no message can make the helper emit a subject longer
-// than maxKVSubjectLen.
+// ClosedHandler exits the process. Every key, and every pattern passed to the
+// watch/list methods, is therefore checked before any NATS operation.
+//
+// The bound holds exactly for the subjects that Get, GetRevision, Put,
+// PutString, Create, Update, Delete and Purge emit (direct get, publish and
+// STREAM.MSG.GET): none is longer than maxKVSubjectLen. History, Watch,
+// WatchFiltered and ListKeysFiltered create a consumer instead; its
+// CONSUMER.CREATE request subject carries the generated consumer name and is
+// longer by that fixed amount (a few dozen bytes), still far below the
+// server's 4096-byte max_control_line.
 
-// maxKVSubjectLen is the upper bound on any subject the helper derives from a
-// KV key. It is far below the NATS server's default max_control_line (4096).
+// maxKVSubjectLen is the upper bound on the direct-get, publish and
+// STREAM.MSG.GET subjects the helper derives from a KV key. Consumer-create
+// subjects (History, Watch) exceed it by a fixed amount. Both are far below
+// the NATS server's default max_control_line (4096).
 const maxKVSubjectLen = 256
 
 const (
@@ -74,6 +83,38 @@ func validateKVKey(key string, maxLen int) error {
 	return nil
 }
 
+// validateKVPattern reports whether pattern is a legal NATS KV watch/list
+// filter of at most maxLen bytes: dot-separated non-empty tokens, each either
+// "*", ">" (last token only) or made of the KV key characters [-/_=a-zA-Z0-9].
+// Like validateKVKey, the error never contains the pattern itself.
+func validateKVPattern(pattern string, maxLen int) error {
+	if pattern == "" {
+		return fmt.Errorf("%w: empty pattern", ErrInvalidKey)
+	}
+	if len(pattern) > maxLen {
+		return fmt.Errorf("%w: pattern length %d exceeds %d", ErrInvalidKey, len(pattern), maxLen)
+	}
+	tokens := strings.Split(pattern, ".")
+	for i, token := range tokens {
+		switch token {
+		case "":
+			return fmt.Errorf("%w: empty pattern token", ErrInvalidKey)
+		case "*":
+		case ">":
+			if i != len(tokens)-1 {
+				return fmt.Errorf("%w: '>' is not the last pattern token", ErrInvalidKey)
+			}
+		default:
+			for j := 0; j < len(token); j++ {
+				if !isKVKeyChar(token[j]) {
+					return fmt.Errorf("%w: illegal character in pattern token %d", ErrInvalidKey, i)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // isKVKeyChar matches the nats.go KV key character set [-/_=.a-zA-Z0-9].
 func isKVKeyChar(c byte) bool {
 	switch {
@@ -96,8 +137,10 @@ func validateObjectKey(key string) error {
 }
 
 // boundedKeyValue wraps a jetstream.KeyValue and rejects, before any NATS
-// operation, every key-taking call whose key would produce a subject longer
-// than maxKVSubjectLen. Methods that take no key pass through.
+// operation, every key-taking call whose key is not a legal KV key of at most
+// maxKeyLen bytes, and every watch/list call whose pattern is not a legal KV
+// pattern of at most maxKeyLen bytes. Methods that take no key (Keys,
+// ListKeys, WatchAll, ...) pass through.
 type boundedKeyValue struct {
 	jetstream.KeyValue
 	maxKeyLen int
@@ -110,6 +153,15 @@ func newBoundedKV(kv jetstream.KeyValue) jetstream.KeyValue {
 
 func (b *boundedKeyValue) check(key string) error {
 	return validateKVKey(key, b.maxKeyLen)
+}
+
+func (b *boundedKeyValue) checkPatterns(patterns []string) error {
+	for _, pattern := range patterns {
+		if err := validateKVPattern(pattern, b.maxKeyLen); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Get validates key before delegating.
@@ -176,7 +228,9 @@ func (b *boundedKeyValue) Purge(ctx context.Context, key string, opts ...jetstre
 	return b.KeyValue.Purge(ctx, key, opts...)
 }
 
-// History validates key before delegating.
+// History validates key before delegating. History creates a consumer, whose
+// CONSUMER.CREATE subject is longer than maxKVSubjectLen by a fixed amount
+// (the API prefix and generated consumer name); see the file comment.
 func (b *boundedKeyValue) History(ctx context.Context, key string, opts ...jetstream.WatchOpt) ([]jetstream.KeyValueEntry, error) {
 	if err := b.check(key); err != nil {
 		return nil, err
@@ -184,15 +238,42 @@ func (b *boundedKeyValue) History(ctx context.Context, key string, opts ...jetst
 	return b.KeyValue.History(ctx, key, opts...)
 }
 
+// Watch validates the key pattern before delegating. Like History it creates a
+// consumer, whose subject is longer than maxKVSubjectLen by a fixed amount.
+func (b *boundedKeyValue) Watch(ctx context.Context, keys string, opts ...jetstream.WatchOpt) (jetstream.KeyWatcher, error) {
+	if err := b.checkPatterns([]string{keys}); err != nil {
+		return nil, err
+	}
+	return b.KeyValue.Watch(ctx, keys, opts...)
+}
+
+// WatchFiltered validates every key pattern before delegating. No patterns
+// means every key, as in WatchAll.
+func (b *boundedKeyValue) WatchFiltered(ctx context.Context, keys []string, opts ...jetstream.WatchOpt) (jetstream.KeyWatcher, error) {
+	if err := b.checkPatterns(keys); err != nil {
+		return nil, err
+	}
+	return b.KeyValue.WatchFiltered(ctx, keys, opts...)
+}
+
+// ListKeysFiltered validates every filter pattern before delegating.
+func (b *boundedKeyValue) ListKeysFiltered(ctx context.Context, filters ...string) (jetstream.KeyLister, error) {
+	if err := b.checkPatterns(filters); err != nil {
+		return nil, err
+	}
+	return b.KeyValue.ListKeysFiltered(ctx, filters...)
+}
+
 // invalidSFIDField returns the name of the first field in fields whose value
-// in data is a non-blank string that is not a 15- or 18-character Salesforce
-// ID, or "" when every present field is well formed. Blank and non-string
-// values are ignored here; the handlers already treat them as absent.
+// in data is a non-blank string that is not exactly a 15- or 18-character
+// Salesforce ID, or "" when every present field is well formed. Blank
+// (empty or whitespace-only) and non-string values are ignored here; the
+// handlers already treat them as absent. A non-blank value with surrounding
+// whitespace is invalid, because some handlers build keys from it untrimmed.
 func invalidSFIDField(data map[string]any, fields ...string) string {
 	for _, field := range fields {
 		value, ok := data[field].(string)
-		value = strings.TrimSpace(value)
-		if !ok || value == "" {
+		if !ok || strings.TrimSpace(value) == "" {
 			continue
 		}
 		if !sfid.IsValid(value) {
@@ -203,14 +284,15 @@ func invalidSFIDField(data map[string]any, fields ...string) string {
 }
 
 // invalidUIDField returns the name of the first field in data whose value is a
-// non-blank string that is not a canonical UUID, or "" when every present
-// field is well formed. A blank value keeps its existing meaning (for example
-// "no parent").
+// non-blank string that is not exactly a canonical UUID, or "" when every
+// present field is well formed. A blank (empty or whitespace-only) value keeps
+// its existing meaning (for example "no parent"). A non-blank value with
+// surrounding whitespace is invalid, because some handlers build keys from it
+// untrimmed.
 func invalidUIDField(data map[string]any, fields ...string) string {
 	for _, field := range fields {
 		value, ok := data[field].(string)
-		value = strings.TrimSpace(value)
-		if !ok || value == "" {
+		if !ok || strings.TrimSpace(value) == "" {
 			continue
 		}
 		if !isUUID(value) {

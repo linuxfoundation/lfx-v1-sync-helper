@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -107,10 +108,100 @@ func TestBoundedKeyValueRejectsBeforeDelegating(t *testing.T) {
 	checks["Delete"] = kv.Delete(ctx, key)
 	checks["Purge"] = kv.Purge(ctx, key)
 	_, checks["History"] = kv.History(ctx, key)
+	_, checks["Watch"] = kv.Watch(ctx, key)
+	_, checks["Watch wildcard"] = kv.Watch(ctx, "project.sfid."+hugeKeyPart+".*")
+	_, checks["WatchFiltered"] = kv.WatchFiltered(ctx, []string{"project.sfid.*", key})
+	_, checks["ListKeysFiltered"] = kv.ListKeysFiltered(ctx, "committee.>", key)
 	for method, err := range checks {
 		if !errors.Is(err, ErrInvalidKey) {
 			t.Errorf("%s = %v, want ErrInvalidKey", method, err)
 		}
+	}
+}
+
+func TestValidateKVPattern(t *testing.T) {
+	limit := maxKVKeyLen(v1MappingsBucket)
+	for _, pattern := range []string{
+		"project.sfid.*",
+		"committee.>",
+		"*.uid.*",
+		">",
+		"project.sfid.a0a000000000001AAA",
+		"a/b=c.*",
+	} {
+		if err := validateKVPattern(pattern, limit); err != nil {
+			t.Errorf("validateKVPattern(%q) = %v, want nil", pattern, err)
+		}
+	}
+	for name, pattern := range map[string]string{
+		"empty":          "",
+		"huge":           "project.sfid." + hugeKeyPart,
+		"huge wildcard":  "project." + hugeKeyPart + ".*",
+		"leading dot":    ".project.*",
+		"trailing dot":   "project.*.",
+		"empty token":    "project..*",
+		"> not last":     "project.>.sfid",
+		"partial *":      "project.sfid.a*",
+		"partial >":      "project.sfid>",
+		"space":          "project.sfid.a b",
+		"control":        "project.*\r\nPUB x 1",
+		"non-ascii":      "project.sfid.é",
+		"subject prefix": "$KV.v1-mappings.>",
+		"one over limit": strings.Repeat("k", limit+1),
+	} {
+		err := validateKVPattern(pattern, limit)
+		if !errors.Is(err, ErrInvalidKey) {
+			t.Errorf("%s: validateKVPattern = %v, want ErrInvalidKey", name, err)
+			continue
+		}
+		if len(pattern) > 64 && strings.Contains(err.Error(), pattern) {
+			t.Errorf("%s: error message echoes the pattern", name)
+		}
+	}
+	if err := validateKVPattern(strings.Repeat("k", limit), limit); err != nil {
+		t.Errorf("pattern at the limit rejected: %v", err)
+	}
+}
+
+// watchRecorderKV records the patterns that reach the bucket.
+type watchRecorderKV struct {
+	jetstream.KeyValue
+	watched []string
+}
+
+func (w *watchRecorderKV) Bucket() string { return v1MappingsBucket }
+
+func (w *watchRecorderKV) Watch(_ context.Context, keys string, _ ...jetstream.WatchOpt) (jetstream.KeyWatcher, error) {
+	w.watched = append(w.watched, keys)
+	return nil, nil
+}
+
+func (w *watchRecorderKV) WatchFiltered(_ context.Context, keys []string, _ ...jetstream.WatchOpt) (jetstream.KeyWatcher, error) {
+	w.watched = append(w.watched, keys...)
+	return nil, nil
+}
+
+func (w *watchRecorderKV) ListKeysFiltered(_ context.Context, filters ...string) (jetstream.KeyLister, error) {
+	w.watched = append(w.watched, filters...)
+	return nil, nil
+}
+
+func TestBoundedKeyValueDelegatesValidPatterns(t *testing.T) {
+	rec := &watchRecorderKV{}
+	kv := newBoundedKV(rec)
+	ctx := t.Context()
+	if _, err := kv.Watch(ctx, "project.sfid.*"); err != nil {
+		t.Fatalf("Watch = %v", err)
+	}
+	if _, err := kv.WatchFiltered(ctx, []string{"committee.>", "committee.uid.00000000-0000-4000-8000-0000000000c1"}); err != nil {
+		t.Fatalf("WatchFiltered = %v", err)
+	}
+	if _, err := kv.ListKeysFiltered(ctx, "project.sfid.*"); err != nil {
+		t.Fatalf("ListKeysFiltered = %v", err)
+	}
+	want := []string{"project.sfid.*", "committee.>", "committee.uid.00000000-0000-4000-8000-0000000000c1", "project.sfid.*"}
+	if strings.Join(rec.watched, " ") != strings.Join(want, " ") {
+		t.Fatalf("patterns delegated = %q, want %q", rec.watched, want)
 	}
 }
 
@@ -239,9 +330,23 @@ func TestIndexingEventsWithInvalidIDsAreSkippedBeforeStore(t *testing.T) {
 }
 
 func TestBlankParentUIDIsNotRejected(t *testing.T) {
-	data := map[string]any{"parent_uid": "  ", "project_uid": "00000000-0000-4000-8000-0000000000a1"}
-	if field := invalidUIDField(data, "project_uid", "parent_uid"); field != "" {
-		t.Fatalf("invalidUIDField = %q, want none: a blank parent means no parent", field)
+	const uid = "00000000-0000-4000-8000-0000000000a1"
+	for _, blank := range []string{"", "  ", "\t\n"} {
+		data := map[string]any{"parent_uid": blank, "project_uid": uid}
+		if field := invalidUIDField(data, "project_uid", "parent_uid"); field != "" {
+			t.Fatalf("parent_uid %q: invalidUIDField = %q, want none: a blank parent means no parent", blank, field)
+		}
+	}
+	// A non-blank UID with surrounding whitespace is rejected: some handlers
+	// build keys from the untrimmed value.
+	for _, padded := range []string{" " + uid, uid + " ", "\t" + uid + "\n"} {
+		for _, field := range []string{"project_uid", "parent_uid"} {
+			data := map[string]any{"parent_uid": uid, "project_uid": uid}
+			data[field] = padded
+			if got := invalidUIDField(data, "project_uid", "parent_uid"); got != field {
+				t.Errorf("%s %q: invalidUIDField = %q, want %q", field, padded, got, field)
+			}
+		}
 	}
 }
 
@@ -279,11 +384,14 @@ func TestKVMessageHandlerAcksInvalidSubjectKey(t *testing.T) {
 	origKV := v1KV
 	v1KV = &panicKV{t: t}
 	t.Cleanup(func() { v1KV = origKV })
-	setupPendingMarkerTest(t)
+	store := setupPendingMarkerTest(t)
 	msg := &fakeMsg{subject: "$KV.v1-objects.salesforce-project__c." + hugeKeyPart, data: []byte(`{"sfid":"x"}`)}
 	kvMessageHandler(msg)
 	if !msg.acked || msg.nacked {
 		t.Fatalf("acked=%v nacked=%v, want ACK without NAK", msg.acked, msg.nacked)
+	}
+	if calls := store.getCalls + store.putCalls + store.createCalls + store.updateCalls + store.deleteCalls; calls != 0 {
+		t.Fatalf("mapping store called %d times", calls)
 	}
 }
 
@@ -317,10 +425,19 @@ func TestInvalidV1ReferenceField(t *testing.T) {
 		if got := invalidV1ReferenceField(tt.prefix, data); got != tt.field {
 			t.Errorf("%s %s: invalidV1ReferenceField = %q, want %q", tt.prefix, tt.field, got, tt.field)
 		}
-		data[tt.field] = "  "
-		if got := invalidV1ReferenceField(tt.prefix, data); got != "" {
-			t.Errorf("%s %s: blank value rejected", tt.prefix, tt.field)
+		for _, blank := range []string{"", "  ", "\t"} {
+			data[tt.field] = blank
+			if got := invalidV1ReferenceField(tt.prefix, data); got != "" {
+				t.Errorf("%s %s: blank value %q rejected", tt.prefix, tt.field, blank)
+			}
 		}
+		for _, padded := range []string{" " + sf, sf + " ", "\t" + sf + "\n"} {
+			data[tt.field] = padded
+			if got := invalidV1ReferenceField(tt.prefix, data); got != tt.field {
+				t.Errorf("%s %s: padded value %q: invalidV1ReferenceField = %q, want %q", tt.prefix, tt.field, padded, got, tt.field)
+			}
+		}
+		data[tt.field] = sf
 	}
 	// Unsynced record types are not shape-checked here (the key guard still
 	// bounds them).
@@ -383,5 +500,74 @@ func TestWALAndDynamoDBSkipInvalidKeys(t *testing.T) {
 	ddbRemove := &DynamoDBStreamEvent{EventName: "REMOVE", TableName: hugeKeyPart, Keys: map[string]interface{}{"id": "1"}, OldImage: map[string]interface{}{"id": "1"}}
 	if handleDynamoDBRemove(t.Context(), ddbRemove) {
 		t.Fatal("DynamoDB remove asked for a retry")
+	}
+}
+
+func TestDualMappingStoreFailsOnInvalidKVKey(t *testing.T) {
+	// The KV side is the real adapter over the bounded wrapper; panicKV fails
+	// the test if a call reaches the bucket.
+	pg := newFakeMappingStore()
+	kv := newKVMappingStore(newBoundedKV(&panicKV{t: t}))
+	dual := newDualMappingStore(pg, kv, discardLogger())
+	defer func() { _ = dual.Close() }()
+	ctx := t.Context()
+	key := "committee.uid." + hugeKeyPart
+	checks := map[string]error{}
+	_, checks["Get"] = dual.Get(ctx, key)
+	_, checks["Put"] = dual.Put(ctx, key, []byte("v"))
+	_, checks["Update"] = dual.Update(ctx, key, []byte("v"), 1)
+	_, checks["Create"] = dual.Create(ctx, key, []byte("v"))
+	checks["Delete"] = dual.Delete(ctx, key)
+	for method, err := range checks {
+		if !errors.Is(err, ErrInvalidKey) {
+			t.Errorf("%s = %v, want ErrInvalidKey", method, err)
+		}
+	}
+	// Anything enqueued would reach the Postgres fake once the worker drains.
+	dual.flushMirror()
+	if depth, dropped := dual.queueDepth.load(), dual.droppedEnqueues.load(); depth != 0 || dropped != 0 {
+		t.Fatalf("mirror queue depth=%d dropped=%d, want nothing enqueued", depth, dropped)
+	}
+	if calls := pg.getCalls + pg.putCalls + pg.createCalls + pg.updateCalls + pg.deleteCalls; calls != 0 {
+		t.Fatalf("Postgres store called %d times, want 0", calls)
+	}
+}
+
+func TestGetMappingEntryWithRetryDoesNotRetryInvalidKey(t *testing.T) {
+	store := setupPendingMarkerTest(t)
+	origBackoff := mappingGetInitialBackoff
+	// A long backoff makes any retry visible as a slow test.
+	mappingGetInitialBackoff = time.Hour
+	t.Cleanup(func() { mappingGetInitialBackoff = origBackoff })
+	store.nextGetErr = fmt.Errorf("kv: %w", ErrInvalidKey)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	if _, err := getMappingEntryWithRetry(ctx, "project.sfid.a0a000000000001AAA"); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("getMappingEntryWithRetry = %v, want ErrInvalidKey", err)
+	}
+	if store.getCalls != 1 {
+		t.Fatalf("store Get calls = %d, want 1", store.getCalls)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("getMappingEntryWithRetry took %v, want no backoff", elapsed)
+	}
+}
+
+func TestWrapTransientStoreErrSkipsInvalidKey(t *testing.T) {
+	for name, err := range map[string]error{
+		"bare":    ErrInvalidKey,
+		"wrapped": fmt.Errorf("lookup committee.uid: %w", fmt.Errorf("%w: length 9000 exceeds 206", ErrInvalidKey)),
+	} {
+		wrapped := wrapTransientStoreErr(err)
+		if isTransientStoreErr(wrapped) {
+			t.Errorf("%s: ErrInvalidKey classified transient", name)
+		}
+		if !errors.Is(wrapped, ErrInvalidKey) {
+			t.Errorf("%s: wrapTransientStoreErr lost ErrInvalidKey: %v", name, wrapped)
+		}
+	}
+	if !isTransientStoreErr(wrapTransientStoreErr(errors.New("nats: timeout"))) {
+		t.Fatal("generic store error not classified transient")
 	}
 }
