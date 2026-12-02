@@ -56,7 +56,7 @@ type backfillCommitteeMemberMappingsResult struct {
 // nats_scan.go). The authoritative contact SFID is
 // read from the member's v1-objects platform-community__c record via a single
 // direct Get, and only for poisoned (recordSFID-only) mappings. Writes are guarded
-// by the KV revision read during repair (KeyValue.Update), so a concurrent write by
+// by the store revision read during repair (mappingStore.Update), so a concurrent write by
 // the live sync-helper is reported as conflicted rather than overwritten.
 func backfillCommitteeMemberMappings(ctx context.Context, dryRun bool) (backfillCommitteeMemberMappingsResult, error) {
 	const (
@@ -322,7 +322,7 @@ type reverseMappingClassification struct {
 //
 //   - reverseMappingTombstoned: explicitly tombstoned value (tombstoneMarker).
 //   - reverseMappingMalformed: empty, or neither a record nor a contact SFID can be
-//     parsed out. ScanSubjectData already filters out native KV deletes/purges before
+//     parsed out. listMappingsWithPrefix already omits native KV deletes/purges before
 //     this is called, so an empty value here is not a legitimate tombstone — it can
 //     only be a corrupted/malformed write, and is surfaced accordingly rather than
 //     silently skipped as already-handled.

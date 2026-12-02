@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 #
 # One-shot Job to repair committee-member reverse mappings in the v1-mappings
-# NATS KV bucket that store the platform-community__c record sfid instead of
-# the contact SFID (v1 API "MemberID") in their third field. Poisoned mappings
+# store (see "Mapping store" below) that store the platform-community__c
+# record sfid instead of the contact SFID (v1 API "MemberID") in their third field. Poisoned mappings
 # cause v1 committee-member deletes to 404, leaving members on the committee /
 # meeting invites (LFXV2-2673). Resolves the contact SFID from the v1-objects
 # NATS KV bucket; makes no calls to any other service.

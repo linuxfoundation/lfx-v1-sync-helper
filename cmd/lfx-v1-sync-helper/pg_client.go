@@ -24,9 +24,11 @@ var pgPool *pgxpool.Pool
 // own pool lifecycle; typical usage is a `defer pool.Close()` in the caller.
 //
 // This helper is intentionally not called from the main hot path (NATS
-// watchers, request/reply handlers). Postgres is only required by the
-// one-shot migration paths introduced in LFXV2-2985 and, later, the online
-// dual-write / read cutover.
+// watchers, request/reply handlers). It opens the pool once at start-up for
+// the online store (initMappingStore, via initPGPoolWithSchema), for one-shot
+// jobs in dual and postgres mode (openOneShotMappingStore), for the
+// postgres-mode reader of --reconcile-project-staff-file, and for
+// --backfill-v1-mappings-to-postgres.
 //
 // Schema bootstrap is intentionally NOT run here — see initPGPoolWithSchema.
 // Splitting the two lets callers (--backfill-v1-mappings-to-postgres --dry-run
@@ -64,8 +66,8 @@ func initPGPoolWithSchema(ctx context.Context, cfg *Config) (*pgxpool.Pool, erro
 // initMappingStore constructs the online MappingStore selected by
 // cfg.V1MappingsStoreMode. In kv mode no Postgres pool is opened — the
 // returned store is a straight adapter over kv. In dual and postgres
-// mode a pgxpool is opened via initPGPool (which also applies the
-// embedded schema) and stored in the process-wide pgPool for graceful
+// mode a pgxpool is opened via initPGPoolWithSchema (which also applies
+// the embedded schema) and stored in the process-wide pgPool for graceful
 // shutdown by main.
 //
 // Boot-time contract:

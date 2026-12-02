@@ -54,11 +54,13 @@ var (
 	//
 	//   1. Immediately after the v1-mappings KV bucket handle is
 	//      opened, mappingStore is wired to a KV-backed adapter
-	//      (newKVMappingStore) so one-shot flags dispatched next in
-	//      main can safely call mappingStore.Get/Put/etc. This is
-	//      NOT gated on V1_MAPPINGS_STORE_MODE — every one-shot runs
-	//      against the KV backend regardless of the runtime mode
-	//      because Postgres is not part of the one-shot contract.
+	//      (newKVMappingStore) so it is never nil. When a one-shot
+	//      flag is set, openOneShotMappingStore then replaces it with
+	//      the V1_MAPPINGS_STORE_MODE backend (kv | dual | postgres,
+	//      no schema apply), except for --backfill-v1-mappings-to-postgres
+	//      and --reconcile-project-staff-file, which keep the KV
+	//      adapter. Each one-shot exits via exitOneShot, which drains
+	//      and closes that store.
 	//   2. If the process is on the long-running service path (no
 	//      one-shot flag fired), initMappingStore reassigns
 	//      mappingStore to the mode-configured backend (kv | dual |
@@ -187,8 +189,9 @@ func main() {
 	slog.SetDefault(logger)
 
 	// --backfill-committee-member-mappings, --backfill-v1-mappings-to-postgres,
-	// --backfill-projects, and --backfill-committees only need NATS KV (plus
-	// Postgres for the v1-mappings backfill); skip full config and API client init.
+	// --backfill-projects, and --backfill-committees only need NATS KV and the
+	// v1-mappings store fields (Postgres in dual and postgres mode, and always
+	// for the v1-mappings backfill); skip full config and API client init.
 	// Every other mode, including --backfill-acs-project, --backfill-acs-org,
 	// --backfill-committee-member-names and --reconcile-committee-member-voting,
 	// needs full config and the JWT, Goa and v1 API clients.
