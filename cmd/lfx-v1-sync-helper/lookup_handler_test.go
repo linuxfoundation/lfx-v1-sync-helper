@@ -326,18 +326,26 @@ func TestMeetingEmailFromColumn(t *testing.T) {
 	}
 }
 
-// H-10: both database steps share one deadline of at most 10 seconds.
+// H-10: both database steps share one deadline, 10 seconds from the request.
 func TestUserMeetingEmailByUsernameHandlerUsesOneDeadline(t *testing.T) {
+	// deliveryTolerance covers the delivery of the request to the handler
+	// through the test broker, not the lookup itself.
+	const deliveryTolerance = time.Second
+
 	nc := connectMeetingEmailLookupTest(t)
 	spy := &meetingEmailLookupSpy{sfid: "003A", email: "person@example.org"}
 	spy.install(t)
 
+	// The bounds are anchored before the request is made, so the time the
+	// lookup and its reply take is no allowance for a longer deadline. The
+	// handler sets its deadline once the request has reached it, which is
+	// never before the request was sent and at most deliveryTolerance after.
+	sent := time.Now()
 	if got := requestMeetingEmailLookup(t, nc, "jdoe"); got != "person@example.org" {
 		t.Fatalf("reply = %q, want %q", got, "person@example.org")
 	}
-	// The handler set its deadline before it replied, so the deadline is no
-	// later than 10 seconds after the reply arrived.
-	latest := time.Now().Add(10 * time.Second)
+	earliest := sent.Add(10 * time.Second)
+	latest := sent.Add(10*time.Second + deliveryTolerance)
 
 	_, _, deadlines, hasNoDeadline := spy.calls()
 	if len(deadlines) != 2 {
@@ -349,7 +357,10 @@ func TestUserMeetingEmailByUsernameHandlerUsesOneDeadline(t *testing.T) {
 	if !deadlines[0].Equal(deadlines[1]) {
 		t.Errorf("resolver deadline %v != address reader deadline %v", deadlines[0], deadlines[1])
 	}
+	if deadlines[0].Before(earliest) {
+		t.Errorf("deadline %v is less than 10s after the request sent at %v", deadlines[0], sent)
+	}
 	if deadlines[0].After(latest) {
-		t.Errorf("deadline %v is more than 10s after the request", deadlines[0])
+		t.Errorf("deadline %v is more than 10s (plus %v for delivery) after the request sent at %v", deadlines[0], deliveryTolerance, sent)
 	}
 }
