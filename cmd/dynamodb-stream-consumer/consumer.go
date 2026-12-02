@@ -16,18 +16,39 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodbstreams"
 	dynamostypes "github.com/aws/aws-sdk-go-v2/service/dynamodbstreams/types"
+	nats "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
+
+// maxPublishBackoff caps the delay between retries of a record whose publish
+// failed with a transient error.
+const maxPublishBackoff = 60 * time.Second
+
+// streamsAPI is the subset of the DynamoDB Streams client the consumer uses.
+type streamsAPI interface {
+	DescribeStream(ctx context.Context, params *dynamodbstreams.DescribeStreamInput, optFns ...func(*dynamodbstreams.Options)) (*dynamodbstreams.DescribeStreamOutput, error)
+	GetShardIterator(ctx context.Context, params *dynamodbstreams.GetShardIteratorInput, optFns ...func(*dynamodbstreams.Options)) (*dynamodbstreams.GetShardIteratorOutput, error)
+	GetRecords(ctx context.Context, params *dynamodbstreams.GetRecordsInput, optFns ...func(*dynamodbstreams.Options)) (*dynamodbstreams.GetRecordsOutput, error)
+}
+
+// msgPublisher is the subset of jetstream.JetStream the consumer uses to publish.
+type msgPublisher interface {
+	PublishMsg(ctx context.Context, msg *nats.Msg, opts ...jetstream.PublishOpt) (*jetstream.PubAck, error)
+}
 
 // TableConsumer polls the DynamoDB stream for one table and publishes events to NATS.
 type TableConsumer struct {
 	tableName     string
 	config        *Config
 	dynClient     *dynamodb.Client
-	streamsClient *dynamodbstreams.Client
-	js            jetstream.JetStream
+	streamsClient streamsAPI
+	js            msgPublisher
 	checkpointKV  jetstream.KeyValue
 	logger        *slog.Logger
+	// maxPayload is the largest message the consumer can publish (see
+	// publishLimit). Records whose event cannot be encoded within it are
+	// skipped rather than retried.
+	maxPayload int64
 
 	activeShards sync.Map // shardID -> struct{}, tracks goroutines already started
 }
@@ -151,6 +172,27 @@ func (c *TableConsumer) runShardConsumer(ctx context.Context, streamARN string, 
 				}
 				continue
 			}
+			// The iterator points at records that have aged out of the stream:
+			// continue from the oldest record still available.
+			var trimmedErr *dynamostypes.TrimmedDataAccessException
+			if errors.As(err, &trimmedErr) {
+				gapLog := log.With(errKey, err)
+				if entry, getErr := c.checkpointKV.Get(ctx, checkpointKey); getErr == nil {
+					gapLog = gapLog.With("stale_checkpoint", string(entry.Value()))
+				}
+				gapLog.Error("shard iterator points past stream retention; resuming from TRIM_HORIZON, records were lost")
+				iterator, err = c.getIterator(ctx, streamARN, shardID, dynamostypes.ShardIteratorTypeTrimHorizon, nil)
+				if err != nil {
+					log.With(errKey, err).Error("failed to get TRIM_HORIZON shard iterator")
+					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(c.config.PollInterval):
+				}
+				continue
+			}
 			log.With(errKey, err).Error("GetRecords failed")
 			// Back off before retrying to avoid hammering the API on persistent errors.
 			select {
@@ -162,18 +204,8 @@ func (c *TableConsumer) runShardConsumer(ctx context.Context, streamARN string, 
 		}
 
 		for _, record := range out.Records {
-			seqNum := *record.Dynamodb.SequenceNumber
-
-			if err := c.publishRecord(ctx, record); err != nil {
-				log.With(errKey, err, "sequence_number", seqNum).Error("failed to publish record; stopping shard consumer to avoid data loss")
-				// Stop the shard consumer: on the next shard discovery cycle (or restart)
-				// a new goroutine will resume from the last good checkpoint.
+			if !c.handleRecord(ctx, log, checkpointKey, record) {
 				return
-			}
-
-			// Advance checkpoint only after successful publish.
-			if _, putErr := c.checkpointKV.Put(ctx, checkpointKey, []byte(seqNum)); putErr != nil {
-				log.With(errKey, putErr, "sequence_number", seqNum).Warn("failed to update checkpoint")
 			}
 		}
 
@@ -191,6 +223,58 @@ func (c *TableConsumer) runShardConsumer(ctx context.Context, streamARN string, 
 
 	// NextShardIterator being nil means the shard has been closed (no more records).
 	log.Info("shard exhausted")
+}
+
+// handleRecord publishes one record and advances the shard checkpoint past it.
+// Transient publish errors are retried in place with exponential backoff, so
+// records behind it wait rather than being skipped. A record that can never be
+// published (see isPermanentPublishError) is logged at ERROR with enough detail
+// to reconcile it and then skipped, so it cannot stall the shard. It returns
+// false only when ctx is cancelled before the record is handled.
+func (c *TableConsumer) handleRecord(ctx context.Context, log *slog.Logger, checkpointKey string, record dynamostypes.Record) bool {
+	if record.Dynamodb == nil || record.Dynamodb.SequenceNumber == nil {
+		log.With("event_id", aws.ToString(record.EventID), "event_name", string(record.EventName)).
+			Error("skipping DynamoDB stream record without a sequence number")
+		return true
+	}
+	seqNum := *record.Dynamodb.SequenceNumber
+	backoff := c.config.PollInterval
+
+	for {
+		event, size, err := c.publishRecord(ctx, record)
+		switch {
+		case err == nil:
+			if len(event.ImagesOmitted) > 0 {
+				log.With("sequence_number", seqNum, "event_id", event.EventID, "event_name", event.EventName,
+					"keys", event.Keys, "images_omitted", event.ImagesOmitted, "encoded_size", size, "max_payload", c.maxPayload).
+					Warn("published DynamoDB stream record without images that exceed the NATS max payload")
+			}
+		case isPermanentPublishError(err):
+			// Deliberately not retried: this record would block every later
+			// record in the shard, including REMOVE events, until it ages out.
+			log.With(errKey, err, "sequence_number", seqNum, "event_id", event.EventID, "event_name", event.EventName,
+				"keys", event.Keys, "images_omitted", event.ImagesOmitted, "encoded_size", size, "max_payload", c.maxPayload).
+				Error("skipping unpublishable DynamoDB stream record; it must be reconciled manually")
+		default:
+			if ctx.Err() != nil {
+				return false
+			}
+			log.With(errKey, err, "sequence_number", seqNum, "retry_in", backoff.String()).
+				Error("failed to publish record; retrying")
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(backoff):
+			}
+			backoff = min(backoff*2, maxPublishBackoff)
+			continue
+		}
+
+		if _, putErr := c.checkpointKV.Put(ctx, checkpointKey, []byte(seqNum)); putErr != nil {
+			log.With(errKey, putErr, "sequence_number", seqNum).Warn("failed to update checkpoint")
+		}
+		return true
+	}
 }
 
 // getInitialIterator returns a shard iterator, resuming from the last checkpoint
@@ -218,13 +302,27 @@ func (c *TableConsumer) getInitialIterator(ctx context.Context, streamARN, shard
 		iteratorType = dynamostypes.ShardIteratorTypeTrimHorizon
 	}
 
+	iterator, err := c.getIterator(ctx, streamARN, shardID, iteratorType, sequenceNumber)
+	var trimmedErr *dynamostypes.TrimmedDataAccessException
+	if sequenceNumber != nil && errors.As(err, &trimmedErr) {
+		// The checkpoint is older than the stream's retention (24 hours), so the
+		// records after it are gone. Resume from the oldest available record
+		// rather than failing on every restart, and report the gap so that
+		// missed changes (deletions especially) can be reconciled.
+		c.logger.With(errKey, err, "shard_id", shardID, "stale_checkpoint", *sequenceNumber).
+			Error("checkpoint is older than stream retention; resuming from TRIM_HORIZON, records were lost")
+		return c.getIterator(ctx, streamARN, shardID, dynamostypes.ShardIteratorTypeTrimHorizon, nil)
+	}
+	return iterator, err
+}
+
+// getIterator calls GetShardIterator for the given position.
+func (c *TableConsumer) getIterator(ctx context.Context, streamARN, shardID string, iteratorType dynamostypes.ShardIteratorType, sequenceNumber *string) (*string, error) {
 	input := &dynamodbstreams.GetShardIteratorInput{
 		StreamArn:         aws.String(streamARN),
 		ShardId:           aws.String(shardID),
 		ShardIteratorType: iteratorType,
-	}
-	if sequenceNumber != nil {
-		input.SequenceNumber = sequenceNumber
+		SequenceNumber:    sequenceNumber,
 	}
 
 	out, err := c.streamsClient.GetShardIterator(ctx, input)
