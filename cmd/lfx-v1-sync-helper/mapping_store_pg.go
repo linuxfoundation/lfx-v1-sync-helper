@@ -132,6 +132,69 @@ func (s *pgMappingStore) Get(ctx context.Context, key string) (MappingEntry, err
 	return entry, nil
 }
 
+// ListPrefix returns every row whose key starts with prefix, keyed by
+// mapping key, with tombstoned rows as the tombstone sentinel. It is not part
+// of the MappingStore port: one-shot jobs use it to enumerate a key family the
+// way they would scan a KV subject. It is bounded by the caller's context
+// rather than the per-op timeout.
+//
+// The match is a half-open key range [prefix, prefixUpperBound(prefix)),
+// compared under the "C" collation so it matches prefixes whatever the
+// database's default collation is. That comparison cannot use the
+// primary-key index (built under the default collation), so it scans the
+// table. A one-shot lists a few key families per run, so that is accepted
+// rather than detecting the collation to pick an index-friendly query.
+func (s *pgMappingStore) ListPrefix(ctx context.Context, prefix string) (map[string][]byte, error) {
+	q := `SELECT mapping_key, mapping_value, tombstoned FROM ` + s.table + ` WHERE mapping_key COLLATE "C" >= $1 AND mapping_key COLLATE "C" < $2`
+	args := []any{prefix}
+	if upper, ok := prefixUpperBound(prefix); ok {
+		args = append(args, upper)
+	} else {
+		q = `SELECT mapping_key, mapping_value, tombstoned FROM ` + s.table + ` WHERE left(mapping_key, length($1)) = $1`
+	}
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("pgMappingStore.ListPrefix %q: %w", prefix, err)
+	}
+	defer rows.Close()
+	result := map[string][]byte{}
+	for rows.Next() {
+		var (
+			key, val   string
+			tombstoned bool
+		)
+		if err := rows.Scan(&key, &val, &tombstoned); err != nil {
+			return nil, fmt.Errorf("pgMappingStore.ListPrefix %q: %w", prefix, err)
+		}
+		if tombstoned {
+			result[key] = []byte(tombstoneMarker)
+		} else {
+			result[key] = []byte(val)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("pgMappingStore.ListPrefix %q: %w", prefix, err)
+	}
+	return result, nil
+}
+
+// prefixUpperBound returns the smallest string greater than every string
+// starting with prefix, in byte order: prefix with its last byte incremented.
+// It is only defined for a non-empty ASCII prefix (the key families are
+// ASCII), so the result stays valid UTF-8.
+func prefixUpperBound(prefix string) (string, bool) {
+	if prefix == "" {
+		return "", false
+	}
+	for i := 0; i < len(prefix); i++ {
+		if prefix[i] >= 0x7f {
+			return "", false
+		}
+	}
+	last := len(prefix) - 1
+	return prefix[:last] + string(prefix[last]+1), true
+}
+
 // Put unconditionally upserts value at key and returns the new
 // version. The version is drawn from the shared
 // v1_mappings_version_seq sequence so a delete-then-recreate cycle
