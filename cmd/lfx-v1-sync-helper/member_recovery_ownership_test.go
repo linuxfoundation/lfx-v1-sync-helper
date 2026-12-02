@@ -19,25 +19,25 @@ func TestMemberRecoveryRequiresOriginalPrimaryRecord(t *testing.T) {
 			if err := createLifecycleMember(t); err == nil {
 				t.Fatal("expected mapping failure after POST")
 			}
-			state := memberCleanupState{Primary: true, Rows: []memberCleanupRow{{ID: "record-sfid", CommitteeID: "committee-sfid", ContactID: "contact-sfid"}}}
+			state := memberCleanupState{Primary: true, Rows: []memberCleanupRow{{ID: "record-sfid", CommitteeID: "a0a000000000002AAA", ContactID: "contact-sfid"}}}
 			switch kind {
 			case "replaced":
 				state.Rows[0].Deleted = true
-				state.Rows = append(state.Rows, memberCleanupRow{ID: "replacement-record", CommitteeID: "committee-sfid", ContactID: "contact-sfid"})
+				state.Rows = append(state.Rows, memberCleanupRow{ID: "replacement-record", CommitteeID: "a0a000000000002AAA", ContactID: "contact-sfid"})
 			case "absent":
 				state.Rows = nil
 			case "duplicate":
-				state.Rows = append(state.Rows, memberCleanupRow{ID: "other-record", CommitteeID: "committee-sfid", ContactID: "contact-sfid"})
+				state.Rows = append(state.Rows, memberCleanupRow{ID: "other-record", CommitteeID: "a0a000000000002AAA", ContactID: "contact-sfid"})
 			case "replica":
 				state.Primary = false
 			case "missing record ID":
-				result, _, err := readMemberCreateResult(t.Context(), "member-uid")
+				result, _, err := readMemberCreateResult(t.Context(), "00000000-0000-4000-8000-0000000000e1")
 				if err != nil {
 					t.Fatal(err)
 				}
 				result.RecordID = ""
 				data, _ := json.Marshal(result)
-				h.seed(t, memberCreateResultKey("member-uid"), string(data))
+				h.seed(t, memberCreateResultKey("00000000-0000-4000-8000-0000000000e1"), string(data))
 			}
 			readMemberCleanupState = func(context.Context, *memberCreateResult) (memberCleanupState, error) {
 				if kind == "unavailable" {
@@ -65,7 +65,7 @@ func TestMemberRecoveryRequiresOriginalPrimaryRecord(t *testing.T) {
 			if len(h.recordedRequests()) != 1 {
 				t.Fatal("replay PATCHed an unproven/replaced membership")
 			}
-			if _, err := h.store.Get(t.Context(), "committee_member.uid.member-uid"); !errors.Is(err, ErrKeyNotFound) {
+			if _, err := h.store.Get(t.Context(), "committee_member.uid.00000000-0000-4000-8000-0000000000e1"); !errors.Is(err, ErrKeyNotFound) {
 				t.Fatal("unproven replay claimed reverse mapping")
 			}
 		})
@@ -105,7 +105,7 @@ func TestMemberRecoveryDetectsReplacementDuringPatch(t *testing.T) {
 	}
 	v1HTTPClient.Transport = &memberReconcileTransport{base: v1HTTPClient.Transport, afterPatch: func() {
 		readMemberCleanupState = func(context.Context, *memberCreateResult) (memberCleanupState, error) {
-			return memberCleanupState{Primary: true, Rows: []memberCleanupRow{{ID: "replacement-record", CommitteeID: "committee-sfid", ContactID: "contact-sfid"}}}, nil
+			return memberCleanupState{Primary: true, Rows: []memberCleanupRow{{ID: "replacement-record", CommitteeID: "a0a000000000002AAA", ContactID: "contact-sfid"}}}, nil
 		}
 	}}
 	if err := createLifecycleMember(t); !errors.Is(err, errCommitteeCreateManual) {

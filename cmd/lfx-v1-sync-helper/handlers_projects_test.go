@@ -56,7 +56,7 @@ func TestMapV1DataToProjectUpdateSettingsPayload_StaffClearFlags(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			payload, clears, err := mapV1DataToProjectUpdateSettingsPayload(context.Background(), "project-uid", tt.v1Data)
+			payload, clears, err := mapV1DataToProjectUpdateSettingsPayload(context.Background(), "00000000-0000-4000-8000-0000000000a1", tt.v1Data)
 			if err != nil {
 				t.Fatalf("mapV1DataToProjectUpdateSettingsPayload returned error: %v", err)
 			}
@@ -72,8 +72,8 @@ func TestMapV1DataToProjectUpdateSettingsPayload_StaffClearFlags(t *testing.T) {
 			if payload.OpportunityOwner != nil {
 				t.Errorf("payload.OpportunityOwner = %+v, want nil on the clear path", payload.OpportunityOwner)
 			}
-			if payload.UID == nil || *payload.UID != "project-uid" {
-				t.Errorf("payload.UID = %v, want %q", payload.UID, "project-uid")
+			if payload.UID == nil || *payload.UID != "00000000-0000-4000-8000-0000000000a1" {
+				t.Errorf("payload.UID = %v, want %q", payload.UID, "00000000-0000-4000-8000-0000000000a1")
 			}
 		})
 	}

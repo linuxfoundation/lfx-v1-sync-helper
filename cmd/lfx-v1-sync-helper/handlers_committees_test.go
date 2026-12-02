@@ -56,7 +56,9 @@ func TestCommitteeBasesEqual_BooleanOnlyDifferenceTriggersUpdate(t *testing.T) {
 		},
 		{
 			name: "ParentUID differs",
-			mut:  func(b *committeeservice.CommitteeBaseWithReadonlyAttributes) { b.ParentUID = sptr("parent-uid") },
+			mut: func(b *committeeservice.CommitteeBaseWithReadonlyAttributes) {
+				b.ParentUID = sptr("00000000-0000-4000-8000-0000000000c2")
+			},
 		},
 	}
 
@@ -133,7 +135,7 @@ func TestSeedCommitteeUpdateFromCurrentBase_PreservesCurrentValues(t *testing.T)
 		EnableVoting:    true,
 		SsoGroupEnabled: true,
 		Public:          true,
-		ParentUID:       sptr("parent-uid"),
+		ParentUID:       sptr("00000000-0000-4000-8000-0000000000c2"),
 		ExternalSources: []*committeeservice.ExternalSource{{
 			Provider: "groupsio", EntityType: "group", Label: "Existing list", URL: "https://groups.example.org/g/existing",
 		}},
@@ -172,7 +174,7 @@ func TestSeedCommitteeUpdateFromCurrentBase_PreservesCurrentValues(t *testing.T)
 	if !payload.Public {
 		t.Error("Public not seeded from currentBase; absent V1 key would clobber current true with zero-value false")
 	}
-	if payload.ParentUID == nil || *payload.ParentUID != "parent-uid" {
+	if payload.ParentUID == nil || *payload.ParentUID != "00000000-0000-4000-8000-0000000000c2" {
 		t.Errorf("ParentUID not preserved from current base: %v", payload.ParentUID)
 	}
 	// The service replaces external sources wholesale; an unrelated v1 edit must
@@ -576,11 +578,11 @@ func TestMapV1DataToCommitteeMemberVotingNone(t *testing.T) {
 				"voting_status__c": tt.votingStatus,
 			}
 
-			create, err := mapV1DataToCommitteeMemberCreatePayload(ctx, "committee-uid", v1Data)
+			create, err := mapV1DataToCommitteeMemberCreatePayload(ctx, "00000000-0000-4000-8000-0000000000c1", v1Data)
 			if err != nil {
 				t.Fatalf("create mapper: %v", err)
 			}
-			update, err := mapV1DataToCommitteeMemberUpdatePayload(ctx, "committee-uid", "member-uid", v1Data)
+			update, err := mapV1DataToCommitteeMemberUpdatePayload(ctx, "00000000-0000-4000-8000-0000000000c1", "00000000-0000-4000-8000-0000000000e1", v1Data)
 			if err != nil {
 				t.Fatalf("update mapper: %v", err)
 			}
@@ -634,11 +636,11 @@ func TestMapV1DataToCommitteeMemberOrganization(t *testing.T) {
 			t.Cleanup(func() { mappingStore = origStore })
 			v1Data := map[string]any{"contactemail__c": "member@example.com", "account__c": accountSFID}
 
-			create, err := mapV1DataToCommitteeMemberCreatePayload(context.Background(), "committee-uid", v1Data)
+			create, err := mapV1DataToCommitteeMemberCreatePayload(context.Background(), "00000000-0000-4000-8000-0000000000c1", v1Data)
 			if err != nil {
 				t.Fatalf("create mapper: %v", err)
 			}
-			update, err := mapV1DataToCommitteeMemberUpdatePayload(context.Background(), "committee-uid", "member-uid", v1Data)
+			update, err := mapV1DataToCommitteeMemberUpdatePayload(context.Background(), "00000000-0000-4000-8000-0000000000c1", "00000000-0000-4000-8000-0000000000e1", v1Data)
 			if err != nil {
 				t.Fatalf("update mapper: %v", err)
 			}

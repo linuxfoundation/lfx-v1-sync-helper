@@ -36,7 +36,7 @@ func TestLookupHandlerMappingStates(t *testing.T) {
 		getErr error
 		want   string
 	}{
-		{name: "live project", key: "project.sfid.project-1", value: new("project-uid"), want: "project-uid"},
+		{name: "live project", key: "project.sfid.project-1", value: new("00000000-0000-4000-8000-0000000000a1"), want: "00000000-0000-4000-8000-0000000000a1"},
 		{name: "compound committee", key: "committee.uid.committee-1", value: new("project-1:committee-1"), want: "project-1:committee-1"},
 		{name: "missing", key: "committee.sfid.absent", want: ""},
 		{name: "wrapped missing", key: "committee.sfid.absent", getErr: fmt.Errorf("lookup: %w", ErrKeyNotFound), want: ""},

@@ -210,6 +210,12 @@ func handleWALUpsert(ctx context.Context, walEvent *WALEvent) bool {
 	// Construct the key based on schema and table name.
 	keyPrefix := fmt.Sprintf("%s-%s", walEvent.Schema, walEvent.Table)
 	key := fmt.Sprintf("%s.%s", keyPrefix, sfid)
+	// Reject a key the sender sized or shaped before any KV operation
+	// (lfx-self-serve-ops#1933). Permanent: retrying cannot fix the event.
+	if err := validateObjectKey(key); err != nil {
+		logger.With(errKey, err, "table", walEvent.Table, "action", walEvent.Action).WarnContext(ctx, "WAL event yields an invalid v1-objects key, skipping")
+		return false
+	}
 
 	// Check if the key already exists in the KV bucket.
 	existing, err := v1KV.Get(ctx, key)
@@ -359,6 +365,12 @@ func handleWALDelete(ctx context.Context, walEvent *WALEvent) bool {
 	// Construct the key based on schema and table name.
 	keyPrefix := fmt.Sprintf("%s-%s", walEvent.Schema, walEvent.Table)
 	key := fmt.Sprintf("%s.%s", keyPrefix, sfid)
+	// Reject a key the sender sized or shaped before any KV operation
+	// (lfx-self-serve-ops#1933). Permanent: retrying cannot fix the event.
+	if err := validateObjectKey(key); err != nil {
+		logger.With(errKey, err, "table", walEvent.Table, "action", walEvent.Action).WarnContext(ctx, "WAL event yields an invalid v1-objects key, skipping")
+		return false
+	}
 
 	// Check if the key exists in the KV bucket.
 	existing, err := v1KV.Get(ctx, key)

@@ -20,7 +20,7 @@ import (
 func seedSettingsHold(t *testing.T, store *fakeMappingStore, hold committeeSettingsHold) {
 	t.Helper()
 	if hold.CommitteeUID == "" {
-		hold.CommitteeUID = "committee-uid"
+		hold.CommitteeUID = "00000000-0000-4000-8000-0000000000c1"
 	}
 	value, err := json.Marshal(hold)
 	if err != nil {
@@ -64,14 +64,14 @@ func TestCommitteeSettingHeld(t *testing.T) {
 				seedSettingsHold(t, h.store, *tt.hold)
 			}
 			if tt.raw != "" {
-				h.seed(t, committeeSettingsHoldKey("committee-uid"), tt.raw)
+				h.seed(t, committeeSettingsHoldKey("00000000-0000-4000-8000-0000000000c1"), tt.raw)
 			}
 			field := tt.field
 			if field == "" {
 				field = holdFieldEnableVoting
 			}
 			h.store.nextGetErr = tt.getErr
-			got, err := committeeSettingHeld(t.Context(), "committee-uid", field)
+			got, err := committeeSettingHeld(t.Context(), "00000000-0000-4000-8000-0000000000c1", field)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -109,7 +109,7 @@ func TestSettingsHoldV1SettingsSyncKeepsOtherSettings(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			h := setupSyncTest(t, 200, `{}`)
 			seedSettingsHold(t, h.store, heldBusinessEmail)
-			tt.v1["sfid"] = "committee-sfid"
+			tt.v1["sfid"] = "a0a000000000002AAA"
 			fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) { return tt.v1, true, nil }
 			var body map[string]any
 			setupSettingsClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -122,7 +122,7 @@ func TestSettingsHoldV1SettingsSyncKeepsOtherSettings(t *testing.T) {
 				_ = json.NewDecoder(r.Body).Decode(&body)
 				_ = json.NewEncoder(w).Encode(settingsResponseWith(false, true))
 			})
-			if err := updateCommitteeSettingsFromV1(t.Context(), "committee-uid", tt.v1, ""); err != nil {
+			if err := updateCommitteeSettingsFromV1(t.Context(), "00000000-0000-4000-8000-0000000000c1", tt.v1, ""); err != nil {
 				t.Fatal(err)
 			}
 			if (body != nil) != tt.wantPut {
@@ -138,14 +138,14 @@ func TestSettingsHoldV1SettingsSyncKeepsOtherSettings(t *testing.T) {
 
 	t.Run("hold lookup failure is retried", func(t *testing.T) {
 		setupSyncTest(t, 200, `{}`)
-		v1 := map[string]any{"sfid": "committee-sfid", "business_email_required__c": true}
+		v1 := map[string]any{"sfid": "a0a000000000002AAA", "business_email_required__c": true}
 		fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) { return v1, true, nil }
 		orig := committeeSettingHeld
 		committeeSettingHeld = func(context.Context, string, string) (bool, error) {
 			return false, wrapTransientStoreErr(errors.New("nats down"))
 		}
 		t.Cleanup(func() { committeeSettingHeld = orig })
-		err := updateCommitteeSettingsFromV1(t.Context(), "committee-uid", v1, "")
+		err := updateCommitteeSettingsFromV1(t.Context(), "00000000-0000-4000-8000-0000000000c1", v1, "")
 		if err == nil || !isTransientStoreErr(err) {
 			t.Errorf("err = %v, want a transient error", err)
 		}
@@ -156,13 +156,13 @@ func TestSettingsHoldV2SettingsEventOmitsHeldField(t *testing.T) {
 	for _, echo := range []bool{false, true} {
 		t.Run(map[bool]string{false: "not echo", true: "echo"}[echo], func(t *testing.T) {
 			h := setupSyncTest(t, 200, `{}`)
-			h.seed(t, "committee.uid.committee-uid", "project-sfid:committee-sfid")
+			h.seed(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
 			seedSettingsHold(t, h.store, heldBusinessEmail)
 			fetchCommitteeSettings = func(context.Context, string) (*committeeservice.CommitteeSettingsWithReadonlyAttributes, string, error) {
 				return &committeeservice.CommitteeSettingsWithReadonlyAttributes{MembersCanViewSocialListening: true}, "42", nil
 			}
 			if echo {
-				writePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommitteeSettings, "committee-uid")
+				writePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommitteeSettings, "00000000-0000-4000-8000-0000000000c1")
 			}
 			msg := dispatchSettings(t, "updated", map[string]any{"business_email_required": false})
 			if !msg.acked {
@@ -173,19 +173,19 @@ func TestSettingsHoldV2SettingsEventOmitsHeldField(t *testing.T) {
 				if len(requests) != 0 {
 					t.Errorf("an echo must not PATCH v1: %+v", requests)
 				}
-				if consumePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommitteeSettings, "committee-uid") {
+				if consumePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommitteeSettings, "00000000-0000-4000-8000-0000000000c1") {
 					t.Error("the echo must still consume its marker")
 				}
 				return
 			}
-			assertSyncRequest(t, h, http.MethodPatch, "/project-service/v2/projects/project-sfid/committees/committee-sfid",
+			assertSyncRequest(t, h, http.MethodPatch, "/project-service/v2/projects/a0a000000000001AAA/committees/a0a000000000002AAA",
 				map[string]any{"MembersCanViewSocialListening": true})
 		})
 	}
 
 	t.Run("hold lookup failure is retried", func(t *testing.T) {
 		h := setupSyncTest(t, 200, `{}`)
-		h.seed(t, "committee.uid.committee-uid", "project-sfid:committee-sfid")
+		h.seed(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
 		orig := committeeSettingHeld
 		committeeSettingHeld = func(context.Context, string, string) (bool, error) {
 			return false, wrapTransientStoreErr(errors.New("nats down"))
@@ -212,12 +212,12 @@ func TestSettingsHoldOmitsEnableVotingFromV1Update(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := setupSyncTest(t, 200, `{}`)
-			stubSettingsBase(t, "project-uid", nil)
+			stubSettingsBase(t, "00000000-0000-4000-8000-0000000000a1", nil)
 			if tt.hold != nil {
 				seedSettingsHold(t, h.store, *tt.hold)
 			}
 			data := map[string]any{"name": "Committee", "enable_voting": false}
-			if err := syncCommitteeUpdateToV1(t.Context(), "committee-uid", "project-a", "committee-sfid", data); err != nil {
+			if err := syncCommitteeUpdateToV1(t.Context(), "00000000-0000-4000-8000-0000000000c1", "project-a", "a0a000000000002AAA", data); err != nil {
 				t.Fatal(err)
 			}
 			requests := h.recordedRequests()
@@ -240,7 +240,7 @@ func TestSettingsHoldOmitsEnableVotingFromV1Update(t *testing.T) {
 			return false, wrapTransientStoreErr(errors.New("nats down"))
 		}
 		t.Cleanup(func() { committeeHasSettingsHold = orig })
-		if err := syncCommitteeUpdateToV1(t.Context(), "committee-uid", "project-a", "committee-sfid", map[string]any{"name": "Committee", "enable_voting": false}); err == nil {
+		if err := syncCommitteeUpdateToV1(t.Context(), "00000000-0000-4000-8000-0000000000c1", "project-a", "a0a000000000002AAA", map[string]any{"name": "Committee", "enable_voting": false}); err == nil {
 			t.Error("expected an error for redelivery")
 		}
 		if requests := h.recordedRequests(); len(requests) != 0 {
@@ -253,7 +253,7 @@ func TestSettingsHoldKeepsV2EnableVotingOnV1BaseUpdate(t *testing.T) {
 	for _, held := range []bool{false, true} {
 		t.Run(map[bool]string{false: "not held", true: "held"}[held], func(t *testing.T) {
 			h := setupSyncTest(t, 200, `{}`)
-			h.seed(t, "project.sfid.project-sfid", "project-uid")
+			h.seed(t, "project.sfid.a0a000000000001AAA", "00000000-0000-4000-8000-0000000000a1")
 			if held {
 				seedSettingsHold(t, h.store, committeeSettingsHold{State: holdStateRelaxed, RelaxedFields: []string{holdFieldEnableVoting}})
 			}
@@ -261,7 +261,7 @@ func TestSettingsHoldKeepsV2EnableVotingOnV1BaseUpdate(t *testing.T) {
 			t.Cleanup(func() { fetchCommitteeBase, committeeClient, jwtTokenCache = origFetch, origClient, origCache })
 			fetchCommitteeBase = func(context.Context, string) (*committeeservice.CommitteeBaseWithReadonlyAttributes, string, error) {
 				return &committeeservice.CommitteeBaseWithReadonlyAttributes{
-					UID: sptr("committee-uid"), ProjectUID: sptr("project-uid"), Name: sptr("Committee"), Category: sptr("Other"),
+					UID: sptr("00000000-0000-4000-8000-0000000000c1"), ProjectUID: sptr("00000000-0000-4000-8000-0000000000a1"), Name: sptr("Committee"), Category: sptr("Other"),
 				}, "etag", nil
 			}
 			jwtTokenCache = cache.New(time.Minute, time.Minute)
@@ -273,8 +273,8 @@ func TestSettingsHoldKeepsV2EnableVotingOnV1BaseUpdate(t *testing.T) {
 					return &committeeservice.CommitteeBaseWithReadonlyAttributes{}, nil
 				},
 			}
-			v1Data := map[string]any{"sfid": "committee-sfid", "mailing_list__c": "Committee", "project_name__c": "project-sfid", "type__c": "Other", "enable_voting__c": true}
-			mutated, _, err := updateCommittee(t.Context(), "committee-uid", v1Data, "")
+			v1Data := map[string]any{"sfid": "a0a000000000002AAA", "mailing_list__c": "Committee", "project_name__c": "a0a000000000001AAA", "type__c": "Other", "enable_voting__c": true}
+			mutated, _, err := updateCommittee(t.Context(), "00000000-0000-4000-8000-0000000000c1", v1Data, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -310,7 +310,7 @@ func TestSettingsHoldRequestShapes(t *testing.T) {
 	updateCommitteeSettingsFn = updateCommitteeSettingsAPI
 	t.Cleanup(func() { updateCommitteeSettingsFn = origUpdate })
 
-	if err := writeCommitteeSetting(t.Context(), "committee-uid", holdFieldBusinessEmailRequired, false, false, nil); err != nil {
+	if err := writeCommitteeSetting(t.Context(), "00000000-0000-4000-8000-0000000000c1", holdFieldBusinessEmailRequired, false, false, nil); err != nil {
 		t.Fatal(err)
 	}
 	if body["business_email_required"] != false || body["members_can_view_social_listening"] != true {
@@ -321,7 +321,7 @@ func TestSettingsHoldRequestShapes(t *testing.T) {
 			t.Errorf("settings body must omit %s: %+v", field, body)
 		}
 	}
-	if !consumePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommitteeSettings, "committee-uid") {
+	if !consumePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommitteeSettings, "00000000-0000-4000-8000-0000000000c1") {
 		t.Error("the settings write must leave a v1_to_v2 marker for its echo")
 	}
 	_ = h
@@ -340,7 +340,7 @@ func TestSettingsHoldRecheckedAfterSettingsRead(t *testing.T) {
 
 	t.Run("v1 to v2", func(t *testing.T) {
 		h := setupSyncTest(t, 200, `{}`)
-		v1 := map[string]any{"sfid": "committee-sfid", "business_email_required__c": true, "members_can_view_social_listening__c": true}
+		v1 := map[string]any{"sfid": "a0a000000000002AAA", "business_email_required__c": true, "members_can_view_social_listening__c": true}
 		fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) { return v1, true, nil }
 		relaxDuringRead(t, h)
 		origClient := committeeClient
@@ -349,19 +349,19 @@ func TestSettingsHoldRecheckedAfterSettingsRead(t *testing.T) {
 			t.Error("v1's business_email_required must not overwrite the relaxed value")
 			return nil, nil
 		}}
-		if err := updateCommitteeSettingsFromV1(t.Context(), "committee-uid", v1, ""); err != nil {
+		if err := updateCommitteeSettingsFromV1(t.Context(), "00000000-0000-4000-8000-0000000000c1", v1, ""); err != nil {
 			t.Fatal(err)
 		}
 	})
 
 	t.Run("v2 to v1", func(t *testing.T) {
 		h := setupSyncTest(t, 200, `{}`)
-		h.seed(t, "committee.uid.committee-uid", "project-sfid:committee-sfid")
+		h.seed(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
 		relaxDuringRead(t, h)
 		if msg := dispatchSettings(t, "updated", map[string]any{"business_email_required": false}); !msg.acked {
 			t.Fatal("expected ACK")
 		}
-		assertSyncRequest(t, h, http.MethodPatch, "/project-service/v2/projects/project-sfid/committees/committee-sfid",
+		assertSyncRequest(t, h, http.MethodPatch, "/project-service/v2/projects/a0a000000000001AAA/committees/a0a000000000002AAA",
 			map[string]any{"MembersCanViewSocialListening": true})
 	})
 }
@@ -397,7 +397,7 @@ func TestSettingsHoldDelayedEnableVotingEvent(t *testing.T) {
 				return &committeeservice.CommitteeBaseWithReadonlyAttributes{EnableVoting: *tt.current}, "etag", nil
 			}
 			data := map[string]any{"name": "Committee", "enable_voting": false} // the backfill's old "off" snapshot
-			if err := syncCommitteeUpdateToV1(t.Context(), "committee-uid", "project-a", "committee-sfid", data); err != nil {
+			if err := syncCommitteeUpdateToV1(t.Context(), "00000000-0000-4000-8000-0000000000c1", "project-a", "a0a000000000002AAA", data); err != nil {
 				t.Fatal(err)
 			}
 			requests := h.recordedRequests()
@@ -421,18 +421,18 @@ func TestCommitteeSettingHeldWarnsOnStaleHold(t *testing.T) {
 	t.Cleanup(func() { logger = origLogger })
 
 	seedSettingsHold(t, h.store, committeeSettingsHold{
-		CommitteeUID: "fresh-uid", State: holdStateRelaxed, CreatedAt: time.Now(), RelaxedFields: []string{holdFieldEnableVoting},
+		CommitteeUID: "00000000-0000-4000-8000-000000000007", State: holdStateRelaxed, CreatedAt: time.Now(), RelaxedFields: []string{holdFieldEnableVoting},
 	})
-	if held, err := committeeSettingHeld(t.Context(), "fresh-uid", holdFieldEnableVoting); err != nil || !held || buf.Len() != 0 {
+	if held, err := committeeSettingHeld(t.Context(), "00000000-0000-4000-8000-000000000007", holdFieldEnableVoting); err != nil || !held || buf.Len() != 0 {
 		t.Fatalf("held = %v, err = %v, log = %q", held, err, buf.String())
 	}
 	seedSettingsHold(t, h.store, committeeSettingsHold{
-		CommitteeUID: "stale-uid", State: holdStateRelaxed, CreatedAt: time.Now().Add(-2 * settingsHoldStaleAfter), RelaxedFields: []string{holdFieldEnableVoting},
+		CommitteeUID: "00000000-0000-4000-8000-000000000003", State: holdStateRelaxed, CreatedAt: time.Now().Add(-2 * settingsHoldStaleAfter), RelaxedFields: []string{holdFieldEnableVoting},
 	})
-	if held, err := committeeSettingHeld(t.Context(), "stale-uid", holdFieldEnableVoting); err != nil || !held {
+	if held, err := committeeSettingHeld(t.Context(), "00000000-0000-4000-8000-000000000003", holdFieldEnableVoting); err != nil || !held {
 		t.Fatalf("held = %v, err = %v", held, err)
 	}
-	if !strings.Contains(buf.String(), "committee settings hold is still unrestored") || !strings.Contains(buf.String(), "stale-uid") {
+	if !strings.Contains(buf.String(), "committee settings hold is still unrestored") || !strings.Contains(buf.String(), "00000000-0000-4000-8000-000000000003") {
 		t.Errorf("log = %q", buf.String())
 	}
 }

@@ -117,6 +117,15 @@ func handleKVPut(ctx context.Context, entry jetstream.KeyValueEntry) bool {
 		prefix = key[:dotIndex]
 	}
 
+	// Reference fields of the synced record types become mapping keys; skip a
+	// record whose ids are not Salesforce IDs (lfx-self-serve-ops#1933).
+	if field := invalidV1ReferenceField(prefix, v1Data); field != "" {
+		value, _ := v1Data[field].(string)
+		logger.With("key", key, "field", field, "value_length", len(value)).
+			WarnContext(ctx, "v1 record reference field is not a Salesforce ID, skipping")
+		return false
+	}
+
 	// Determine the object type based on the key prefix.
 	switch prefix {
 	case "salesforce-project__c":
@@ -215,6 +224,12 @@ func handleResourceDelete(ctx context.Context, key string, v1Data map[string]any
 
 	if sfid == "" {
 		logger.With("key", key).WarnContext(ctx, "cannot extract SFID from key for deletion")
+		return false
+	}
+	// The SFID becomes a mapping key for the synced record types
+	// (lfx-self-serve-ops#1933).
+	if _, synced := v1ReferenceFields[prefix]; synced && !isSalesforceID(sfid) {
+		logger.With("key", key, "sfid_length", len(sfid)).WarnContext(ctx, "v1 record key is not a Salesforce ID, skipping deletion")
 		return false
 	}
 
@@ -342,7 +357,8 @@ func getMappingEntryWithRetry(ctx context.Context, key string) (MappingEntry, er
 			return entry, nil
 		}
 		lastErr = err
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// An invalid key fails the same way on every attempt.
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrInvalidKey) {
 			return MappingEntry{}, err
 		}
 		if attempt == mappingGetMaxAttempts {
@@ -414,10 +430,10 @@ func (e *errTransientStore) Error() string {
 func (e *errTransientStore) Unwrap() error { return e.err }
 
 // wrapTransientStoreErr classifies a mappingStore error: ErrKeyNotFound
-// stays a plain error (treated as permanent by callers), everything
-// else becomes an *errTransientStore. Returns nil unchanged.
+// and ErrInvalidKey stay plain errors (treated as permanent by callers),
+// everything else becomes an *errTransientStore. Returns nil unchanged.
 func wrapTransientStoreErr(err error) error {
-	if err == nil || errors.Is(err, ErrKeyNotFound) {
+	if err == nil || errors.Is(err, ErrKeyNotFound) || errors.Is(err, ErrInvalidKey) {
 		return err
 	}
 	return &errTransientStore{err: err}

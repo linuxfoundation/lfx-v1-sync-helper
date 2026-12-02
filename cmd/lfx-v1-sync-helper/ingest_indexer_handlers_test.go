@@ -30,15 +30,15 @@ type indexerSyncCase struct {
 func indexerSyncCases() []indexerSyncCase {
 	return []indexerSyncCase{
 		{
-			resource: markerResourceProject, uid: "project-uid", sfid: "project-sfid",
-			path: "/project-service/v1/projects", reverse: "project-sfid",
+			resource: markerResourceProject, uid: "00000000-0000-4000-8000-0000000000a1", sfid: "a0a000000000001AAA",
+			path: "/project-service/v1/projects", reverse: "a0a000000000001AAA",
 			create:   map[string]any{"name": "Project", "slug": "project", "description": "Created", "autojoin_enabled": false},
 			wantPost: map[string]any{"Name": "Project", "Slug": "project", "ProjectType": "Project", "Description": "Created", "AutoJoinEnabled": false},
 		},
 		{
-			resource: markerResourceCommittee, uid: "committee-uid", sfid: "committee-sfid",
-			path: "/project-service/v2/projects/project-sfid/committees", reverse: "project-sfid:committee-sfid",
-			create:   map[string]any{"project_uid": "project-uid", "name": "Committee", "category": "Other", "description": "Created"},
+			resource: markerResourceCommittee, uid: "00000000-0000-4000-8000-0000000000c1", sfid: "a0a000000000002AAA",
+			path: "/project-service/v2/projects/a0a000000000001AAA/committees", reverse: "a0a000000000001AAA:a0a000000000002AAA",
+			create:   map[string]any{"project_uid": "00000000-0000-4000-8000-0000000000a1", "name": "Committee", "category": "Other", "description": "Created"},
 			wantPost: map[string]any{"Name": "Committee", "Category": "Other", "Description": "Created", "BusinessEmailRequired": false, "MembersCanViewSocialListening": false},
 		},
 	}
@@ -70,7 +70,7 @@ func (c indexerSyncCase) dispatch(t *testing.T, action string, data map[string]a
 func (c indexerSyncCase) seedParent(t *testing.T, h *syncTestHarness) {
 	t.Helper()
 	if c.resource == markerResourceCommittee {
-		h.seed(t, "project.uid.project-uid", "project-sfid")
+		h.seed(t, "project.uid.00000000-0000-4000-8000-0000000000a1", "a0a000000000001AAA")
 	}
 }
 
@@ -151,7 +151,7 @@ func TestIndexerSyncCreate_FormationLeadFlag(t *testing.T) {
 			name = "enabled"
 		}
 		t.Run(name, func(t *testing.T) {
-			h := setupSyncTest(t, http.StatusCreated, `{"ID":"project-sfid"}`)
+			h := setupSyncTest(t, http.StatusCreated, `{"ID":"a0a000000000001AAA"}`)
 			cfg.V2ToV1ProjectStaffSyncEnabled = enabled
 			origFetch, origPatch, origWrites := fetchInitialFormationSettings, patchInitialFormationLead, recentV1StaffWrites
 			recentV1StaffWrites = newV1StaffWriteLog()
@@ -304,10 +304,10 @@ func TestIndexerSyncSkipsUnmappedAndUnknownEvents(t *testing.T) {
 // (with its companion key) so later v1 edits resolve to the v2 member.
 func TestSyncCommitteeMemberCreateToV1(t *testing.T) {
 	const (
-		memberUID     = "member-uid"
-		committeeUID  = "committee-uid"
-		projectSFID   = "project-sfid"
-		committeeSFID = "committee-sfid"
+		memberUID     = "00000000-0000-4000-8000-0000000000e1"
+		committeeUID  = "00000000-0000-4000-8000-0000000000c1"
+		projectSFID   = "a0a000000000001AAA"
+		committeeSFID = "a0a000000000002AAA"
 		recordSFID    = "11111111-2222-3333-4444-555555555555"
 		contactSFID   = "lfContactSFID00001"
 	)
@@ -508,7 +508,7 @@ func TestSyncCommitteeMemberUpdateToV1Voting(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := setupSyncTest(t, http.StatusOK, `{}`)
-			if err := syncCommitteeMemberUpdateToV1(t.Context(), "member-uid", "project-sfid", "committee-sfid", "lfContactSFID00001", tt.data); err != nil {
+			if err := syncCommitteeMemberUpdateToV1(t.Context(), "00000000-0000-4000-8000-0000000000e1", "a0a000000000001AAA", "a0a000000000002AAA", "lfContactSFID00001", tt.data); err != nil {
 				t.Fatalf("syncCommitteeMemberUpdateToV1: %v", err)
 			}
 			assertMemberPatch(t, h, tt.wantBody)
@@ -523,9 +523,9 @@ func TestSyncCommitteeMemberUpdateToV1Voting(t *testing.T) {
 // X-Preserve-Omitted-Dates.
 func TestSyncCommitteeMemberUpdateToV1Role(t *testing.T) {
 	const (
-		memberUID     = "member-uid"
-		projectSFID   = "project-sfid"
-		committeeSFID = "committee-sfid"
+		memberUID     = "00000000-0000-4000-8000-0000000000e1"
+		projectSFID   = "a0a000000000001AAA"
+		committeeSFID = "a0a000000000002AAA"
 		contactSFID   = "lfContactSFID00001"
 	)
 	tests := []struct {
@@ -683,10 +683,10 @@ const testMemberOrgSFID = "001000000000001AAA"
 // the given role/voting members, the way the indexer event body is decoded.
 func committeeServiceMemberEventData(t *testing.T, roleAndVoting string) map[string]any {
 	t.Helper()
-	raw := `{"uid":"member-uid","username":"","email":"member@example.com","first_name":"Test","last_name":"Member",` +
+	raw := `{"uid":"00000000-0000-4000-8000-0000000000e1","username":"","email":"member@example.com","first_name":"Test","last_name":"Member",` +
 		`"job_title":"Engineer","appointed_by":"Community","status":"Active",` +
 		`"organization":{"id":"` + testMemberOrgSFID + `","name":"Example Org"},` +
-		`"committee_uid":"committee-uid","committee_name":"Example Committee","committee_category":"Other",` +
+		`"committee_uid":"00000000-0000-4000-8000-0000000000c1","committee_name":"Example Committee","committee_category":"Other",` +
 		roleAndVoting + `}`
 	var data map[string]any
 	if err := json.Unmarshal([]byte(raw), &data); err != nil {

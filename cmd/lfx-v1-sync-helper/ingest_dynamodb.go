@@ -105,6 +105,12 @@ func handleDynamoDBUpsert(ctx context.Context, event *DynamoDBStreamEvent) bool 
 	}
 
 	key := dynamodbKVKey(event.TableName, event.Keys)
+	// Reject a key the sender sized or shaped before any KV operation
+	// (lfx-self-serve-ops#1933). Permanent: retrying cannot fix the event.
+	if err := validateObjectKey(key); err != nil {
+		logger.With(errKey, err, "event_name", event.EventName, "table_length", len(event.TableName)).WarnContext(ctx, "DynamoDB event yields an invalid v1-objects key, skipping")
+		return false
+	}
 
 	existing, err := v1KV.Get(ctx, key)
 	if err != nil && err != jetstream.ErrKeyNotFound {
@@ -180,6 +186,12 @@ func handleDynamoDBUpsert(ctx context.Context, event *DynamoDBStreamEvent) bool 
 // Returns true only on an error that warrants a retry.
 func handleDynamoDBRemove(ctx context.Context, event *DynamoDBStreamEvent) bool {
 	key := dynamodbKVKey(event.TableName, event.Keys)
+	// Reject a key the sender sized or shaped before any KV operation
+	// (lfx-self-serve-ops#1933). Permanent: retrying cannot fix the event.
+	if err := validateObjectKey(key); err != nil {
+		logger.With(errKey, err, "event_name", event.EventName, "table_length", len(event.TableName)).WarnContext(ctx, "DynamoDB event yields an invalid v1-objects key, skipping")
+		return false
+	}
 
 	// If no old image is available, we can't create a soft delete record.
 	// This shouldn't happen in practice since DynamoDB streams are configured to include old images.

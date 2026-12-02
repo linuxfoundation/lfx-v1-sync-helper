@@ -65,7 +65,7 @@ func TestMapV1CommitteeMemberOrganizationLookup(t *testing.T) {
 					}
 					hasOrg = payload.Organization != nil
 				case "update":
-					payload, err := mapV1DataToCommitteeMemberUpdatePayload(t.Context(), "cmt-uid", "member-uid", v1Data)
+					payload, err := mapV1DataToCommitteeMemberUpdatePayload(t.Context(), "cmt-uid", "00000000-0000-4000-8000-0000000000e1", v1Data)
 					if err != nil {
 						t.Fatalf("map update payload: %v", err)
 					}
