@@ -606,9 +606,9 @@ func main() {
 	if *syncCommittee != "" {
 		if err := syncSingleCommittee(ctx, *syncCommittee, *dryRun); err != nil {
 			logger.With(errKey, err, "committee_uid", *syncCommittee).Error("error during single-committee sync")
-			os.Exit(1)
+			exitOneShot(1)
 		}
-		os.Exit(0)
+		exitOneShot(0)
 	}
 
 	// Handle --backfill-workspaces flag: backfill legacy workspaces into v2 member-service, then exit.
