@@ -280,6 +280,7 @@ func TestReconcileCommitteeMemberVotingApply(t *testing.T) {
 		liveV1        map[string]any
 		v1Found       bool
 		updateErr     error
+		recordErr     error  // fails the pre-PATCH write record
 		wantPatch     string // "" means no PATCH expected
 		wantPatched   int
 		wantEqual     int
@@ -297,6 +298,7 @@ func TestReconcileCommitteeMemberVotingApply(t *testing.T) {
 		{name: "forward owned by another member is not patched", forward: "cu:other", liveV1: votingRep, v1Found: true, wantConflicts: 1},
 		{name: "tombstoned forward is not patched", forward: tombstoneMarker, liveV1: votingRep, v1Found: true, wantConflicts: 1},
 		{name: "absent forward is not patched", liveV1: votingRep, v1Found: true, wantNoMapping: 1},
+		{name: "write record failure is not patched", forward: owned, liveV1: votingRep, v1Found: true, recordErr: errors.New("store unavailable"), wantErrored: 1},
 		{name: "forward read failure is not patched", forward: owned, forwardErr: errors.New("store unavailable"), liveV1: votingRep, v1Found: true, wantErrored: 1},
 	}
 	for _, tt := range tests {
@@ -311,6 +313,7 @@ func TestReconcileCommitteeMemberVotingApply(t *testing.T) {
 				}
 			}
 			store.nextGetErr = tt.forwardErr
+			store.nextPutErr = tt.recordErr
 
 			reconcileFetchCommitteeMemberFn = func(context.Context, string, string) (*committeeservice.CommitteeMemberFullWithReadonlyAttributes, string, error) {
 				return member(tt.liveV2), "etag", nil
@@ -337,6 +340,10 @@ func TestReconcileCommitteeMemberVotingApply(t *testing.T) {
 			applyVotingReconcilePatch(t.Context(), item, "committee_member.sfid.", "platform-community__c.", &res)
 			if patched != tt.wantPatch {
 				t.Errorf("PATCH VotingStatus = %q, want %q", patched, tt.wantPatch)
+			}
+			// Every PATCH attempt is recorded for the live no-op check first.
+			if _, err := store.Get(t.Context(), v1CommitteeMemberWriteKey(item.memberUID)); (err == nil) != (tt.wantPatch != "") {
+				t.Errorf("write record present = %v; want %v", err == nil, tt.wantPatch != "")
 			}
 			if res.patched != tt.wantPatched || res.skippedNowEqual != tt.wantEqual || res.noV1Record != tt.wantNoV1 ||
 				res.noMapping != tt.wantNoMapping || res.mappingConflicts != tt.wantConflicts || res.errored != tt.wantErrored {

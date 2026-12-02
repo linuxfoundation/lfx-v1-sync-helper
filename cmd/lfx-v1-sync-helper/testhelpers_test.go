@@ -31,13 +31,14 @@ type v1TestRequest struct {
 // dependencies are package globals, restored by Cleanup after each test.
 type syncTestHarness struct {
 	store    *fakeMappingStore
+	v1       *fakeKV
 	mu       sync.Mutex
 	requests []v1TestRequest
 }
 
 func setupSyncTest(t *testing.T, status int, response string) *syncTestHarness {
 	t.Helper()
-	h := &syncTestHarness{store: newFakeMappingStore()}
+	h := &syncTestHarness{store: newFakeMappingStore(), v1: newFakeKV()}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		request := v1TestRequest{
 			Method:               r.Method,
@@ -66,7 +67,7 @@ func setupSyncTest(t *testing.T, status int, response string) *syncTestHarness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	origCfg, origClient, origStore := cfg, v1HTTPClient, mappingStore
+	origCfg, origClient, origStore, origV1KV := cfg, v1HTTPClient, mappingStore, v1KV
 	origFetchSettings := fetchCommitteeSettings
 	origFetchV1 := fetchV1CommitteeData
 	origCreateState, origCreateV2 := readCommitteeCreateState, checkCommitteeCreateV2
@@ -86,9 +87,10 @@ func setupSyncTest(t *testing.T, status int, response string) *syncTestHarness {
 	v1HTTPClient = srv.Client()
 	v1HTTPClient.Timeout = 5 * time.Second
 	mappingStore = h.store
+	v1KV = h.v1
 	mappingGetInitialBackoff, mappingPutInitialBackoff = time.Microsecond, time.Microsecond
 	t.Cleanup(func() {
-		cfg, v1HTTPClient, mappingStore = origCfg, origClient, origStore
+		cfg, v1HTTPClient, mappingStore, v1KV = origCfg, origClient, origStore, origV1KV
 		fetchCommitteeSettings = origFetchSettings
 		fetchV1CommitteeData = origFetchV1
 		readCommitteeCreateState, checkCommitteeCreateV2 = origCreateState, origCreateV2

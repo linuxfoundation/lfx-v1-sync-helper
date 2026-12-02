@@ -182,14 +182,14 @@ var (
 // v1-mappings, for --check-committee-names lookups (which need the value,
 // not just a live/unmapped bool as lookupProjectMappingErr returns).
 func projectUIDForSFID(ctx context.Context, sfid string) (string, error) {
-	entry, err := mappingsKV.Get(ctx, projectSFIDMappingKeyPrefix+sfid)
-	switch err {
-	case nil:
-		if len(entry.Value()) == 0 || isTombstonedMapping(entry.Value()) {
+	entry, err := mappingStore.Get(ctx, projectSFIDMappingKeyPrefix+sfid)
+	switch {
+	case err == nil:
+		if len(entry.Value) == 0 || isTombstonedMapping(entry.Value) {
 			return "", fmt.Errorf("project %s has no live v2 mapping", sfid)
 		}
-		return string(entry.Value()), nil
-	case jetstream.ErrKeyNotFound, jetstream.ErrKeyDeleted:
+		return string(entry.Value), nil
+	case errors.Is(err, ErrKeyNotFound):
 		return "", fmt.Errorf("project %s has no v2 mapping", sfid)
 	default:
 		return "", fmt.Errorf("failed to look up project mapping %s: %w", sfid, err)
@@ -625,34 +625,20 @@ func formatDuplicateCommitteeNames(duplicateNames map[string][]string) string {
 	return strings.Join(groups, "; ")
 }
 
-// collectCommitteeSFIDMappingStates reads all committee.sfid.* keys from
-// KV_v1-mappings and returns both live (SFID -> v2 UID) and tombstoned
-// (SFID set) mappings.
+// collectCommitteeSFIDMappingStates reads all committee.sfid.* mappings from
+// the mode-configured store (listMappingsWithPrefix) and returns both live
+// (SFID -> v2 UID) and tombstoned (SFID set) mappings.
 func collectCommitteeSFIDMappingStates(ctx context.Context) (map[string]string, map[string]struct{}, error) {
-	const (
-		kvMappingsStream           = "KV_v1-mappings"
-		committeeSFIDSubject       = "$KV.v1-mappings.committee.sfid.*"
-		committeeSFIDSubjectPrefix = "$KV.v1-mappings.committee.sfid."
-	)
-
-	opTimeout := cfg.NATSFetchMaxWait
-	if opTimeout <= 0 {
-		opTimeout = defaultNATSFetchMaxWait
-	}
-
-	subjectData, err := scanSubjectDataFn(ctx, jsContext, kvMappingsStream, committeeSFIDSubject, opTimeout)
+	mappings, err := listMappingsWithPrefix(ctx, committeeSFIDMappingKeyPrefix)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to scan committee SFID mappings: %w", err)
 	}
 
-	live := make(map[string]string, len(subjectData))
+	live := make(map[string]string, len(mappings))
 	tombstoned := make(map[string]struct{})
 
-	for subject, data := range subjectData {
-		if !strings.HasPrefix(subject, committeeSFIDSubjectPrefix) {
-			continue
-		}
-		sfid := subject[len(committeeSFIDSubjectPrefix):]
+	for key, data := range mappings {
+		sfid := strings.TrimPrefix(key, committeeSFIDMappingKeyPrefix)
 		switch {
 		case len(data) == 0:
 			continue
@@ -710,16 +696,16 @@ func reEmitCommitteeV1Object(ctx context.Context, key string, opts backfillCommi
 	// remaining_unmapped and log it as needing a mapping repair it doesn't
 	// need.
 	mappingKey := committeeSFIDMappingKeyPrefix + candidate.sfid
-	mapping, mErr := mappingsKV.Get(ctx, mappingKey)
-	switch mErr {
-	case nil:
-		if isTombstonedMapping(mapping.Value()) {
+	mapping, mErr := mappingStore.Get(ctx, mappingKey)
+	switch {
+	case mErr == nil:
+		if isTombstonedMapping(mapping.Value) {
 			return "tombstoned_mapping", nil
 		}
-		if len(mapping.Value()) > 0 {
+		if len(mapping.Value) > 0 {
 			return "already_mapped", nil
 		}
-	case jetstream.ErrKeyNotFound, jetstream.ErrKeyDeleted:
+	case errors.Is(mErr, ErrKeyNotFound):
 		// No mapping exists yet — genuinely unmapped, proceed to re-emit.
 	default:
 		// A transient lookup failure is not the same as "no mapping":
@@ -769,11 +755,11 @@ func reEmitCommitteeV1Object(ctx context.Context, key string, opts backfillCommi
 // lookupCommitteeMapping reports whether a live (non-tombstoned)
 // committee.sfid mapping exists for sfid.
 func lookupCommitteeMapping(ctx context.Context, sfid string) bool {
-	entry, err := mappingsKV.Get(ctx, committeeSFIDMappingKeyPrefix+sfid)
+	entry, err := mappingStore.Get(ctx, committeeSFIDMappingKeyPrefix+sfid)
 	if err != nil {
 		return false
 	}
-	return len(entry.Value()) > 0 && !isTombstonedMapping(entry.Value())
+	return len(entry.Value) > 0 && !isTombstonedMapping(entry.Value)
 }
 
 // settleCommitteePoll polls lookupCommitteeMappingFn for every sfid in sfids
@@ -790,7 +776,7 @@ func settleCommitteePoll(ctx context.Context, sfids []string, timeout time.Durat
 
 	for len(pending) > 0 {
 		// Bound each lookup to the overall settle deadline: without this, a
-		// NATS outage lets every sequential mappingsKV.Get in this round
+		// store outage lets every sequential mapping lookup in this round
 		// block on the parent (unbounded) context, and the deadline check
 		// below never runs until all of them return.
 		lookupCtx, cancel := context.WithDeadline(ctx, deadline)
