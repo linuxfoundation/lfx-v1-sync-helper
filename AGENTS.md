@@ -272,6 +272,12 @@ Boot ordering (`main.go`): NATS + KV bucket handles → a KV-backed `mappingStor
   `v1-objects` via WAL; the Meltano backfill only sees it after the per-environment `tap-postgres-catalog` is
   regenerated. Existing drift is not repaired automatically.
 
+#### DynamoDB stream consumer: oversized records — lfx-self-serve-ops#1936
+
+- `cmd/dynamodb-stream-consumer` never retries a record that cannot be published: an event over the NATS `max_payload` or stream `MaxMsgSize`, or one that cannot be encoded (`isPermanentPublishError`). Before publishing, `encodeForPublish` drops `old_image` from INSERT/MODIFY, and `new_image` then `old_image` from REMOVE, listing them in `images_omitted`. An event that still does not fit is ERROR-logged with its table, keys and sequence number, and the checkpoint advances. There is no dead-letter store. Transient publish errors retry in place with exponential backoff (capped at 60s).
+- A checkpoint older than stream retention (`TrimmedDataAccessException`) resumes from `TRIM_HORIZON`, with an ERROR log naming the stale checkpoint.
+- `handleDynamoDBRemove` (`ingest_dynamodb.go`): a REMOVE without `old_image` marks the stored `v1-objects` entry deleted (adds the `_sdc_*` markers to the stored value). It is a no-op if no entry is stored or the entry is already deleted. A failed read of the stored entry NAKs the message for redelivery rather than ACKing it.
+
 ### Python ETL (Meltano)
 
 #### Configuration Structure
