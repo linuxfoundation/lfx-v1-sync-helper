@@ -402,26 +402,43 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Initialize a KV-backed mappingStore immediately so one-shot backfills
-	// that read/write mappings do not hit a nil interface. The
-	// mode-configured mappingStore for the long-running service path (which
-	// may open a Postgres pool for dual/postgres modes) is set later, after
-	// all one-shot branches have exited. This intentionally keeps every
-	// one-shot on the KV backend regardless of V1_MAPPINGS_STORE_MODE:
-	// Postgres is not part of the one-shot contract yet, and the migration
-	// story assumes the KV bucket stays authoritative for the offline
-	// backfill window (LFXV2-2985).
+	// One-shot jobs read and write the same v1-mappings backend as the
+	// deployment: in postgres mode the KV bucket is no longer written, so a
+	// KV-backed one-shot would read stale mappings (re-emitting records that
+	// are already mapped) and write where the service never reads.
+	// openOneShotMappingStore follows V1_MAPPINGS_STORE_MODE without applying
+	// schema. --reconcile-project-staff-file opens its own read-only reader,
+	// and --backfill-v1-mappings-to-postgres copies the KV bucket by design,
+	// so both keep the KV adapter, which also keeps mappingStore non-nil.
+	// The long-running service path wires its store with initMappingStore
+	// after every one-shot branch has exited.
 	mappingStore = newKVMappingStore(mappingsKV)
+	closeOneShotStore := func() {}
+	if oneShotCount > 0 && staffInput == nil && !*doBackfillV1MappingsToPG {
+		store, closeStore, err := openOneShotMappingStore(ctx, cfg, mappingsKV)
+		if err != nil {
+			logger.With(errKey, err, "mode", string(cfg.V1MappingsStoreMode)).Error("error initializing v1-mappings store")
+			os.Exit(1)
+		}
+		mappingStore, closeOneShotStore = store, closeStore
+		logger.With("mode", string(cfg.V1MappingsStoreMode)).Info("v1-mappings store initialized for one-shot")
+	}
+	// exitOneShot drains the dual-mode mirror queue and closes the Postgres
+	// pool before exiting, since os.Exit skips deferred calls.
+	exitOneShot := func(code int) {
+		closeOneShotStore()
+		os.Exit(code)
+	}
 
 	// Handle --backfill-acs-project flag: populate v2 project settings from ACS grants, then exit.
 	if *doBackfillACSProject {
 		logger.With("dry_run", *dryRun).Info("starting ACS project grants backfill")
 		if err := backfillACSProjectGrants(ctx, *dryRun); err != nil {
 			logger.With(errKey, err).Error("error during ACS project grants backfill")
-			os.Exit(1)
+			exitOneShot(1)
 		}
 		logger.Info("ACS project grants backfill completed successfully")
-		os.Exit(0)
+		exitOneShot(0)
 	}
 	if *doBackfillFormationLeads {
 		result, err := backfillFormationLeads(ctx, *dryRun, *backfillLimit, *emitRate)
@@ -431,9 +448,9 @@ func main() {
 			Info("formation lead backfill summary")
 		if err != nil {
 			logger.With(errKey, err).Error("formation lead backfill failed")
-			os.Exit(1)
+			exitOneShot(1)
 		}
-		os.Exit(0)
+		exitOneShot(0)
 	}
 
 	// Handle --backfill-projects flag: re-emit v1 projects with no v2 mapping
@@ -457,10 +474,10 @@ func main() {
 		res, err := backfillProjects(ctx, opts)
 		if err != nil {
 			logger.With(errKey, err).Error("error during project backfill")
-			os.Exit(1)
+			exitOneShot(1)
 		}
 		logger.With(res.logFields()...).Info("project backfill completed successfully")
-		os.Exit(0)
+		exitOneShot(0)
 	}
 	if *doBackfillProjectClassifications {
 		result, err := backfillProjectClassifications(ctx, *dryRun, *backfillLimit, *emitRate)
@@ -470,9 +487,9 @@ func main() {
 			Info("project classification backfill summary")
 		if err != nil {
 			logger.With(errKey, err).Error("project classification backfill failed")
-			os.Exit(1)
+			exitOneShot(1)
 		}
-		os.Exit(0)
+		exitOneShot(0)
 	}
 
 	// Handle --backfill-committees flag: re-emit v1 committees with no v2
@@ -496,10 +513,10 @@ func main() {
 		res, err := backfillCommittees(ctx, opts)
 		if err != nil {
 			logger.With(errKey, err).Error("error during committee backfill")
-			os.Exit(1)
+			exitOneShot(1)
 		}
 		logger.With(res.logFields()...).Info("committee backfill completed successfully")
-		os.Exit(0)
+		exitOneShot(0)
 	}
 
 	// Handle --backfill-committee-members flag: re-emit unmapped v1 members of
@@ -518,43 +535,19 @@ func main() {
 			emitRate:        *emitRate,
 			settleTimeout:   *settleTimeout,
 		}
-		// Unlike the other one-shots, this backfill reads and writes the
-		// mappings the live service uses (member mappings it waits for, and
-		// the settings holds its guards read), so it opens the mode-configured
-		// store: in postgres mode the KV bucket is no longer written. A dry
-		// run opens the same backend for reading only, with no schema apply
-		// and no dual-mode mirror worker.
-		initStore := initMappingStore
-		if *dryRun {
-			initStore = initReadOnlyMappingStore
-		}
-		memberStore, err := initStore(ctx, cfg, mappingsKV)
-		if err != nil {
-			logger.With(errKey, err).Error("error initializing v1-mappings store")
-			os.Exit(1)
-		}
-		mappingStore = memberStore
-		closeMemberStore := func() {
-			if closer, ok := mappingStore.(interface{ Close() error }); ok {
-				if err := closer.Close(); err != nil {
-					logger.With(errKey, err).Warn("error draining mapping store")
-				}
-			}
-			if pgPool != nil {
-				pgPool.Close()
-			}
-		}
+		// This backfill reads and writes the mappings the live service uses
+		// (member mappings it waits for, and the settings holds its guards
+		// read) through the shared one-shot store opened above for
+		// V1_MAPPINGS_STORE_MODE. A dry run writes nothing to it.
 		if *abandonHold != "" {
 			uids := parseStagePrefixList(*abandonHold)
 			logger.With("dry_run", *dryRun, "force", *forceBackfill, "committee_uids", uids, "v1_mappings_store_mode", cfg.V1MappingsStoreMode).
 				Info("abandoning committee settings holds")
-			err = abandonCommitteeSettingsHolds(ctx, uids, *dryRun, *forceBackfill)
-			closeMemberStore()
-			if err != nil {
+			if err := abandonCommitteeSettingsHolds(ctx, uids, *dryRun, *forceBackfill); err != nil {
 				logger.With(errKey, err).Error("error abandoning committee settings holds")
-				os.Exit(1)
+				exitOneShot(1)
 			}
-			os.Exit(0)
+			exitOneShot(0)
 		}
 		logger.With(
 			"dry_run", *dryRun, "relax_committee_settings", *relaxCommitteeSettings, "committees", opts.committees,
@@ -562,12 +555,11 @@ func main() {
 			"v1_mappings_store_mode", cfg.V1MappingsStoreMode,
 		).Info("starting committee member backfill")
 		_, err = backfillCommitteeMembers(ctx, opts)
-		closeMemberStore()
 		if err != nil {
 			logger.With(errKey, err).Error("error during committee member backfill")
-			os.Exit(1)
+			exitOneShot(1)
 		}
-		os.Exit(0)
+		exitOneShot(0)
 	}
 
 	// Handle --backfill-acs-org flag: populate v2 b2b_org settings from ACS org grants, then exit.
@@ -575,10 +567,10 @@ func main() {
 		logger.With("dry_run", *dryRun).Info("starting ACS org grants backfill")
 		if err := backfillACSOrgGrants(ctx, *dryRun); err != nil {
 			logger.With(errKey, err).Error("error during ACS org grants backfill")
-			os.Exit(1)
+			exitOneShot(1)
 		}
 		logger.Info("ACS org grants backfill completed successfully")
-		os.Exit(0)
+		exitOneShot(0)
 	}
 
 	// Handle --sync-user flag: sync profile and alternate emails for a single user, then exit.
@@ -586,9 +578,9 @@ func main() {
 		logger.With("username", *syncUser, "dry_run", *dryRun).Info("starting single-user sync")
 		if err := syncSingleUser(ctx, *syncUser, *dryRun); err != nil {
 			logger.With(errKey, err).Error("error during single-user sync")
-			os.Exit(1)
+			exitOneShot(1)
 		}
-		os.Exit(0)
+		exitOneShot(0)
 	}
 
 	// Handle --sync-users-file flag: batch sync from a file of usernames.
@@ -597,7 +589,7 @@ func main() {
 		result, err := syncUsersFromFile(ctx, *syncUsersFile, *dryRun)
 		if err != nil {
 			logger.With(errKey, err).Error("error during batch user sync")
-			os.Exit(1)
+			exitOneShot(1)
 		}
 		logger.With(
 			"users_processed", result.processed,
@@ -605,9 +597,9 @@ func main() {
 			"users_failed", result.failed,
 		).Info("batch user sync completed")
 		if result.failed > 0 {
-			os.Exit(1)
+			exitOneShot(1)
 		}
-		os.Exit(0)
+		exitOneShot(0)
 	}
 
 	// Handle --sync-committee flag: sync a single committee from v2 to v1, then exit.
@@ -624,10 +616,10 @@ func main() {
 		logger.With("dry_run", *dryRun).Info("starting workspace backfill")
 		if err := backfillWorkspaces(ctx, *dryRun); err != nil {
 			logger.With(errKey, err).Error("error during workspace backfill")
-			os.Exit(1)
+			exitOneShot(1)
 		}
 		logger.Info("workspace backfill completed successfully")
-		os.Exit(0)
+		exitOneShot(0)
 	}
 
 	// Handle --backfill-committee-member-mappings flag: repair committee-member
@@ -638,7 +630,7 @@ func main() {
 		res, err := backfillCommitteeMemberMappings(ctx, *dryRun)
 		if err != nil {
 			logger.With(errKey, err).Error("error during committee-member reverse-mapping backfill")
-			os.Exit(1)
+			exitOneShot(1)
 		}
 		logger.With(
 			"inspected", res.inspected,
@@ -650,7 +642,7 @@ func main() {
 			"tombstoned", res.tombstoned,
 			"conflicted", res.conflicted,
 		).Info("committee-member reverse-mapping backfill completed successfully")
-		os.Exit(0)
+		exitOneShot(0)
 	}
 
 	// Handle --backfill-committee-member-names flag: populate first_name/last_name
@@ -661,7 +653,7 @@ func main() {
 		res, err := backfillCommitteeMemberNames(ctx, *dryRun)
 		if err != nil {
 			logger.With(errKey, err).Error("error during committee-member name backfill")
-			os.Exit(1)
+			exitOneShot(1)
 		}
 		logger.With(
 			"inspected", res.inspected,
@@ -672,7 +664,7 @@ func main() {
 			"dry_run", res.dryRun,
 			"errored", res.errored,
 		).Info("committee-member name backfill completed successfully")
-		os.Exit(0)
+		exitOneShot(0)
 	}
 
 	// Handle --reconcile-committee-member-voting flag: PATCH v1 committee member
@@ -683,16 +675,16 @@ func main() {
 		res, err := reconcileCommitteeMemberVoting(ctx, reconcileCommitteeMemberVotingOpts{dryRun: *dryRun, emitRate: *emitRate})
 		if err != nil {
 			logger.With(append(res.logFields(), errKey, err)...).Error("error during committee-member voting reconciliation")
-			os.Exit(1)
+			exitOneShot(1)
 		}
 		// Per-member failures do not stop the run, but this Job is the repair
 		// step, so they must fail it rather than leave drift behind a success.
 		if res.errored > 0 {
 			logger.With(res.logFields()...).Error("committee-member voting reconciliation completed with errors")
-			os.Exit(1)
+			exitOneShot(1)
 		}
 		logger.With(res.logFields()...).Info("committee-member voting reconciliation completed successfully")
-		os.Exit(0)
+		exitOneShot(0)
 	}
 
 	// Handle --reconcile-project-staff-file: report executive director /

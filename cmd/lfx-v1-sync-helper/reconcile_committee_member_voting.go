@@ -312,21 +312,18 @@ var (
 // mapping for members created in Self Serve before lfx-self-serve#4079, so
 // their later v1 edits reach v2. Existing mapping keys are never overwritten.
 //
-// Enumeration uses ScanSubjectData (sequential GetMsg / next_by_subj), never a
-// consumer, for the same reasons as the other one-shot jobs (see nats_scan.go).
+// KV streams are enumerated with ScanSubjectData (sequential GetMsg /
+// next_by_subj), never a consumer, for the same reasons as the other one-shot
+// jobs (see nats_scan.go). Mappings come from the mode-configured store via
+// listMappingsWithPrefix, so a postgres-mode run never reads the stale bucket.
 func reconcileCommitteeMemberVoting(ctx context.Context, opts reconcileCommitteeMemberVotingOpts) (reconcileCommitteeMemberVotingResult, error) {
 	const (
 		committeeMembersStream     = "KV_committee-members"
 		committeeMembersSubject    = "$KV.committee-members.*"
 		committeeMembersSubjectPfx = "$KV.committee-members."
 
-		mappingsStream      = "KV_v1-mappings"
-		reverseSubject      = "$KV.v1-mappings.committee_member.uid.*"
-		reverseSubjectPfx   = "$KV.v1-mappings.committee_member.uid."
-		companionSubject    = "$KV.v1-mappings.committee_member.record_sfid.*"
-		companionSubjectPfx = "$KV.v1-mappings.committee_member.record_sfid."
-		forwardSubject      = "$KV.v1-mappings.committee_member.sfid.*"
-		forwardSubjectPfx   = "$KV.v1-mappings.committee_member.sfid."
+		reverseKeyPrefix   = "committee_member.uid."
+		companionKeyPrefix = "committee_member.record_sfid."
 
 		v1ObjectsStream         = "KV_v1-objects"
 		v1ObjectSubject         = "$KV.v1-objects.platform-community__c.*"
@@ -346,13 +343,24 @@ func reconcileCommitteeMemberVoting(ctx context.Context, opts reconcileCommittee
 	}
 
 	scan := func(stream, subject, prefix string) (map[string][]byte, error) {
-		subjects, err := ScanSubjectData(ctx, jsContext, stream, subject, opTimeout)
+		subjects, err := scanSubjectDataFn(ctx, jsContext, stream, subject, opTimeout)
 		if err != nil {
 			return nil, fmt.Errorf("failed to enumerate %s (%s): %w", stream, subject, err)
 		}
 		out := make(map[string][]byte, len(subjects))
 		for s, v := range subjects {
 			out[strings.TrimPrefix(s, prefix)] = v
+		}
+		return out, nil
+	}
+	listMappings := func(prefix string) (map[string][]byte, error) {
+		mappings, err := listMappingsWithPrefix(ctx, prefix)
+		if err != nil {
+			return nil, fmt.Errorf("failed to enumerate %s* mappings: %w", prefix, err)
+		}
+		out := make(map[string][]byte, len(mappings))
+		for k, v := range mappings {
+			out[strings.TrimPrefix(k, prefix)] = v
 		}
 		return out, nil
 	}
@@ -368,15 +376,15 @@ func reconcileCommitteeMemberVoting(ctx context.Context, opts reconcileCommittee
 	if err != nil {
 		return res, err
 	}
-	reverseRaw, err := scan(mappingsStream, reverseSubject, reverseSubjectPfx)
+	reverseRaw, err := listMappings(reverseKeyPrefix)
 	if err != nil {
 		return res, err
 	}
-	companionRaw, err := scan(mappingsStream, companionSubject, companionSubjectPfx)
+	companionRaw, err := listMappings(companionKeyPrefix)
 	if err != nil {
 		return res, err
 	}
-	forwardRaw, err := scan(mappingsStream, forwardSubject, forwardSubjectPfx)
+	forwardRaw, err := listMappings(forwardMappingKeyPrefix)
 	if err != nil {
 		return res, err
 	}

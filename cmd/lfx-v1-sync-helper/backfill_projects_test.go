@@ -433,11 +433,11 @@ func TestIncludesFormation(t *testing.T) {
 }
 
 func TestReEmitV1ObjectPropagatesTransientMappingLookupError(t *testing.T) {
-	origV1KV, origMappingsKV := v1KV, mappingsKV
+	origV1KV, origMappingStore := v1KV, mappingStore
 	origCfg := cfg
 	t.Cleanup(func() {
 		v1KV = origV1KV
-		mappingsKV = origMappingsKV
+		mappingStore = origMappingStore
 		cfg = origCfg
 	})
 
@@ -457,7 +457,7 @@ func TestReEmitV1ObjectPropagatesTransientMappingLookupError(t *testing.T) {
 		t.Fatalf("failed to seed objectsKV: %v", err)
 	}
 	v1KV = objectsKV
-	mappingsKV = &erroringGetKV{err: errors.New("transient NATS timeout")}
+	mappingStore = newKVMappingStore(&erroringGetKV{err: errors.New("transient NATS timeout")})
 
 	_, err = reEmitV1Object(context.Background(), "salesforce-project__c.a0912345", backfillProjectsOptions{})
 	if err == nil {
@@ -466,11 +466,11 @@ func TestReEmitV1ObjectPropagatesTransientMappingLookupError(t *testing.T) {
 }
 
 func TestReEmitV1ObjectRevalidatesStageAgainstFreshRead(t *testing.T) {
-	origV1KV, origMappingsKV := v1KV, mappingsKV
+	origV1KV, origMappingStore := v1KV, mappingStore
 	origCfg := cfg
 	t.Cleanup(func() {
 		v1KV = origV1KV
-		mappingsKV = origMappingsKV
+		mappingStore = origMappingStore
 		cfg = origCfg
 	})
 
@@ -494,7 +494,7 @@ func TestReEmitV1ObjectRevalidatesStageAgainstFreshRead(t *testing.T) {
 		t.Fatalf("failed to seed objectsKV: %v", err)
 	}
 	v1KV = objectsKV
-	mappingsKV = newFakeKV()
+	mappingStore = newKVMappingStore(newFakeKV())
 
 	opts := backfillProjectsOptions{excludeStagePrefixes: []string{"Formation"}}
 	reason, err := reEmitV1Object(context.Background(), "salesforce-project__c.a0912345", opts)
@@ -507,11 +507,11 @@ func TestReEmitV1ObjectRevalidatesStageAgainstFreshRead(t *testing.T) {
 }
 
 func TestReEmitV1ObjectRejectsUnauthorizedFormationOnFreshRead(t *testing.T) {
-	origV1KV, origMappingsKV := v1KV, mappingsKV
+	origV1KV, origMappingStore := v1KV, mappingStore
 	origCfg := cfg
 	t.Cleanup(func() {
 		v1KV = origV1KV
-		mappingsKV = origMappingsKV
+		mappingStore = origMappingStore
 		cfg = origCfg
 	})
 
@@ -534,7 +534,7 @@ func TestReEmitV1ObjectRejectsUnauthorizedFormationOnFreshRead(t *testing.T) {
 		t.Fatalf("failed to seed objectsKV: %v", err)
 	}
 	v1KV = objectsKV
-	mappingsKV = newFakeKV()
+	mappingStore = newKVMappingStore(newFakeKV())
 
 	reason, err := reEmitV1Object(context.Background(), "salesforce-project__c.a0912345", backfillProjectsOptions{})
 	if err != nil {
@@ -546,11 +546,11 @@ func TestReEmitV1ObjectRejectsUnauthorizedFormationOnFreshRead(t *testing.T) {
 }
 
 func TestReEmitV1ObjectRechecksDependenciesAgainstFreshRead(t *testing.T) {
-	origV1KV, origMappingsKV := v1KV, mappingsKV
+	origV1KV, origMappingStore := v1KV, mappingStore
 	origCfg := cfg
 	t.Cleanup(func() {
 		v1KV = origV1KV
-		mappingsKV = origMappingsKV
+		mappingStore = origMappingStore
 		cfg = origCfg
 	})
 
@@ -576,7 +576,7 @@ func TestReEmitV1ObjectRechecksDependenciesAgainstFreshRead(t *testing.T) {
 		t.Fatalf("failed to seed objectsKV: %v", err)
 	}
 	v1KV = objectsKV
-	mappingsKV = newFakeKV() // no mapping for a0999999 — parent is unmapped
+	mappingStore = newKVMappingStore(newFakeKV()) // no mapping for a0999999 — parent is unmapped
 
 	reason, err := reEmitV1Object(context.Background(), "salesforce-project__c.a0912345", backfillProjectsOptions{})
 	if err != nil {
@@ -588,12 +588,12 @@ func TestReEmitV1ObjectRechecksDependenciesAgainstFreshRead(t *testing.T) {
 }
 
 func TestReEmitV1ObjectRechecksSlugAgainstFreshRead(t *testing.T) {
-	origV1KV, origMappingsKV := v1KV, mappingsKV
+	origV1KV, origMappingStore := v1KV, mappingStore
 	origCfg := cfg
 	origSlugFn := getProjectUIDBySlugFn
 	t.Cleanup(func() {
 		v1KV = origV1KV
-		mappingsKV = origMappingsKV
+		mappingStore = origMappingStore
 		cfg = origCfg
 		getProjectUIDBySlugFn = origSlugFn
 	})
@@ -614,7 +614,7 @@ func TestReEmitV1ObjectRechecksSlugAgainstFreshRead(t *testing.T) {
 		t.Fatalf("failed to seed objectsKV: %v", err)
 	}
 	v1KV = objectsKV
-	mappingsKV = newFakeKV()
+	mappingStore = newKVMappingStore(newFakeKV())
 
 	// The slug now resolves to a v2 project — e.g. created by an earlier
 	// candidate in this same run — even though the scan-time --check-slugs

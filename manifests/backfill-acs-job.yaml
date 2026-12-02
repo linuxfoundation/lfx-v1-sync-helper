@@ -3,7 +3,7 @@
 #
 # One-shot Job to backfill ACS user grants into v2 project settings
 # (Writers, Auditors, MeetingCoordinators). Reads all SFID→UID mappings from the
-# v1-mappings KV bucket, fetches ACS grantusers per project, and merges them
+# v1-mappings store the deployment uses, fetches ACS grantusers per project, and merges them
 # additively into v2 project settings. Existing v2 entries are never removed.
 #
 # To run the org pass only, change args to ["--backfill-acs-org"].
@@ -30,6 +30,16 @@
 #
 # Clean up (auto-cleans after 1h via ttlSecondsAfterFinished):
 #   kubectl --context lfx-v2-prod -n v1-sync-helper delete job backfill-acs
+#
+# Mapping store: this Job reads (and, for the repair jobs, writes) the same
+# v1-mappings backend as the deployment. dev and prod run
+# V1_MAPPINGS_STORE_MODE=postgres (lfx-v2-argocd
+# values/<env>/lfx-v1-sync-helper.yaml), so the Job sets the same mode and the
+# Postgres fields from v1-sync-helper-secrets. Keep the mode equal to the
+# deployment's: in kv mode against a postgres deployment the Job reads stale
+# mappings (a re-emit backfill would re-create records that are already
+# mapped) and writes where the deployment never reads. The Job never creates
+# the v1_mappings table; it fails if the table is missing.
 ---
 apiVersion: batch/v1
 kind: Job
@@ -60,6 +70,36 @@ spec:
           imagePullPolicy: IfNotPresent
           args: ["--backfill-acs-project"]
           env:
+            # v1-mappings store — must match the deployment (postgres in dev and
+            # prod). Same Secret and keys as the chart's database.external "fields"
+            # shape.
+            - name: V1_MAPPINGS_STORE_MODE
+              value: "postgres"
+            - name: V1_MAPPINGS_PGHOST
+              valueFrom:
+                secretKeyRef:
+                  key: host
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGPORT
+              valueFrom:
+                secretKeyRef:
+                  key: port
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGUSER
+              valueFrom:
+                secretKeyRef:
+                  key: username
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: password
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGDATABASE
+              valueFrom:
+                secretKeyRef:
+                  key: dbname
+                  name: v1-sync-helper-secrets
             - name: NATS_URL
               value: "nats://lfx-platform-nats.lfx.svc.cluster.local:4222"
             - name: AUTH0_TENANT

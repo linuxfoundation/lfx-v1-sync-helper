@@ -96,24 +96,3 @@ func initMappingStore(ctx context.Context, cfg *Config, kv jetstream.KeyValue) (
 		return nil, fmt.Errorf("invalid v1-mappings store mode %q", cfg.V1MappingsStoreMode)
 	}
 }
-
-// initReadOnlyMappingStore opens the backend a dry run reads, without the
-// writes initMappingStore makes on start: no schema.Apply (DDL under an
-// advisory lock) and no dual-store mirror worker. In dual mode reads go to the
-// authoritative KV bucket, so no Postgres pool is opened; in postgres mode the
-// pool is opened as is and stored in pgPool for the caller to close.
-func initReadOnlyMappingStore(ctx context.Context, cfg *Config, kv jetstream.KeyValue) (MappingStore, error) {
-	switch cfg.V1MappingsStoreMode {
-	case V1MappingsStoreModeKV, V1MappingsStoreModeDual:
-		return newKVMappingStore(kv), nil
-	case V1MappingsStoreModePostgres:
-		pool, err := initPGPool(ctx, cfg)
-		if err != nil {
-			return nil, fmt.Errorf("v1-mappings store (%s): %w", cfg.V1MappingsStoreMode, err)
-		}
-		pgPool = pool
-		return newPGMappingStore(pool), nil
-	default:
-		return nil, fmt.Errorf("invalid v1-mappings store mode %q", cfg.V1MappingsStoreMode)
-	}
-}

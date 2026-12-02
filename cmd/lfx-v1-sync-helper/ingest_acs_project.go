@@ -120,51 +120,24 @@ func backfillACSProjectGrants(ctx context.Context, dryRun bool) error {
 	return nil
 }
 
-// collectProjectSFIDMappings reads all project.sfid.* keys from the
-// KV_v1-mappings JetStream stream and returns a map of v1 SFID → v2 project
-// UID.
-//
-// Uses ScanSubjectData for sequential GetMsg (next_by_subj) iteration instead
-// of an ephemeral consumer. KV_v1-mappings in prod has 34M sequences; a
-// DeliverAllPolicy consumer saturates NATS server CPU and causes heartbeat
-// failures. ScanSubjectData returns payloads directly so no separate
-// mappingStore.Get per subject is needed.
+// collectProjectSFIDMappings reads all live project.sfid.* mappings from the
+// mode-configured store (listMappingsWithPrefix) and returns a map of v1 SFID
+// → v2 project UID. In kv and dual modes listMappingsWithPrefix enumerates the
+// KV_v1-mappings stream with ScanSubjectData (sequential GetMsg, never an
+// ephemeral consumer, which saturates NATS server CPU at prod scale).
 func collectProjectSFIDMappings(ctx context.Context) (map[string]string, error) {
-	const (
-		// kvMappingsStream is the JetStream stream backing the v1-mappings KV
-		// bucket.
-		kvMappingsStream = "KV_v1-mappings"
-
-		// projectSFIDSubject is the NATS subject filter for project SFID mapping
-		// entries.
-		projectSFIDSubject = "$KV.v1-mappings.project.sfid.*"
-
-		// projectSFIDSubjectPrefix is stripped from the subject to extract the
-		// SFID.
-		projectSFIDSubjectPrefix = "$KV.v1-mappings.project.sfid."
-	)
-
-	opTimeout := cfg.NATSFetchMaxWait
-	if opTimeout <= 0 {
-		opTimeout = defaultNATSFetchMaxWait
-	}
-
-	subjectData, err := ScanSubjectData(ctx, jsContext, kvMappingsStream, projectSFIDSubject, opTimeout)
+	data, err := listMappingsWithPrefix(ctx, projectSFIDMappingKeyPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("failed to scan project SFID mappings: %w", err)
 	}
 
-	mappings := make(map[string]string, len(subjectData))
+	mappings := make(map[string]string, len(data))
 
-	for subject, data := range subjectData {
-		if !strings.HasPrefix(subject, projectSFIDSubjectPrefix) {
+	for key, value := range data {
+		if isTombstonedMapping(value) || len(value) == 0 {
 			continue
 		}
-		sfid := subject[len(projectSFIDSubjectPrefix):]
-		if isTombstonedMapping(data) || len(data) == 0 {
-			continue
-		}
-		mappings[sfid] = string(data)
+		mappings[strings.TrimPrefix(key, projectSFIDMappingKeyPrefix)] = string(value)
 	}
 
 	return mappings, nil

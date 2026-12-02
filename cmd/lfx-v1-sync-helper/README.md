@@ -461,7 +461,9 @@ See the Helm chart in `./charts/lfx-v1-sync-helper` for deployment configuration
 
 The binary supports one-shot commands that exit after completing their task.
 
-**`--backfill-acs-project`** — merges ACS user grants into v2 project settings (`Writers`, `Auditors`, `MeetingCoordinators`). Reads SFID→UID mappings from the `v1-mappings` KV bucket. Additive-only (never removes existing entries) and idempotent. Supports `--dry-run` to preview without writing.
+Every one-shot that reads or writes v1-mappings uses the same backend as the deployment, selected by `V1_MAPPINGS_STORE_MODE` (postgres in dev and prod, with `V1_MAPPINGS_PG*` or `V1_MAPPINGS_DATABASE_URL`). A one-shot never creates the `v1_mappings` table and fails if it is missing. Run a one-shot with the deployment's mode: in kv mode against a postgres deployment it reads stale mappings (a re-emit backfill would re-create records that are already mapped) and writes where the deployment never reads. Exceptions: `--backfill-v1-mappings-to-postgres` always reads the KV bucket (it copies it), and `--reconcile-project-staff-file` opens its own read-only reader. `v1-objects` is always read from KV.
+
+**`--backfill-acs-project`** — merges ACS user grants into v2 project settings (`Writers`, `Auditors`, `MeetingCoordinators`). Reads SFID→UID mappings from the configured v1-mappings store. Additive-only (never removes existing entries) and idempotent. Supports `--dry-run` to preview without writing.
 
 **`--backfill-acs-org`** — merges ACS org grants (`company-admin` → `writer`, `viewer` → `auditor`) into v2 b2b_org settings. Reads live LF member org SFIDs from the `v1-objects` KV bucket (`salesforce_b2b-Account.*` keys, filtered to `IsDeleted=false` and `IsMember__c=true`). The b2b_org UID is the 18-char normalized SFID (`sfutil.Normalize18`) — no network round-trip. Requires `MEMBER_SERVICE_URL`. Additive-only and idempotent. Supports `--dry-run`. End-of-run summary includes: `orgs_total`, `orgs_changed`, `writers_added`, `auditors_added`, `orgs_skipped`, `errors`.
 

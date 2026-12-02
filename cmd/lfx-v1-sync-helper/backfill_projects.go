@@ -784,37 +784,24 @@ func allDepsResolved(c projectCandidate, resolved map[string]bool) bool {
 	return true
 }
 
-// collectProjectSFIDMappingStates reads all project.sfid.* keys from
-// KV_v1-mappings and returns both live (SFID -> v2 UID) and tombstoned (SFID
-// set) mappings. Unlike collectProjectSFIDMappings (ingest_acs_project.go),
-// tombstones are preserved rather than discarded: the backfill's candidate
-// selection must exclude tombstoned SFIDs (a deliberate v2 delete) from the
-// unmapped set, not just live ones.
+// collectProjectSFIDMappingStates reads all project.sfid.* mappings from the
+// mode-configured store (listMappingsWithPrefix) and returns both live (SFID ->
+// v2 UID) and tombstoned (SFID set) mappings. Unlike
+// collectProjectSFIDMappings (ingest_acs_project.go), tombstones are preserved
+// rather than discarded: the backfill's candidate selection must exclude
+// tombstoned SFIDs (a deliberate v2 delete) from the unmapped set, not just
+// live ones.
 func collectProjectSFIDMappingStates(ctx context.Context) (map[string]string, map[string]struct{}, error) {
-	const (
-		kvMappingsStream         = "KV_v1-mappings"
-		projectSFIDSubject       = "$KV.v1-mappings.project.sfid.*"
-		projectSFIDSubjectPrefix = "$KV.v1-mappings.project.sfid."
-	)
-
-	opTimeout := cfg.NATSFetchMaxWait
-	if opTimeout <= 0 {
-		opTimeout = defaultNATSFetchMaxWait
-	}
-
-	subjectData, err := ScanSubjectData(ctx, jsContext, kvMappingsStream, projectSFIDSubject, opTimeout)
+	mappings, err := listMappingsWithPrefix(ctx, projectSFIDMappingKeyPrefix)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to scan project SFID mappings: %w", err)
 	}
 
-	live := make(map[string]string, len(subjectData))
+	live := make(map[string]string, len(mappings))
 	tombstoned := make(map[string]struct{})
 
-	for subject, data := range subjectData {
-		if !strings.HasPrefix(subject, projectSFIDSubjectPrefix) {
-			continue
-		}
-		sfid := subject[len(projectSFIDSubjectPrefix):]
+	for key, data := range mappings {
+		sfid := strings.TrimPrefix(key, projectSFIDMappingKeyPrefix)
 		switch {
 		case len(data) == 0:
 			continue
@@ -896,16 +883,16 @@ func reEmitV1Object(ctx context.Context, key string, opts backfillProjectsOption
 	}
 
 	mappingKey := projectSFIDMappingKeyPrefix + candidate.sfid
-	mapping, mErr := mappingsKV.Get(ctx, mappingKey)
-	switch mErr {
-	case nil:
-		if isTombstonedMapping(mapping.Value()) {
+	mapping, mErr := mappingStore.Get(ctx, mappingKey)
+	switch {
+	case mErr == nil:
+		if isTombstonedMapping(mapping.Value) {
 			return "tombstoned_mapping", nil
 		}
-		if len(mapping.Value()) > 0 {
+		if len(mapping.Value) > 0 {
 			return "already_mapped", nil
 		}
-	case jetstream.ErrKeyNotFound, jetstream.ErrKeyDeleted:
+	case errors.Is(mErr, ErrKeyNotFound):
 		// No mapping exists yet — genuinely unmapped, proceed to re-emit.
 	default:
 		// A transient lookup failure is not the same as "no mapping": treating
@@ -927,23 +914,23 @@ func reEmitV1Object(ctx context.Context, key string, opts backfillProjectsOption
 // lookupProjectMapping reports whether a live (non-tombstoned) project.sfid
 // mapping exists for sfid.
 func lookupProjectMapping(ctx context.Context, sfid string) bool {
-	entry, err := mappingsKV.Get(ctx, projectSFIDMappingKeyPrefix+sfid)
+	entry, err := mappingStore.Get(ctx, projectSFIDMappingKeyPrefix+sfid)
 	if err != nil {
 		return false
 	}
-	return len(entry.Value()) > 0 && !isTombstonedMapping(entry.Value())
+	return len(entry.Value) > 0 && !isTombstonedMapping(entry.Value)
 }
 
 // lookupProjectMappingErr is the error-propagating counterpart to
 // lookupProjectMapping: it distinguishes a confirmed absent/tombstoned
 // mapping from a transient NATS lookup failure, so callers don't silently
-// treat a KV error the same as "genuinely unmapped".
+// treat a store error the same as "genuinely unmapped".
 func lookupProjectMappingErr(ctx context.Context, sfid string) (bool, error) {
-	entry, err := mappingsKV.Get(ctx, projectSFIDMappingKeyPrefix+sfid)
-	switch err {
-	case nil:
-		return len(entry.Value()) > 0 && !isTombstonedMapping(entry.Value()), nil
-	case jetstream.ErrKeyNotFound, jetstream.ErrKeyDeleted:
+	entry, err := mappingStore.Get(ctx, projectSFIDMappingKeyPrefix+sfid)
+	switch {
+	case err == nil:
+		return len(entry.Value) > 0 && !isTombstonedMapping(entry.Value), nil
+	case errors.Is(err, ErrKeyNotFound):
 		return false, nil
 	default:
 		return false, fmt.Errorf("failed to look up project mapping %s: %w", sfid, err)
@@ -964,7 +951,7 @@ func settlePoll(ctx context.Context, sfids []string, timeout time.Duration) map[
 
 	for len(pending) > 0 {
 		// Bound each lookup to the overall settle deadline: without this, a
-		// NATS outage lets every sequential mappingsKV.Get in this round block
+		// store outage lets every sequential mapping lookup in this round block
 		// on the parent (unbounded) context, and the deadline check below
 		// never runs until all of them return — turning a nominal two-minute
 		// settle phase into hours.
