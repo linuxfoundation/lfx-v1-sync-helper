@@ -508,7 +508,7 @@ func TestSyncCommitteeMemberUpdateToV1Voting(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := setupSyncTest(t, http.StatusOK, `{}`)
-			if err := syncCommitteeMemberUpdateToV1(t.Context(), "member-uid", "project-sfid", "committee-sfid", "lfContactSFID00001", tt.data); err != nil {
+			if err := syncCommitteeMemberUpdateToV1(t.Context(), "member-uid", "project-sfid", "committee-sfid", "lfContactSFID00001", "", tt.data); err != nil {
 				t.Fatalf("syncCommitteeMemberUpdateToV1: %v", err)
 			}
 			assertMemberPatch(t, h, tt.wantBody)
@@ -596,7 +596,7 @@ func TestSyncCommitteeMemberUpdateToV1Role(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := setupSyncTest(t, http.StatusOK, `{}`)
-			if err := syncCommitteeMemberUpdateToV1(t.Context(), memberUID, projectSFID, committeeSFID, contactSFID, tt.data); err != nil {
+			if err := syncCommitteeMemberUpdateToV1(t.Context(), memberUID, projectSFID, committeeSFID, contactSFID, "", tt.data); err != nil {
 				t.Fatalf("syncCommitteeMemberUpdateToV1: %v", err)
 			}
 			assertMemberPatch(t, h, tt.wantBody)
@@ -607,7 +607,7 @@ func TestSyncCommitteeMemberUpdateToV1Role(t *testing.T) {
 	t.Run("pending v1_to_v2 marker suppresses the echo", func(t *testing.T) {
 		h := setupSyncTest(t, http.StatusOK, `{}`)
 		writePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, memberUID)
-		if err := syncCommitteeMemberUpdateToV1(t.Context(), memberUID, projectSFID, committeeSFID, contactSFID, roleData); err != nil {
+		if err := syncCommitteeMemberUpdateToV1(t.Context(), memberUID, projectSFID, committeeSFID, contactSFID, "", roleData); err != nil {
 			t.Fatalf("syncCommitteeMemberUpdateToV1: %v", err)
 		}
 		if requests := h.recordedRequests(); len(requests) != 0 {
@@ -620,7 +620,7 @@ func TestSyncCommitteeMemberUpdateToV1Role(t *testing.T) {
 	})
 	t.Run("v1 API failure is returned for redelivery", func(t *testing.T) {
 		h := setupSyncTest(t, http.StatusServiceUnavailable, `{"error":"unavailable"}`)
-		if err := syncCommitteeMemberUpdateToV1(t.Context(), memberUID, projectSFID, committeeSFID, contactSFID, roleData); err == nil {
+		if err := syncCommitteeMemberUpdateToV1(t.Context(), memberUID, projectSFID, committeeSFID, contactSFID, "", roleData); err == nil {
 			t.Fatal("syncCommitteeMemberUpdateToV1 error = nil; want the transient API error")
 		}
 		assertMemberPatch(t, h, map[string]any{"Role": "Chair", "RoleStartDate": "2026-01-01", "RoleEndDate": ""})
