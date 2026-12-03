@@ -1122,14 +1122,18 @@ func mapV2MemberUpdatePayload(ctx context.Context, data map[string]any) (project
 // See the dispatcher for why the consume cannot live here.
 func syncCommitteeMemberDeleteToV1(ctx context.Context, memberUID, projectSFID, committeeSFID string, target memberV1Target) error {
 	memberSFID, recordSFID := target.ContactSFID, target.RecordSFID
-	log := logger.With("member_uid", memberUID, "project_sfid", projectSFID, "committee_sfid", committeeSFID, "member_sfid", memberSFID, "record_sfid", recordSFID)
+	log := logger.With("member_uid", memberUID, "project_sfid", projectSFID, "committee_sfid", committeeSFID, "member_sfid", memberSFID)
 	// A companion record proven not to address this membership may be another
 	// member's: key neither the echo marker nor the forward tombstone on it.
 	// The forward tombstone then uses the contact key with its owner check.
+	// The companion key itself is keyed by member UID, so it is tombstoned
+	// whenever a record SFID was known (a no-op if it was never written).
 	tombstoneCompanion := recordSFID != ""
 	if target.RecordMismatch {
+		log = log.With("rejected_record_sfid", recordSFID)
 		recordSFID = ""
 	}
+	log = log.With("record_sfid", recordSFID)
 	if target.AlreadyAbsent {
 		log.InfoContext(ctx, "v1 committee member record is already deleted, tombstoning mappings without a v1 DELETE")
 		tombstoneCommitteeMemberDeleteMappings(ctx, log, memberUID, "", recordSFID, tombstoneCompanion)
@@ -1154,9 +1158,12 @@ func syncCommitteeMemberDeleteToV1(ctx context.Context, memberUID, projectSFID, 
 	// back to the pre-fix retry-until-tombstone-lands cycle in
 	// handleCommitteeMemberDelete — an accepted degradation for an
 	// already-corrupted mapping state, not the common path.
-	if recordSFID != "" {
+	switch {
+	case recordSFID != "":
 		writePendingMarker(ctx, markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, recordSFID)
-	} else {
+	case target.RecordMismatch:
+		log.WarnContext(ctx, "companion record does not address this membership; skipping v2_to_v1 delete marker so another member's record is not silenced — the WAL echo of this delete is not suppressed")
+	default:
 		log.WarnContext(ctx, "no record SFID available; skipping v2_to_v1 delete marker write — WAL echo may trigger the pre-fix retry-until-tombstone cycle")
 	}
 

@@ -306,6 +306,11 @@ func TestRepairCommitteeMemberDeletes404ReReadsRecordState(t *testing.T) {
 			if (res.alreadyAbsent == 1) != tc.wantAbsent || (res.errors == 1) != tc.wantErrored || res.deleted != 0 {
 				t.Errorf("result = %+v; want already_absent=%v errors=%v", res, tc.wantAbsent, tc.wantErrored)
 			}
+			// A confirmed-absent 404 keeps the marker (as the live path
+			// does); an error removes it.
+			if got := consumePendingMarker(t.Context(), markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, repairRecordOrphan); got != tc.wantAbsent {
+				t.Errorf("marker present = %v, want %v", got, tc.wantAbsent)
+			}
 		})
 	}
 }
