@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -264,11 +265,22 @@ func processCommitteeMemberIndexingEvent(ctx context.Context, subject string, da
 				WarnContext(ctx, "committee member reverse mapping has unexpected format, skipping")
 			return nil
 		}
-		// Prefer the contact SFID (v1 API "MemberID"); fall back to the record SFID
-		// for mappings written before this field existed.
+		// The PATCH path id must be the contact SFID: v1 looks the member up by
+		// contact_name__c and answers 404 for a record SFID. For a legacy
+		// reverse mapping that holds the record SFID, resolve the contact from
+		// the v1 record (lfx-self-serve-ops#2153).
 		memberSFID := contactSFID
 		if memberSFID == "" {
-			memberSFID = recordSFID
+			target, err := resolveCommitteeMemberV1Target(ctx, event.ObjectID, projectSFID, committeeSFID, recordSFID, "")
+			if err != nil {
+				return err
+			}
+			if target.AlreadyAbsent {
+				logger.With("member_uid", event.ObjectID, "record_sfid", recordSFID, "committee_sfid", committeeSFID).
+					InfoContext(ctx, "v1 committee member record is deleted, skipping update sync")
+				return nil
+			}
+			memberSFID = target.ContactSFID
 		}
 		logger.With("member_uid", event.ObjectID, "member_sfid", memberSFID, "committee_sfid", committeeSFID, "project_sfid", projectSFID).
 			InfoContext(ctx, "committee member updated in v2 — syncing to v1")
@@ -330,22 +342,18 @@ func processCommitteeMemberIndexingEvent(ctx context.Context, subject string, da
 				WarnContext(ctx, "committee member reverse mapping has unexpected format, skipping")
 			return nil
 		}
-		// Prefer the contact SFID (v1 API "MemberID"); fall back to the record SFID
-		// for mappings not yet backfilled to carry a contact SFID.
-		apiMemberSFID := contactSFID
-		if apiMemberSFID == "" {
-			apiMemberSFID = recordSFID
+		// The DELETE path id must be the contact SFID: v1 matches it against
+		// contact_name__c, so a legacy record-SFID reverse mapping would 404
+		// and leave the row in place (lfx-self-serve-ops#2153). Resolve it from
+		// the v1 record when the record SFID is known.
+		target, err := resolveCommitteeMemberV1Target(ctx, event.ObjectID, projectSFID, committeeSFID, recordSFID, contactSFID)
+		if err != nil {
+			return err
 		}
-		// The record sfid needed to tombstone the v1 forward mapping is not part of
-		// the reverse mapping value itself (see parseCommitteeMemberReverseMapping);
-		// resolve it from the auxiliary key when the reverse mapping's own third
-		// field wasn't a record sfid.
-		if recordSFID == "" {
-			recordSFID = resolveCommitteeMemberRecordSFID(ctx, event.ObjectID)
-		}
-		logger.With("member_uid", event.ObjectID, "member_sfid", apiMemberSFID, "record_sfid", recordSFID, "committee_sfid", committeeSFID, "project_sfid", projectSFID).
+		logger.With("member_uid", event.ObjectID, "member_sfid", target.ContactSFID, "record_sfid", target.RecordSFID,
+			"contact_source", target.ContactSource, "committee_sfid", committeeSFID, "project_sfid", projectSFID).
 			InfoContext(ctx, "committee member deleted in v2 — syncing deletion to v1")
-		return syncCommitteeMemberDeleteToV1(ctx, event.ObjectID, projectSFID, committeeSFID, apiMemberSFID, recordSFID)
+		return syncCommitteeMemberDeleteToV1(ctx, event.ObjectID, projectSFID, committeeSFID, target)
 
 	default:
 		logger.With("action", event.Action, "subject", subject).
@@ -856,6 +864,25 @@ func syncCommitteeMemberCreateToV1(ctx context.Context, memberUID, committeeUID,
 		log.WarnContext(ctx, "missing email for committee member create sync, skipping")
 		return nil
 	}
+	// The echo of a v1-originated create can arrive before its mappings are
+	// written. A fresh pre-create claim for this committee + email marks it as
+	// such; skip it before any create_attempt fence is written
+	// (lfx-self-serve-ops#2152).
+	if claimed, err := hasFreshMemberCreateClaim(ctx, committeeUID, email); err != nil {
+		return err // transient: mapping store unavailable, redeliver
+	} else if claimed {
+		log.InfoContext(ctx, "skipping echo of v1-originated committee member create (fresh pre-create claim)")
+		return nil
+	}
+	// The v1→v2 path writes the reverse mapping before releasing its claim, so
+	// a create that completed between the reverse lookup above and the claim
+	// read is visible here. Without this re-check that interleaving would POST.
+	if _, err := mappingStore.Get(ctx, reverseKey); err == nil {
+		log.DebugContext(ctx, "committee member mapped while checking its create claim — skipping reverse sync")
+		return nil
+	} else if !errors.Is(err, ErrKeyNotFound) {
+		return err // transient: mapping store unavailable, redeliver
+	}
 
 	payload := projectServiceCommitteeMemberCreate{Email: email}
 	if firstName, ok := data["first_name"].(string); ok {
@@ -1027,8 +1054,10 @@ func completeMemberCreate(ctx context.Context, memberUID string, recorded *membe
 }
 
 // syncCommitteeMemberUpdateToV1 patches a v1 committee member to match the v2 state.
-// memberSFID is the PATCH path id (the contact SFID, or the record SFID for
-// legacy reverse mappings). recordSFID is the platform-community__c record SFID
+// memberSFID is the PATCH path id, always the contact SFID: for a legacy
+// record-SFID reverse mapping the dispatcher resolves it from the v1 record
+// (resolveCommitteeMemberV1Target, lfx-self-serve-ops#2153). recordSFID is the
+// platform-community__c record SFID
 // when the reverse mapping carries it; otherwise it is resolved from the
 // committee_member.record_sfid.<uid> companion for the no-op check.
 //
@@ -1115,8 +1144,9 @@ func mapV2MemberUpdatePayload(ctx context.Context, data map[string]any) (project
 }
 
 // syncCommitteeMemberDeleteToV1 deletes a v1 committee member that was deleted in v2.
-// memberSFID is the contact SFID (v1 API "MemberID") used for the delete call itself.
-// recordSFID is the platform-community__c record sfid that the forward mapping
+// target.ContactSFID (memberSFID below) is the contact SFID (v1 API "MemberID") used
+// for the delete call itself; it is never the record SFID (lfx-self-serve-ops#2153).
+// target.RecordSFID (recordSFID below) is the platform-community__c record sfid that the forward mapping
 // "committee_member.sfid.<sfid>" (handlers_committees.go) is keyed on for
 // v1-originated members. It is tombstoned separately so a later v1-originated delete
 // for the same record does not find a stale mapping and retry deleting the
@@ -1136,8 +1166,28 @@ func mapV2MemberUpdatePayload(ctx context.Context, data map[string]any) (project
 // (processCommitteeMemberIndexingEvent case "deleted") BEFORE reaching
 // this function, so any v1-originated echo is short-circuited there.
 // See the dispatcher for why the consume cannot live here.
-func syncCommitteeMemberDeleteToV1(ctx context.Context, memberUID, projectSFID, committeeSFID, memberSFID, recordSFID string) error {
-	log := logger.With("member_uid", memberUID, "project_sfid", projectSFID, "committee_sfid", committeeSFID, "member_sfid", memberSFID, "record_sfid", recordSFID)
+func syncCommitteeMemberDeleteToV1(ctx context.Context, memberUID, projectSFID, committeeSFID string, target memberV1Target) error {
+	memberSFID, recordSFID := target.ContactSFID, target.RecordSFID
+	log := logger.With("member_uid", memberUID, "project_sfid", projectSFID, "committee_sfid", committeeSFID, "member_sfid", memberSFID)
+	// A companion record proven not to address this membership may be another
+	// member's: key neither the echo marker nor the forward tombstone on it.
+	// The forward tombstone then uses the contact key with its owner check.
+	// The companion key itself is keyed by member UID, so it is tombstoned
+	// whenever a record SFID was known (a no-op if it was never written).
+	tombstoneCompanion := recordSFID != ""
+	if target.RecordMismatch {
+		log = log.With("rejected_record_sfid", recordSFID)
+		recordSFID = ""
+	}
+	log = log.With("record_sfid", recordSFID)
+	if target.AlreadyAbsent {
+		log.InfoContext(ctx, "v1 committee member record is already deleted, tombstoning mappings without a v1 DELETE")
+		tombstoneCommitteeMemberDeleteMappings(ctx, log, memberUID, "", recordSFID, tombstoneCompanion)
+		return nil
+	}
+	if memberSFID == "" {
+		return fmt.Errorf("%w: no contact SFID to delete committee member %s in v1", errCommitteeCreateManual, memberUID)
+	}
 
 	// Record that we're about to delete the v1 committee member so the
 	// resulting WAL soft-delete event can identify itself as our own
@@ -1154,16 +1204,24 @@ func syncCommitteeMemberDeleteToV1(ctx context.Context, memberUID, projectSFID, 
 	// back to the pre-fix retry-until-tombstone-lands cycle in
 	// handleCommitteeMemberDelete — an accepted degradation for an
 	// already-corrupted mapping state, not the common path.
-	if recordSFID != "" {
+	switch {
+	case recordSFID != "":
 		writePendingMarker(ctx, markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, recordSFID)
-	} else {
+	case target.RecordMismatch:
+		log.WarnContext(ctx, "companion record does not address this membership; skipping v2_to_v1 delete marker so another member's record is not silenced — the WAL echo of this delete is not suppressed")
+	default:
 		log.WarnContext(ctx, "no record SFID available; skipping v2_to_v1 delete marker write — WAL echo may trigger the pre-fix retry-until-tombstone cycle")
 	}
 
-	if err := deleteV1CommitteeMember(ctx, projectSFID, committeeSFID, memberSFID); err != nil {
-		// v1 DELETE failed. Roll back the marker (if written) so an
-		// unrelated v1-originated WAL soft-delete for the same record
-		// SFID within the freshness window is not silenced by
+	err := deleteV1CommitteeMember(ctx, projectSFID, committeeSFID, memberSFID)
+	if errors.Is(err, errV1CommitteeMemberNotFound) {
+		err = confirmV1CommitteeMemberAbsent(ctx, log, target)
+	}
+	if err != nil {
+		// v1 DELETE failed, or its 404 is contradicted by a live v1 record.
+		// Roll back the marker (if written) so an unrelated v1-originated
+		// WAL soft-delete for the same record SFID within the freshness
+		// window is not silenced by
 		// handleCommitteeMemberDelete. deletePendingMarker is a no-op
 		// on empty identifier, so the guard above is preserved.
 		if recordSFID != "" {
@@ -1173,13 +1231,57 @@ func syncCommitteeMemberDeleteToV1(ctx context.Context, memberUID, projectSFID, 
 		return err // transient: trigger redeliver
 	}
 
+	tombstoneCommitteeMemberDeleteMappings(ctx, log, memberUID, memberSFID, recordSFID, tombstoneCompanion)
+	log.InfoContext(ctx, "successfully deleted committee member in v1 from indexer event")
+	return nil
+}
+
+// confirmV1CommitteeMemberAbsent decides whether a v1 404 for the target's
+// contact SFID proves the member's row is gone. For a target resolved from a
+// live v1-objects record the record is re-read: still live means the row may
+// remain (a contact that changed since, or replica lag on someone else's
+// delete), so an error wrapping errCommitteeCreatePending is returned and the
+// event is retried after a delay, re-resolving from the fresh record. Only an
+// explicitly deleted record confirms the 404; a key now missing from
+// v1-objects proves nothing and fails closed (errCommitteeCreateManual). A
+// target whose contact SFID came from a contact-form reverse mapping keeps
+// the earlier behavior: the 404 means already deleted.
+func confirmV1CommitteeMemberAbsent(ctx context.Context, log *slog.Logger, target memberV1Target) error {
+	if !target.RecordLive {
+		log.InfoContext(ctx, "v1 committee member already absent on delete (404 for contact SFID), treating as deleted")
+		return nil
+	}
+	state, err := v1MemberRecordStateAfter404(ctx, target.RecordSFID)
+	if err != nil {
+		return err
+	}
+	switch state {
+	case v1ObjectLive:
+		log.ErrorContext(ctx, "v1 returned 404 for the committee member's contact SFID but its v1 record is still live; not tombstoning mappings, will retry")
+		return fmt.Errorf("%w: v1 404 for contact %s but record %s is still live", errCommitteeCreatePending, target.ContactSFID, target.RecordSFID)
+	case v1ObjectMissing:
+		// The record was live when resolved; a key now missing (not
+		// deleted) proves nothing about the v1 row.
+		return fmt.Errorf("%w: v1 404 for contact %s and record %s is now missing from v1-objects without a delete", errCommitteeCreateManual, target.ContactSFID, target.RecordSFID)
+	}
+	log.InfoContext(ctx, "v1 committee member already absent on delete (404, record deleted in v1-objects), treating as deleted")
+	return nil
+}
+
+// tombstoneCommitteeMemberDeleteMappings tombstones the forward, companion and
+// reverse mappings of a member whose v1 row is gone. memberSFID is the contact
+// SFID, used for the forward-key fallback when recordSFID is unknown; it may
+// be empty. tombstoneCompanion tombstones the committee_member.record_sfid
+// companion, which is keyed by member UID and so is this member's even when
+// recordSFID was withheld. Failures are ERROR-logged for manual reconciliation.
+func tombstoneCommitteeMemberDeleteMappings(ctx context.Context, log *slog.Logger, memberUID, memberSFID, recordSFID string, tombstoneCompanion bool) {
 	// Tombstones use putMappingWithRetry via tombstoneMapping. Terminal failure
 	// leaves the mapping live: the create-path loop guard would incorrectly skip
 	// a legitimate re-sync, and a replayed delete would look up a stale SFID
 	// triple against a v1 record that no longer exists. Escalated to ERROR so
 	// ops can reconcile.
 	forwardSFID := recordSFID
-	if forwardSFID == "" {
+	if forwardSFID == "" && memberSFID != "" {
 		entry, err := getMappingEntryWithRetry(ctx, "committee_member.sfid."+memberSFID)
 		if err != nil && !errors.Is(err, ErrKeyNotFound) {
 			log.With(errKey, err).ErrorContext(ctx, "failed to read committee member forward mapping after bounded retry — manual reconciliation may be required")
@@ -1195,7 +1297,7 @@ func syncCommitteeMemberDeleteToV1(ctx context.Context, memberUID, projectSFID, 
 	} else if err := tombstoneMapping(ctx, "committee_member.sfid."+forwardSFID); err != nil {
 		log.With(errKey, err).ErrorContext(ctx, "failed to tombstone committee member forward mapping after v1 delete — mapping still points at a deleted v1 member; manual reconciliation required")
 	}
-	if recordSFID != "" {
+	if tombstoneCompanion {
 		if err := tombstoneMapping(ctx, committeeMemberRecordSFIDKey(memberUID)); err != nil {
 			log.With(errKey, err).ErrorContext(ctx, "failed to tombstone committee member record sfid mapping after v1 delete — manual reconciliation required")
 		}
@@ -1203,9 +1305,6 @@ func syncCommitteeMemberDeleteToV1(ctx context.Context, memberUID, projectSFID, 
 	if err := tombstoneMapping(ctx, "committee_member.uid."+memberUID); err != nil {
 		log.With(errKey, err).ErrorContext(ctx, "failed to tombstone committee member reverse mapping after v1 delete — create-path loop guard will skip legitimate re-sync until reconciled")
 	}
-
-	log.InfoContext(ctx, "successfully deleted committee member in v1 from indexer event")
-	return nil
 }
 
 // resolveOrgIDFromEventData extracts and resolves an organization SFID from committee member event data.
@@ -1967,7 +2066,9 @@ func splitThreeParts(s string) (string, string, string, bool) {
 // a value written by a new pod, or vice versa. Only the meaning of X has changed over
 // time:
 //   - projectSFID:committeeSFID:recordSFID  (pre-fix; X is the platform-community__c
-//     record sfid, a UUID; this is the poisoned form that causes v1 deletes to 404)
+//     record sfid, a UUID; this is the poisoned form that made v1 deletes 404. The
+//     delete path now resolves the contact SFID from the v1 record instead, see
+//     resolveCommitteeMemberV1Target; lfx-self-serve-ops#2153)
 //   - projectSFID:committeeSFID:contactSFID (post-fix; X is contact_name__c, the v1 API
 //     "MemberID" that DELETE/PATCH .../committees/{c}/members/{MemberID} matches on)
 //

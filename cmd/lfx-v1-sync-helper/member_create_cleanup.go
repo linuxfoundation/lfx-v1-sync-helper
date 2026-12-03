@@ -145,7 +145,10 @@ func finishRecordedMemberCleanup(ctx context.Context, uid string, result *member
 		}
 		if shouldDelete {
 			writePendingMarker(ctx, markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, result.RecordID)
-			if err := deleteV1CommitteeMember(ctx, result.ProjectSFID, result.CommitteeSFID, result.MemberID); err != nil {
+			// MemberID is the contact SFID from the create response, and
+			// verifyMemberCleanupTarget proved it addresses the recorded row,
+			// so a 404 means that row is already gone.
+			if err := deleteV1CommitteeMember(ctx, result.ProjectSFID, result.CommitteeSFID, result.MemberID); err != nil && !errors.Is(err, errV1CommitteeMemberNotFound) {
 				deletePendingMarker(ctx, markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, result.RecordID)
 				logger.With(errKey, err, "member_uid", uid, "record_sfid", result.RecordID).
 					ErrorContext(ctx, "member DELETE outcome unresolved; dispatch fence prevents another DELETE; manual reconciliation may be required")

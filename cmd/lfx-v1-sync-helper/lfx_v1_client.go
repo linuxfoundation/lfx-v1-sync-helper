@@ -995,7 +995,18 @@ func updateV1CommitteeMember(ctx context.Context, projectSFID, committeeSFID, me
 	return nil
 }
 
-// deleteV1CommitteeMember removes a member from a committee via the Project Service v2 API.
+// errV1CommitteeMemberNotFound is returned by deleteV1CommitteeMember when v1
+// answers 404: no platform-community__c row matches the project, committee and
+// contact SFID in the path (project-management matches all three exactly).
+// The caller decides whether that proves the member is gone: it does only when
+// the path id is a contact SFID that addressed this member's row
+// (lfx-self-serve-ops#2153).
+var errV1CommitteeMemberNotFound = errors.New("v1 committee member not found")
+
+// deleteV1CommitteeMember removes a member from a committee via the Project
+// Service v2 API. memberSFID must be the member's contact SFID (contact_name__c,
+// the v1 API MemberID), never the platform-community__c record SFID. A 404 is
+// returned as errV1CommitteeMemberNotFound.
 func deleteV1CommitteeMember(ctx context.Context, projectSFID, committeeSFID, memberSFID string) error {
 	apiURL := fmt.Sprintf("%sproject-service/v2/projects/%s/committees/%s/members/%s", cfg.LFXAPIGateway.String(), projectSFID, committeeSFID, memberSFID)
 
@@ -1015,12 +1026,8 @@ func deleteV1CommitteeMember(ctx context.Context, projectSFID, committeeSFID, me
 	respBody, _ := io.ReadAll(resp.Body)
 	logger.DebugContext(ctx, "deleteV1CommitteeMember response", "status", resp.StatusCode, "body", string(respBody))
 
-	// Treat 404 as already-deleted (idempotent — safe for JetStream redelivery when V1
-	// completed the delete but its response was lost).
 	if resp.StatusCode == http.StatusNotFound {
-		logger.With("project_sfid", projectSFID, "committee_sfid", committeeSFID, "member_sfid", memberSFID).
-			InfoContext(ctx, "v1 committee member already absent on delete, treating as success")
-		return nil
+		return fmt.Errorf("%w: project %s committee %s member %s", errV1CommitteeMemberNotFound, projectSFID, committeeSFID, memberSFID)
 	}
 	if resp.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("project service returned status %d deleting member %s from committee %s: %s", resp.StatusCode, memberSFID, committeeSFID, string(respBody))
@@ -1050,24 +1057,56 @@ func parseWebsiteURL(website string) string {
 // This abstraction should be used for all v1-objects bucket reads to ensure consistent
 // dual-format handling across the codebase.
 func getV1ObjectData(ctx context.Context, key string) (map[string]any, bool, error) {
+	data, state, err := readV1ObjectState(ctx, key)
+	if err != nil {
+		return nil, false, err
+	}
+	if state != v1ObjectLive {
+		return nil, false, nil
+	}
+	return data, true, nil
+}
+
+// v1ObjectState distinguishes why a v1-objects read found no live record.
+type v1ObjectState int
+
+const (
+	// v1ObjectLive is a decoded record that is not deleted.
+	v1ObjectLive v1ObjectState = iota
+	// v1ObjectDeleted is a record the replica explicitly marks deleted: the
+	// tombstone sentinel, a WAL _sdc_deleted_at or isdeleted. Every v1-objects
+	// writer (WAL, DynamoDB consumer, Meltano) marks deletes this way.
+	v1ObjectDeleted
+	// v1ObjectMissing is a key the bucket has never held (or no longer
+	// holds): no evidence either way about the source row. This includes a
+	// native KV DELETE/PURGE: jetstream KeyValue.Get reports it as
+	// ErrKeyNotFound, and no writer issues one, so it can only come from
+	// bucket housekeeping and says nothing about the v1 row.
+	v1ObjectMissing
+)
+
+// readV1ObjectState is getV1ObjectData with the "not live" cases kept apart,
+// for callers that must only act on explicit evidence that a row was deleted.
+func readV1ObjectState(ctx context.Context, key string) (map[string]any, v1ObjectState, error) {
 	entry, err := v1KV.Get(ctx, key)
 	if err != nil {
-		if err == jetstream.ErrKeyNotFound || err == jetstream.ErrKeyDeleted {
-			return nil, false, nil
+		switch {
+		case errors.Is(err, jetstream.ErrKeyNotFound), errors.Is(err, jetstream.ErrKeyDeleted):
+			return nil, v1ObjectMissing, nil
 		}
-		return nil, false, fmt.Errorf("failed to get data from v1-objects KV bucket: %w", err)
+		return nil, v1ObjectMissing, fmt.Errorf("failed to get data from v1-objects KV bucket: %w", err)
 	}
 
 	// Check if this is a tombstone marker.
 	if isTombstonedMapping(entry.Value()) {
-		return nil, false, nil
+		return nil, v1ObjectDeleted, nil
 	}
 
 	var data map[string]any
 	if err := json.Unmarshal(entry.Value(), &data); err != nil {
 		// Try msgpack if JSON fails.
 		if msgpackErr := msgpack.Unmarshal(entry.Value(), &data); msgpackErr != nil {
-			return nil, false, fmt.Errorf("failed to unmarshal data (json: %w, msgpack: %w)", err, msgpackErr)
+			return nil, v1ObjectMissing, fmt.Errorf("failed to unmarshal data (json: %w, msgpack: %w)", err, msgpackErr)
 		}
 	}
 
@@ -1077,7 +1116,7 @@ func getV1ObjectData(ctx context.Context, key string) (map[string]any, bool, err
 	// check the SFDC-semantic isdeleted flag.
 	if deletedAt, ok := data["_sdc_deleted_at"]; ok {
 		if s, okStr := deletedAt.(string); (okStr && strings.TrimSpace(s) != "") || (!okStr && deletedAt != nil) {
-			return nil, false, nil
+			return nil, v1ObjectDeleted, nil
 		}
 	}
 
@@ -1086,8 +1125,8 @@ func getV1ObjectData(ctx context.Context, key string) (map[string]any, bool, err
 	// salesforce_b2b schema, and perhaps not even there), but we check for
 	// exhaustiveness so the caller never sees a logically deleted record.
 	if isDeleted, ok := data["isdeleted"].(bool); ok && isDeleted {
-		return nil, false, nil
+		return nil, v1ObjectDeleted, nil
 	}
 
-	return data, true, nil
+	return data, v1ObjectLive, nil
 }

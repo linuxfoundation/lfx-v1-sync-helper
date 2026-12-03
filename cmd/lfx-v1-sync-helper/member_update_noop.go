@@ -252,7 +252,8 @@ func lookupCommitteeMemberRecordSFID(ctx context.Context, log *slog.Logger, memb
 
 // v1MemberRecordMatches confirms the record is the one the PATCH targets: it
 // belongs to the mapped committee and to the PATCH path's member, which is the
-// contact SFID (or, for legacy reverse mappings, the record SFID itself).
+// contact SFID. A record SFID as memberSFID still matches, but the update
+// dispatcher no longer passes one (lfx-self-serve-ops#2153).
 func v1MemberRecordMatches(record map[string]any, committeeSFID, memberSFID string) bool {
 	committee, _ := record["collaboration_name__c"].(string)
 	if !sfidsEqual(committee, committeeSFID) {

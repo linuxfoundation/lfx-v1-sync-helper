@@ -150,7 +150,7 @@ func TestCommitteeMemberDeleteRetriesForwardOwnershipLookup(t *testing.T) {
 	h.seed(t, "committee_member.uid.00000000-0000-4000-8000-0000000000e1", "a0a000000000001AAA:a0a000000000002AAA:"+contactSFID)
 	script := &scriptedMappingGet{MappingStore: h.store, key: key, errs: []error{ErrKeyNotFound}}
 	mappingStore = script
-	if err := syncCommitteeMemberDeleteToV1(t.Context(), "00000000-0000-4000-8000-0000000000e1", "a0a000000000001AAA", "a0a000000000002AAA", contactSFID, ""); err != nil {
+	if err := syncCommitteeMemberDeleteToV1(t.Context(), "00000000-0000-4000-8000-0000000000e1", "a0a000000000001AAA", "a0a000000000002AAA", memberV1Target{ContactSFID: contactSFID}); err != nil {
 		t.Fatal(err)
 	}
 	h.assertMapping(t, key, tombstoneMarker)
@@ -217,7 +217,7 @@ func TestCommitteeMemberDeleteForwardLookupExhaustionStillCleansReverse(t *testi
 	}
 	script := &scriptedMappingGet{MappingStore: h.store, key: forwardKey, errs: errs}
 	mappingStore = script
-	if err := syncCommitteeMemberDeleteToV1(t.Context(), "00000000-0000-4000-8000-0000000000e1", "a0a000000000001AAA", "a0a000000000002AAA", contactSFID, ""); err != nil {
+	if err := syncCommitteeMemberDeleteToV1(t.Context(), "00000000-0000-4000-8000-0000000000e1", "a0a000000000001AAA", "a0a000000000002AAA", memberV1Target{ContactSFID: contactSFID}); err != nil {
 		t.Fatal(err)
 	}
 	if script.calls != mappingGetMaxAttempts {
