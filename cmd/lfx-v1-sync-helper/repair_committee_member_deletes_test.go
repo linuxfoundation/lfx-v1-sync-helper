@@ -283,6 +283,33 @@ func TestRepairCommitteeMemberDeletes404ThenRereadTimeoutRemovesMarker(t *testin
 	}
 }
 
+func TestRepairCommitteeMemberDeletes404ReReadsRecordState(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		reread      func(t *testing.T) []byte
+		wantAbsent  bool
+		wantErrored bool
+	}{
+		{"explicitly deleted record is already absent", func(t *testing.T) []byte {
+			return deleteTestRecordJSON(t, map[string]any{"sfid": repairRecordOrphan, "_sdc_deleted_at": "2026-12-01T00:00:00Z"})
+		}, true, false},
+		{"missing record key is an error", func(*testing.T) []byte { return nil }, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := setupRepairTest(t, http.StatusNotFound)
+			key := v1CommitteeMemberObjectKeyPrefix + repairRecordOrphan
+			v1KV = &sequencedKV{fakeKV: h.v1, key: key, values: [][]byte{h.v1.data[key], tc.reread(t)}}
+			res, err := repairCommitteeMemberDeletes(t.Context(), repairMemberDeletesOpts{emitRate: 100, records: []string{repairRecordOrphan}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (res.alreadyAbsent == 1) != tc.wantAbsent || (res.errors == 1) != tc.wantErrored || res.deleted != 0 {
+				t.Errorf("result = %+v; want already_absent=%v errors=%v", res, tc.wantAbsent, tc.wantErrored)
+			}
+		})
+	}
+}
+
 func TestParseRepairRecordList(t *testing.T) {
 	got := parseRepairRecordList(" a, b,,a ,c ")
 	if want := []string{"a", "b", "c"}; !reflect.DeepEqual(got, want) {

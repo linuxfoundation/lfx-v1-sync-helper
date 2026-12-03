@@ -30,6 +30,12 @@ type memberV1Target struct {
 	// and belongs to the mapped project and committee; ContactSFID is its
 	// contact_name__c. A 404 is then re-checked against the record.
 	RecordLive bool
+	// RecordMismatch reports that RecordSFID (from the companion) was read live
+	// but does not address this membership, so ContactSFID came from the
+	// contact-form reverse mapping. The record's forward key and echo marker
+	// may belong to another member and must not be used; the companion itself
+	// is still this member's and is tombstoned with the other mappings.
+	RecordMismatch bool
 	// AlreadyAbsent reports that the record is explicitly deleted in
 	// v1-objects and no contact SFID is known: the row is gone and there is
 	// nothing to DELETE.
@@ -106,7 +112,7 @@ func resolveCommitteeMemberV1Target(ctx context.Context, memberUID, projectSFID,
 			// membership; the contact-form reverse mapping still does.
 			logger.With(errKey, err, "member_uid", memberUID, "record_sfid", target.RecordSFID, "contact_sfid", contactSFID).
 				WarnContext(ctx, "v1 committee member record does not match the mapping, deleting by the reverse mapping's contact")
-			target.ContactSFID, target.ContactSource = contactSFID, "reverse_mapping"
+			target.ContactSFID, target.ContactSource, target.RecordMismatch = contactSFID, "reverse_mapping", true
 			return target, nil
 		}
 		return memberV1Target{}, fmt.Errorf("%w: v1 committee member record %s: %w", errCommitteeCreateManual, target.RecordSFID, err)
@@ -157,15 +163,16 @@ func readCommitteeMemberRecordSFIDForDelete(ctx context.Context, memberUID strin
 	return strings.TrimSpace(string(entry.Value)), nil
 }
 
-// v1MemberRecordStillLive re-reads the target's record after v1 answered 404.
-// A live record means the 404 does not prove the row is gone: it may still
-// exist under a contact that changed since the mapping was read, or the
-// replica may not have caught up with a delete by someone else. The caller
-// retries, and the redelivery resolves the contact from the fresh record.
-func v1MemberRecordStillLive(ctx context.Context, recordSFID string) (bool, error) {
-	_, found, err := getV1ObjectData(ctx, v1CommitteeMemberObjectKeyPrefix+recordSFID)
+// v1MemberRecordStateAfter404 re-reads the target's record after v1 answered
+// 404. A live record means the 404 does not prove the row is gone: it may
+// still exist under a contact that changed since the mapping was read, or the
+// replica may not have caught up with a delete by someone else. Only an
+// explicitly deleted record (v1ObjectDeleted) confirms the 404; a missing key
+// proves nothing about the v1 row, like in resolveCommitteeMemberV1Target.
+func v1MemberRecordStateAfter404(ctx context.Context, recordSFID string) (v1ObjectState, error) {
+	_, state, err := readV1ObjectState(ctx, v1CommitteeMemberObjectKeyPrefix+recordSFID)
 	if err != nil {
-		return false, fmt.Errorf("re-read v1 committee member record %s: %w", recordSFID, err)
+		return state, fmt.Errorf("re-read v1 committee member record %s: %w", recordSFID, err)
 	}
-	return found, nil
+	return state, nil
 }

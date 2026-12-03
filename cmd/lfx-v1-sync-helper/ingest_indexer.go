@@ -1123,9 +1123,16 @@ func mapV2MemberUpdatePayload(ctx context.Context, data map[string]any) (project
 func syncCommitteeMemberDeleteToV1(ctx context.Context, memberUID, projectSFID, committeeSFID string, target memberV1Target) error {
 	memberSFID, recordSFID := target.ContactSFID, target.RecordSFID
 	log := logger.With("member_uid", memberUID, "project_sfid", projectSFID, "committee_sfid", committeeSFID, "member_sfid", memberSFID, "record_sfid", recordSFID)
+	// A companion record proven not to address this membership may be another
+	// member's: key neither the echo marker nor the forward tombstone on it.
+	// The forward tombstone then uses the contact key with its owner check.
+	tombstoneCompanion := recordSFID != ""
+	if target.RecordMismatch {
+		recordSFID = ""
+	}
 	if target.AlreadyAbsent {
 		log.InfoContext(ctx, "v1 committee member record is already deleted, tombstoning mappings without a v1 DELETE")
-		tombstoneCommitteeMemberDeleteMappings(ctx, log, memberUID, "", recordSFID)
+		tombstoneCommitteeMemberDeleteMappings(ctx, log, memberUID, "", recordSFID, tombstoneCompanion)
 		return nil
 	}
 	if memberSFID == "" {
@@ -1171,7 +1178,7 @@ func syncCommitteeMemberDeleteToV1(ctx context.Context, memberUID, projectSFID, 
 		return err // transient: trigger redeliver
 	}
 
-	tombstoneCommitteeMemberDeleteMappings(ctx, log, memberUID, memberSFID, recordSFID)
+	tombstoneCommitteeMemberDeleteMappings(ctx, log, memberUID, memberSFID, recordSFID, tombstoneCompanion)
 	log.InfoContext(ctx, "successfully deleted committee member in v1 from indexer event")
 	return nil
 }
@@ -1181,7 +1188,9 @@ func syncCommitteeMemberDeleteToV1(ctx context.Context, memberUID, projectSFID, 
 // live v1-objects record the record is re-read: still live means the row may
 // remain (a contact that changed since, or replica lag on someone else's
 // delete), so an error wrapping errCommitteeCreatePending is returned and the
-// event is retried after a delay, re-resolving from the fresh record. A
+// event is retried after a delay, re-resolving from the fresh record. Only an
+// explicitly deleted record confirms the 404; a key now missing from
+// v1-objects proves nothing and fails closed (errCommitteeCreateManual). A
 // target whose contact SFID came from a contact-form reverse mapping keeps
 // the earlier behavior: the 404 means already deleted.
 func confirmV1CommitteeMemberAbsent(ctx context.Context, log *slog.Logger, target memberV1Target) error {
@@ -1189,13 +1198,18 @@ func confirmV1CommitteeMemberAbsent(ctx context.Context, log *slog.Logger, targe
 		log.InfoContext(ctx, "v1 committee member already absent on delete (404 for contact SFID), treating as deleted")
 		return nil
 	}
-	live, err := v1MemberRecordStillLive(ctx, target.RecordSFID)
+	state, err := v1MemberRecordStateAfter404(ctx, target.RecordSFID)
 	if err != nil {
 		return err
 	}
-	if live {
+	switch state {
+	case v1ObjectLive:
 		log.ErrorContext(ctx, "v1 returned 404 for the committee member's contact SFID but its v1 record is still live; not tombstoning mappings, will retry")
 		return fmt.Errorf("%w: v1 404 for contact %s but record %s is still live", errCommitteeCreatePending, target.ContactSFID, target.RecordSFID)
+	case v1ObjectMissing:
+		// The record was live when resolved; a key now missing (not
+		// deleted) proves nothing about the v1 row.
+		return fmt.Errorf("%w: v1 404 for contact %s and record %s is now missing from v1-objects without a delete", errCommitteeCreateManual, target.ContactSFID, target.RecordSFID)
 	}
 	log.InfoContext(ctx, "v1 committee member already absent on delete (404, record deleted in v1-objects), treating as deleted")
 	return nil
@@ -1204,8 +1218,10 @@ func confirmV1CommitteeMemberAbsent(ctx context.Context, log *slog.Logger, targe
 // tombstoneCommitteeMemberDeleteMappings tombstones the forward, companion and
 // reverse mappings of a member whose v1 row is gone. memberSFID is the contact
 // SFID, used for the forward-key fallback when recordSFID is unknown; it may
-// be empty. Failures are ERROR-logged for manual reconciliation.
-func tombstoneCommitteeMemberDeleteMappings(ctx context.Context, log *slog.Logger, memberUID, memberSFID, recordSFID string) {
+// be empty. tombstoneCompanion tombstones the committee_member.record_sfid
+// companion, which is keyed by member UID and so is this member's even when
+// recordSFID was withheld. Failures are ERROR-logged for manual reconciliation.
+func tombstoneCommitteeMemberDeleteMappings(ctx context.Context, log *slog.Logger, memberUID, memberSFID, recordSFID string, tombstoneCompanion bool) {
 	// Tombstones use putMappingWithRetry via tombstoneMapping. Terminal failure
 	// leaves the mapping live: the create-path loop guard would incorrectly skip
 	// a legitimate re-sync, and a replayed delete would look up a stale SFID
@@ -1228,7 +1244,7 @@ func tombstoneCommitteeMemberDeleteMappings(ctx context.Context, log *slog.Logge
 	} else if err := tombstoneMapping(ctx, "committee_member.sfid."+forwardSFID); err != nil {
 		log.With(errKey, err).ErrorContext(ctx, "failed to tombstone committee member forward mapping after v1 delete — mapping still points at a deleted v1 member; manual reconciliation required")
 	}
-	if recordSFID != "" {
+	if tombstoneCompanion {
 		if err := tombstoneMapping(ctx, committeeMemberRecordSFIDKey(memberUID)); err != nil {
 			log.With(errKey, err).ErrorContext(ctx, "failed to tombstone committee member record sfid mapping after v1 delete — manual reconciliation required")
 		}

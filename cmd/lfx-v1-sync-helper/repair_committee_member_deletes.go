@@ -317,12 +317,14 @@ func repairMemberDelete(ctx context.Context, c memberDeleteCandidate, res *repai
 	// been applied in v1. A 404 is a known outcome: nothing was deleted.
 	outcomeUnknown := err != nil && !errors.Is(err, errV1CommitteeMemberNotFound) && ctx.Err() != nil
 	if errors.Is(err, errV1CommitteeMemberNotFound) {
-		live, readErr := v1MemberRecordStillLive(ctx, c.recordSFID)
+		state, readErr := v1MemberRecordStateAfter404(ctx, c.recordSFID)
 		switch {
 		case readErr != nil:
 			err = readErr
-		case live:
+		case state == v1ObjectLive:
 			err = fmt.Errorf("v1 returned 404 for contact %s but record %s is still live", contactSFID, c.recordSFID)
+		case state == v1ObjectMissing:
+			err = fmt.Errorf("v1 returned 404 for contact %s and record %s is now missing from v1-objects without a delete", contactSFID, c.recordSFID)
 		default:
 			log.InfoContext(ctx, "repair: v1 committee member already absent (404, record deleted)")
 			res.alreadyAbsent++
