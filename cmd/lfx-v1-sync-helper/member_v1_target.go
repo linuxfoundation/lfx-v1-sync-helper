@@ -54,10 +54,14 @@ type memberV1Target struct {
 //     companion.
 //   - With a record SFID, the v1-objects record is read. A live record must
 //     belong to the mapped project and committee and carry a valid contact
-//     SFID, which is used (it is what v1 matches now, even if the reverse
-//     mapping holds an older contact). When the record does not match and the
+//     SFID, which is used (it is what v1 matches now). When the reverse
+//     mapping holds a different contact SFID, the record came from the
+//     companion and is used only if its record-keyed forward mapping names
+//     this member; another member's mapping falls back to the reverse
+//     contact (RecordMismatch), and a missing or tombstoned one fails closed
+//     (errCommitteeCreateManual). When the record does not match and the
 //     reverse mapping holds a contact SFID (e.g. a stale companion), that
-//     contact is used as before.
+//     contact is used as before (RecordMismatch).
 //   - A record that is not live, with a contact SFID in the reverse mapping,
 //     DELETEs by that contact as before (v1 is authoritative; the replica may
 //     lag). Without one, only an explicitly deleted record (tombstone

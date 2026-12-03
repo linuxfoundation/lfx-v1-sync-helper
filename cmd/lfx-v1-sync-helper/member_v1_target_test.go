@@ -238,6 +238,8 @@ func TestCommitteeMemberDeleteResolvesContactSFID(t *testing.T) {
 			wantPath: deleteTestPath + deleteTestContact, tombed: true,
 			check: func(t *testing.T, h *syncTestHarness) {
 				h.assertMapping(t, "committee_member.sfid."+deleteTestRecord, "00000000-0000-4000-8000-0000000000c1:00000000-0000-4000-8000-0000000000e2")
+				// This member's own (stale) companion is still tombstoned.
+				h.assertMapping(t, committeeMemberRecordSFIDKey(deleteTestMember), tombstoneMarker)
 				if _, err := h.store.Get(t.Context(), pendingMarkerKey(markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, deleteTestRecord)); !errors.Is(err, ErrKeyNotFound) {
 					t.Errorf("delete wrote a v2_to_v1 marker for another member's record: %v", err)
 				}
@@ -248,6 +250,16 @@ func TestCommitteeMemberDeleteResolvesContactSFID(t *testing.T) {
 			reverse: deleteTestContact, forward: deleteTestContact,
 			setup: func(t *testing.T, h *syncTestHarness) {
 				h.seed(t, committeeMemberRecordSFIDKey(deleteTestMember), deleteTestRecord)
+				h.v1.data[v1CommitteeMemberObjectKeyPrefix+deleteTestRecord] = deleteTestRecordJSON(t, map[string]any{"contact_name__c": deleteTestContact2})
+			},
+			wantErr: errCommitteeCreateManual,
+		},
+		{
+			name: "companion with a different contact and a tombstoned forward mapping fails closed", status: http.StatusNoContent,
+			reverse: deleteTestContact, forward: deleteTestContact,
+			setup: func(t *testing.T, h *syncTestHarness) {
+				h.seed(t, committeeMemberRecordSFIDKey(deleteTestMember), deleteTestRecord)
+				h.seed(t, "committee_member.sfid."+deleteTestRecord, tombstoneMarker)
 				h.v1.data[v1CommitteeMemberObjectKeyPrefix+deleteTestRecord] = deleteTestRecordJSON(t, map[string]any{"contact_name__c": deleteTestContact2})
 			},
 			wantErr: errCommitteeCreateManual,
