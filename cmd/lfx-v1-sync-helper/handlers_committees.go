@@ -942,9 +942,9 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 
 	var memberUID string
 	var err error
-	// createClaimHeld is set on the create path once this record holds the
+	// claimToken is set on the create path once this invocation holds the
 	// pre-create claim (member_create_claim.go).
-	createClaimHeld := false
+	claimToken := ""
 
 	if existingMemberUID != "" {
 		// Update existing committee member.
@@ -998,12 +998,12 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 		// lfx.committee_member.created echo, which can arrive before the
 		// mappings below are written, is not POSTed back to v1
 		// (lfx-self-serve-ops#2152). Never create without a claim.
-		if claimErr := claimMemberCreate(ctx, committeeUID, email, sfid); claimErr != nil {
+		var claimErr error
+		if claimToken, claimErr = claimMemberCreate(ctx, committeeUID, email, sfid); claimErr != nil {
 			logger.With(errKey, claimErr, "sfid", sfid, "committee_uid", committeeUID).
 				ErrorContext(ctx, "failed to write committee member create claim; redelivering")
 			return true
 		}
-		createClaimHeld = true
 
 		var response *committeeservice.CommitteeMemberFullWithReadonlyAttributes
 		response, err = createCommitteeMember(ctx, payload, v1Principal)
@@ -1012,7 +1012,7 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 		}
 		if err != nil {
 			if isDefinitiveMemberCreateFailure(err) {
-				releaseMemberCreateClaim(ctx, committeeUID, email, sfid)
+				releaseMemberCreateClaim(ctx, committeeUID, email, sfid, claimToken)
 			} else {
 				logger.With(errKey, err, "sfid", sfid, "committee_uid", committeeUID).
 					WarnContext(ctx, "committee member create outcome ambiguous; keeping create claim so its echo is not POSTed to v1")
@@ -1085,9 +1085,9 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 		}
 	}
 
-	if createClaimHeld {
+	if claimToken != "" {
 		if mappingsComplete {
-			releaseMemberCreateClaim(ctx, committeeUID, email, sfid)
+			releaseMemberCreateClaim(ctx, committeeUID, email, sfid, claimToken)
 		} else {
 			logger.With("member_uid", memberUID, "sfid", sfid, "committee_uid", committeeUID).
 				WarnContext(ctx, "committee member mappings incomplete; keeping create claim until it expires")

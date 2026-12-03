@@ -20,11 +20,13 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	committeeservice "github.com/linuxfoundation/lfx-v2-committee-service/gen/committee_service"
@@ -41,21 +43,25 @@ const memberCreateClaimFreshness = 10 * time.Minute
 // several records update the same claim at once.
 const memberCreateClaimCASAttempts = 5
 
-// memberCreateClaim is the stored claim value. Every v1 record with a create
-// in flight for this committee + email is a holder; only the last holder to
-// leave releases the claim, so one record's failure cannot uncover another
-// record's in-flight create (two v1 contacts can share an email). Each holder
+// memberCreateClaim is the stored claim value. Every create in flight for this
+// committee + email is a holder, one per handler invocation; only the last
+// holder to leave releases the claim, so one invocation's failure cannot
+// uncover another's in-flight create (two v1 contacts can share an email, and
+// two updates of one record can be handled on different pods). Each holder
 // expires on its own, so a holder kept after an ambiguous outcome is not kept
 // alive by later joins.
 type memberCreateClaim struct {
 	Holders []memberCreateClaimHolder `json:"holders"`
 }
 
-// memberCreateClaimHolder is one v1 record holding the claim.
+// memberCreateClaimHolder is one handler invocation holding the claim.
 type memberCreateClaimHolder struct {
-	// RecordSFID is the platform-community__c record SFID.
+	// RecordSFID is the platform-community__c record SFID (diagnostics only).
 	RecordSFID string `json:"record_sfid"`
-	// ClaimedAt is the unix-second time this record joined.
+	// Token is a random per-invocation nonce; release removes only the
+	// holder with the caller's token.
+	Token string `json:"token"`
+	// ClaimedAt is the unix-second time this invocation joined.
 	ClaimedAt int64 `json:"claimed_at"`
 }
 
@@ -70,20 +76,20 @@ func (h memberCreateClaimHolder) fresh(now time.Time) bool {
 	return age <= memberCreateClaimFreshness && age >= -memberCreateClaimFreshness
 }
 
-func (c memberCreateClaim) holds(recordSFID string) bool {
+func (c memberCreateClaim) holds(token string) bool {
 	for _, h := range c.Holders {
-		if h.RecordSFID == recordSFID {
+		if h.Token == token {
 			return true
 		}
 	}
 	return false
 }
 
-// without returns the claim minus recordSFID.
-func (c memberCreateClaim) without(recordSFID string) memberCreateClaim {
+// without returns the claim minus the holder with token.
+func (c memberCreateClaim) without(token string) memberCreateClaim {
 	holders := make([]memberCreateClaimHolder, 0, len(c.Holders))
 	for _, h := range c.Holders {
-		if h.RecordSFID != recordSFID {
+		if h.Token != token {
 			holders = append(holders, h)
 		}
 	}
@@ -92,13 +98,39 @@ func (c memberCreateClaim) without(recordSFID string) memberCreateClaim {
 
 // memberCreateClaimKey returns (normalizeMemberEmail: trimmed, lowercased)
 // pending.v1_to_v2.create.committee_member.<committeeUID>.<sha256(normalized email)>.
-// The email is hashed (unkeyed sha256, so not anonymised; the key is never
-// logged) so it does not appear in the key. A "." separates the
+// The email is hashed (unkeyed sha256, so not anonymised; store errors and logs
+// show the key through redactMappingKey) so it does not appear in the key. A "." separates the
 // committee UID and the hash because NATS KV keys do not allow ":".
 func memberCreateClaimKey(committeeUID, email string) string {
 	sum := sha256.Sum256([]byte(normalizeMemberEmail(email)))
 	return pendingMarkerKey(markerV1ToV2, markerOpCreate, markerResourceCommitteeMember,
 		committeeUID+"."+hex.EncodeToString(sum[:]))
+}
+
+// memberCreateClaimKeyPrefix is the key prefix shared by every claim.
+var memberCreateClaimKeyPrefix = pendingMarkerKey(markerV1ToV2, markerOpCreate, markerResourceCommitteeMember, "")
+
+// redactMappingKey returns key for use in errors and logs. A member create
+// claim key embeds an unkeyed email hash, which can be dictionary-checked, so
+// its hash segment is replaced; every other key is returned unchanged.
+func redactMappingKey(key string) string {
+	rest, ok := strings.CutPrefix(key, memberCreateClaimKeyPrefix)
+	if !ok {
+		return key
+	}
+	if i := strings.LastIndex(rest, "."); i >= 0 {
+		return memberCreateClaimKeyPrefix + rest[:i] + ".<redacted>"
+	}
+	return memberCreateClaimKeyPrefix + "<redacted>"
+}
+
+// newMemberCreateClaimToken returns a random holder token.
+func newMemberCreateClaimToken() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
 }
 
 // decodeMemberCreateClaim parses a stored claim and keeps only its fresh
@@ -118,58 +150,67 @@ func decodeMemberCreateClaim(value []byte, now time.Time) (memberCreateClaim, bo
 	return claim, len(claim.Holders) > 0
 }
 
-// claimMemberCreate adds this v1 member record to the pre-create claim before
-// the committee-service create call. It creates the claim, replaces a
-// tombstoned or unreadable one, or joins one held by other records (dropping
-// their expired holders); a record already holding it refreshes its time. All
-// writes are revision-checked. A store error is returned so the caller can
-// redeliver instead of creating without a claim.
-func claimMemberCreate(ctx context.Context, committeeUID, email, recordSFID string) error {
+// claimMemberCreate adds a holder for this handler invocation to the pre-create
+// claim before the committee-service create call, and returns the holder's
+// token for releaseMemberCreateClaim. It creates the claim, replaces a
+// tombstoned or unreadable one, or joins one held by other invocations
+// (dropping their expired holders). A redelivery of the same record adds a new
+// holder; the earlier one expires on its own. All writes are revision-checked.
+// A store error is returned so the caller can redeliver instead of creating
+// without a claim.
+func claimMemberCreate(ctx context.Context, committeeUID, email, recordSFID string) (string, error) {
 	key := memberCreateClaimKey(committeeUID, email)
+	token, err := newMemberCreateClaimToken()
+	if err != nil {
+		return "", err
+	}
 	for attempt := 0; attempt < memberCreateClaimCASAttempts; attempt++ {
 		now := time.Now()
-		self := memberCreateClaimHolder{RecordSFID: recordSFID, ClaimedAt: now.Unix()}
+		self := memberCreateClaimHolder{RecordSFID: recordSFID, Token: token, ClaimedAt: now.Unix()}
 		entry, err := mappingStore.Get(ctx, key)
 		if errors.Is(err, ErrKeyNotFound) {
 			value, marshalErr := json.Marshal(memberCreateClaim{Holders: []memberCreateClaimHolder{self}})
 			if marshalErr != nil {
-				return marshalErr
+				return "", marshalErr
 			}
 			if _, err = mappingStore.Create(ctx, key, value); errors.Is(err, ErrKeyExists) {
 				continue
+			} else if err != nil {
+				return "", err
 			}
-			return err
+			return token, nil
 		}
 		if err != nil {
-			return err
+			return "", err
 		}
-		current, _ := decodeMemberCreateClaim(entry.Value, now)
-		claim := current.without(recordSFID)
+		claim, _ := decodeMemberCreateClaim(entry.Value, now)
 		if len(claim.Holders) > 0 {
 			logger.With("committee_uid", committeeUID, "member_sfid", recordSFID, "claim_holders", len(claim.Holders)).
-				InfoContext(ctx, "joining committee member create claim held by another v1 record with the same email")
+				InfoContext(ctx, "joining committee member create claim held by another create with the same email")
 		}
 		claim.Holders = append(claim.Holders, self)
 		value, err := json.Marshal(claim)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if _, err = mappingStore.Update(ctx, key, value, entry.Revision); errors.Is(err, ErrRevisionMismatch) {
 			continue
+		} else if err != nil {
+			return "", err
 		}
-		return err
+		return token, nil
 	}
-	return fmt.Errorf("committee member create claim for committee %s, record %s: %w after %d attempts",
+	return "", fmt.Errorf("committee member create claim for committee %s, record %s: %w after %d attempts",
 		committeeUID, recordSFID, ErrRevisionMismatch, memberCreateClaimCASAttempts)
 }
 
-// releaseMemberCreateClaim removes this record from the claim. The last fresh
-// holder tombstones it with a revision-checked Update (the store has no
-// conditional delete), so a record that joins concurrently is never released
-// by another. decodeMemberCreateClaim treats the tombstone as no claim, and the
+// releaseMemberCreateClaim removes the holder with token from the claim. The
+// last fresh holder tombstones it with a revision-checked Update (the store has
+// no conditional delete), so an invocation that joins concurrently is never
+// released by another. decodeMemberCreateClaim treats the tombstone as no claim, and the
 // next claim on this key replaces it. Best-effort: a failure is logged and the
 // freshness window bounds the claim.
-func releaseMemberCreateClaim(ctx context.Context, committeeUID, email, recordSFID string) {
+func releaseMemberCreateClaim(ctx context.Context, committeeUID, email, recordSFID, token string) {
 	key := memberCreateClaimKey(committeeUID, email)
 	// The key embeds the email hash, so it is not logged.
 	log := logger.With("committee_uid", committeeUID, "member_sfid", recordSFID)
@@ -183,10 +224,10 @@ func releaseMemberCreateClaim(ctx context.Context, committeeUID, email, recordSF
 			return
 		}
 		current, _ := decodeMemberCreateClaim(entry.Value, time.Now())
-		if !current.holds(recordSFID) {
+		if !current.holds(token) {
 			return
 		}
-		remaining := current.without(recordSFID)
+		remaining := current.without(token)
 		value := []byte(tombstoneMarker)
 		if len(remaining.Holders) > 0 {
 			if value, err = json.Marshal(remaining); err != nil {

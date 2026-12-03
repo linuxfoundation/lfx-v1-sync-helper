@@ -7,10 +7,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	committeeservice "github.com/linuxfoundation/lfx-v2-committee-service/gen/committee_service"
 	"github.com/patrickmn/go-cache"
 	goahttp "goa.design/goa/v3/http"
@@ -113,7 +116,33 @@ func (ct *claimTest) hasKey(t *testing.T, key string) bool {
 
 func (ct *claimTest) seedClaim(t *testing.T, recordSFID string, claimedAt time.Time) {
 	t.Helper()
-	ct.seedHolders(t, memberCreateClaimHolder{RecordSFID: recordSFID, ClaimedAt: claimedAt.Unix()})
+	ct.seedHolders(t, memberCreateClaimHolder{RecordSFID: recordSFID, Token: seedToken(recordSFID), ClaimedAt: claimedAt.Unix()})
+}
+
+// seedToken is the holder token seedClaim gives recordSFID.
+func seedToken(recordSFID string) string { return "seed-" + recordSFID }
+
+// holdsRecord reports whether any holder of claim is for recordSFID.
+func holdsRecord(claim memberCreateClaim, recordSFID string) bool {
+	for _, h := range claim.Holders {
+		if h.RecordSFID == recordSFID {
+			return true
+		}
+	}
+	return false
+}
+
+// claimCreate claims for recordSFID and returns the holder token.
+func claimCreate(t *testing.T, recordSFID string) string {
+	t.Helper()
+	token, err := claimMemberCreate(t.Context(), claimTestCommitteeUID, claimTestEmail, recordSFID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token == "" {
+		t.Fatal("claimMemberCreate returned an empty token")
+	}
+	return token
 }
 
 func (ct *claimTest) seedHolders(t *testing.T, holders ...memberCreateClaimHolder) {
@@ -307,7 +336,7 @@ func TestMemberCreateClaimOtherHolderKeepsProtection(t *testing.T) {
 	}
 	ct.handle(t, claimTestRecordSFID)
 	claim, fresh := ct.claim(t)
-	if !fresh || !claim.holds(claimTestOtherRecord) || claim.holds(claimTestRecordSFID) {
+	if !fresh || !holdsRecord(claim, claimTestOtherRecord) || holdsRecord(claim, claimTestRecordSFID) {
 		t.Fatalf("claim = %+v (fresh=%v); want only %s holding it", claim, fresh, claimTestOtherRecord)
 	}
 	if err := ct.echo(t); err != nil {
@@ -316,7 +345,7 @@ func TestMemberCreateClaimOtherHolderKeepsProtection(t *testing.T) {
 	ct.assertNoV1Write(t)
 
 	// The other record finishes; as the last holder it releases the claim.
-	releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestOtherRecord)
+	releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestOtherRecord, seedToken(claimTestOtherRecord))
 	if _, fresh := ct.claim(t); fresh {
 		t.Error("claim still fresh after its last holder released it")
 	}
@@ -327,54 +356,75 @@ func TestMemberCreateClaimOtherHolderKeepsProtection(t *testing.T) {
 func TestClaimMemberCreateJoinAndForeignRelease(t *testing.T) {
 	ct := setupClaimTest(t)
 	ct.seedClaim(t, claimTestOtherRecord, time.Now())
-	if err := claimMemberCreate(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID); err != nil {
-		t.Fatal(err)
-	}
+	claimCreate(t, claimTestRecordSFID)
 	claim, fresh := ct.claim(t)
-	if !fresh || !claim.holds(claimTestOtherRecord) || !claim.holds(claimTestRecordSFID) {
+	if !fresh || !holdsRecord(claim, claimTestOtherRecord) || !holdsRecord(claim, claimTestRecordSFID) {
 		t.Fatalf("claim = %+v (fresh=%v); want both records", claim, fresh)
 	}
 	before, _ := ct.store.Get(t.Context(), ct.claimKey())
-	releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, "a0B000000000003AAA")
+	releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, "a0B000000000003AAA", "not-a-holder")
 	after, _ := ct.store.Get(t.Context(), ct.claimKey())
 	if after.Revision != before.Revision {
 		t.Errorf("release by a non-holder changed the claim (rev %d → %d)", before.Revision, after.Revision)
 	}
 }
 
-// A redelivery of the same record, or a stale claim, leaves one fresh holder.
+// A stale or future-dated holder is dropped, leaving only the new one.
 func TestClaimMemberCreateTakeover(t *testing.T) {
 	for name, seed := range map[string]memberCreateClaimHolder{
-		"same record": {RecordSFID: claimTestRecordSFID, ClaimedAt: time.Now().Unix()},
-		"stale other": {RecordSFID: claimTestOtherRecord, ClaimedAt: time.Now().Add(-time.Hour).Unix()},
-		"future time": {RecordSFID: claimTestOtherRecord, ClaimedAt: time.Now().Add(time.Hour).Unix()},
+		"stale other": {RecordSFID: claimTestOtherRecord, Token: "old", ClaimedAt: time.Now().Add(-time.Hour).Unix()},
+		"future time": {RecordSFID: claimTestOtherRecord, Token: "old", ClaimedAt: time.Now().Add(time.Hour).Unix()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ct := setupClaimTest(t)
 			ct.seedHolders(t, seed)
-			if err := claimMemberCreate(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID); err != nil {
-				t.Fatal(err)
-			}
+			token := claimCreate(t, claimTestRecordSFID)
 			claim, fresh := ct.claim(t)
-			if !fresh || len(claim.Holders) != 1 || claim.Holders[0].RecordSFID != claimTestRecordSFID {
-				t.Errorf("claim = %+v (fresh=%v); want only %s", claim, fresh, claimTestRecordSFID)
+			if !fresh || len(claim.Holders) != 1 || claim.Holders[0].Token != token {
+				t.Errorf("claim = %+v (fresh=%v); want only holder %s", claim, fresh, token)
 			}
 		})
+	}
+}
+
+// Two invocations for the same record (e.g. two updates handled on different
+// pods) hold separately: one's definitive failure must not release the other's
+// in-flight create.
+func TestClaimMemberCreateSameRecordInvocationsHoldSeparately(t *testing.T) {
+	ct := setupClaimTest(t)
+	first := claimCreate(t, claimTestRecordSFID)
+	second := claimCreate(t, claimTestRecordSFID)
+	if first == second {
+		t.Fatalf("both invocations got token %q", first)
+	}
+	if claim, _ := ct.claim(t); len(claim.Holders) != 2 {
+		t.Fatalf("claim = %+v; want two holders", claim)
+	}
+
+	releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID, second)
+	claim, fresh := ct.claim(t)
+	if !fresh || !claim.holds(first) || claim.holds(second) {
+		t.Fatalf("claim = %+v (fresh=%v); want only the first invocation holding it", claim, fresh)
+	}
+	if err := ct.echo(t); err != nil {
+		t.Fatalf("echo: %v", err)
+	}
+	ct.assertNoV1Write(t)
+
+	releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID, first)
+	if _, fresh := ct.claim(t); fresh {
+		t.Error("claim still fresh after both invocations released it")
 	}
 }
 
 // A released (tombstoned) claim is replaced by the next create.
 func TestClaimMemberCreateAfterRelease(t *testing.T) {
 	ct := setupClaimTest(t)
-	if err := claimMemberCreate(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID); err != nil {
-		t.Fatal(err)
-	}
-	releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID)
+	token := claimCreate(t, claimTestRecordSFID)
+	releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID, token)
 	ct.assertMapping(t, ct.claimKey(), tombstoneMarker)
-	if err := claimMemberCreate(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestOtherRecord); err != nil {
-		t.Fatal(err)
-	}
-	if claim, fresh := ct.claim(t); !fresh || !claim.holds(claimTestOtherRecord) {
+	claimCreate(t, claimTestOtherRecord)
+	if claim, fresh := ct.claim(t); !fresh || !holdsRecord(claim, claimTestOtherRecord) {
 		t.Errorf("claim = %+v (fresh=%v); want %s", claim, fresh, claimTestOtherRecord)
 	}
 }
@@ -435,14 +485,12 @@ func TestIsDefinitiveMemberCreateFailure(t *testing.T) {
 // still not POST.
 func TestMemberCreateClaimEchoAfterReleaseBeforeClaimRead(t *testing.T) {
 	ct := setupClaimTest(t)
-	if err := claimMemberCreate(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID); err != nil {
-		t.Fatal(err)
-	}
+	token := claimCreate(t, claimTestRecordSFID)
 	// readMemberCreateData runs between the echo's reverse lookup and its
 	// claim read; finish the v1→v2 create there.
 	readMemberCreateData = func(context.Context, string, string) (map[string]any, error) {
 		ct.seed(t, "committee_member.uid."+claimTestMemberUID, claimTestProjectSFID+":"+claimTestCommitteeSFID+":"+claimTestContactSFID)
-		releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID)
+		releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID, token)
 		return map[string]any{"email": claimTestEmail}, nil
 	}
 	if err := ct.echo(t); err != nil {
@@ -456,15 +504,13 @@ func TestMemberCreateClaimEchoAfterReleaseBeforeClaimRead(t *testing.T) {
 func TestMemberCreateClaimHolderExpiresDespiteJoins(t *testing.T) {
 	ct := setupClaimTest(t)
 	ct.seedHolders(t,
-		memberCreateClaimHolder{RecordSFID: claimTestOtherRecord, ClaimedAt: time.Now().Add(-memberCreateClaimFreshness - time.Minute).Unix()})
-	if err := claimMemberCreate(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID); err != nil {
-		t.Fatal(err)
-	}
+		memberCreateClaimHolder{RecordSFID: claimTestOtherRecord, Token: "old", ClaimedAt: time.Now().Add(-memberCreateClaimFreshness - time.Minute).Unix()})
+	token := claimCreate(t, claimTestRecordSFID)
 	claim, fresh := ct.claim(t)
-	if !fresh || claim.holds(claimTestOtherRecord) {
+	if !fresh || holdsRecord(claim, claimTestOtherRecord) {
 		t.Fatalf("claim = %+v (fresh=%v); want the expired holder dropped", claim, fresh)
 	}
-	releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID)
+	releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID, token)
 	if _, fresh := ct.claim(t); fresh {
 		t.Error("claim still fresh after its only fresh holder left")
 	}
@@ -472,4 +518,66 @@ func TestMemberCreateClaimHolderExpiresDespiteJoins(t *testing.T) {
 		t.Fatalf("v2 member create sync: %v", err)
 	}
 	ct.assertV1Post(t)
+}
+
+func TestRedactMappingKey(t *testing.T) {
+	claimKey := memberCreateClaimKey(claimTestCommitteeUID, claimTestEmail)
+	hash := claimKey[strings.LastIndex(claimKey, ".")+1:]
+	if got := redactMappingKey(claimKey); strings.Contains(got, hash) || !strings.Contains(got, claimTestCommitteeUID) {
+		t.Errorf("redactMappingKey(claim key) = %q; want the committee UID kept and the hash removed", got)
+	}
+	for _, key := range []string{
+		"committee_member.sfid." + claimTestRecordSFID,
+		pendingMarkerKey(markerV2ToV1, markerOpUpdate, markerResourceCommitteeMember, claimTestMemberUID),
+	} {
+		if got := redactMappingKey(key); got != key {
+			t.Errorf("redactMappingKey(%q) = %q; want it unchanged", key, got)
+		}
+	}
+}
+
+// Postgres store errors and dual-store mirror logs for a claim key must not
+// carry the email hash, and must keep their error classification.
+func TestMemberCreateClaimKeyRedactedInStoreErrorsAndLogs(t *testing.T) {
+	claimKey := memberCreateClaimKey(claimTestCommitteeUID, claimTestEmail)
+	hash := claimKey[strings.LastIndex(claimKey, ".")+1:]
+
+	pool, err := pgxpool.New(t.Context(), "postgres://user:pw@127.0.0.1:1/db?connect_timeout=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	pg := newPGMappingStore(pool)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, getErr := pg.Get(ctx, claimKey)
+	_, createErr := pg.Create(ctx, claimKey, []byte("{}"))
+	_, updateErr := pg.Update(ctx, claimKey, []byte("{}"), 1)
+	for name, err := range map[string]error{"Get": getErr, "Create": createErr, "Update": updateErr} {
+		if err == nil {
+			t.Fatalf("pg %s against an unreachable database succeeded", name)
+		}
+		if strings.Contains(err.Error(), hash) {
+			t.Errorf("pg %s error %q contains the email hash", name, err)
+		}
+		if errors.Is(err, ErrKeyNotFound) || errors.Is(err, ErrKeyExists) || errors.Is(err, ErrRevisionMismatch) {
+			t.Errorf("pg %s connection error %q classified as a store sentinel", name, err)
+		}
+	}
+
+	var logs strings.Builder
+	shadow := newFakeMappingStore()
+	shadow.nextPutErr = errors.New("pg boom")
+	dual := newDualMappingStore(shadow, newFakeMappingStore(), slog.New(slog.NewTextHandler(&logs, nil)))
+	defer func() { _ = dual.Close() }()
+	if _, err := dual.Put(t.Context(), claimKey, []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	dual.flushMirror()
+	if !strings.Contains(logs.String(), "dual-store PG shadow failed") {
+		t.Fatalf("mirror failure not logged: %s", logs.String())
+	}
+	if strings.Contains(logs.String(), hash) {
+		t.Errorf("dual-store log contains the email hash: %s", logs.String())
+	}
 }
