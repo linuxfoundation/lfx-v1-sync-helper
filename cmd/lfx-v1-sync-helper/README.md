@@ -211,9 +211,10 @@ When a contact-form reverse mapping holds a different contact, the record's
 the record's contact is used: another member's mapping falls back to the
 reverse mapping's contact, and a missing one fails closed for manual
 reconciliation, so a stale companion cannot delete another member's row.
-If it does not, a contact SFID in the reverse mapping is used as before (the
-mismatched record SFID is then not used for the echo marker or the forward
-tombstone, since it may belong to another member);
+If the record belongs to another project or committee, or has no valid contact
+SFID, a contact SFID in the reverse mapping is used as before (the mismatched
+record SFID is then not used for the echo marker or the forward tombstone,
+since it may belong to another member);
 otherwise the event is ERROR-logged and ACKed for manual reconciliation, with no
 DELETE and no tombstones. With no contact SFID in the reverse mapping, only an
 explicitly deleted record (tombstone value, `_sdc_deleted_at`, `isdeleted`) means the
