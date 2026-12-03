@@ -678,6 +678,10 @@ func TestV1RoleFromV2EventData(t *testing.T) {
 // resolveOrgIDFromEventData uses it without an org-service lookup.
 const testMemberOrgSFID = "001000000000001AAA"
 
+// testLFOrgID is a fake organization-service account id: "lf" + 16 random
+// alphanumerics (lfx-kit GenerateID), with no Salesforce checksum suffix.
+const testLFOrgID = "lfAbCdEfGhIjKlMnOp"
+
 // committeeServiceMemberEventData decodes a committee-service member snapshot
 // (CommitteeMemberBase JSON, the shape single and bulk adds both publish) with
 // the given role/voting members, the way the indexer event body is decoded.

@@ -585,17 +585,24 @@ func TestHandleKVPutAcceptsUUIDCommitteeAndMemberRecords(t *testing.T) {
 	}
 }
 
-// memberOrgIDFormats are the organization id formats a committee member can
-// carry. v2 settles on the 18-char b2b_org id, while a v1 account__c may be a
-// 15- or 18-char "0A1..." / "001..." id or a legacy "lf..." id, so the two
-// sides can differ for the same member.
+// memberOrgIDFormats are the organization id formats a committee member
+// carries, as found in v1 committee member data (project-service
+// OrganizationID / account__c) and v2 committee member data:
+//   - Salesforce account ids ("001..."), 18 chars, or 15 chars (committee
+//     service normalizes a 15-char id to 18, so v1 and v2 can differ);
+//   - organization-service ids, minted since 2023-04 by lfx-kit GenerateID as
+//     "lf" + 16 random alphanumerics, with no Salesforce checksum suffix;
+//   - other 18-char random alphanumeric ids with no "lf" prefix;
+//   - organization names stored in account__c in place of an id.
+//
+// account__c never becomes a KV key, so no value of it may drop the member.
 var memberOrgIDFormats = []struct{ name, id string }{
-	{"v2 b2b_org id", "0014100001NrJWnAAN"},
+	{"18-char account id", "0014100001NrJWnAAN"},
 	{"15-char account id", "0014100001NrJWn"},
-	{"0A1 account id", "0A1000000000001AAA"},
-	{"lf 18-char id", "lf0000000000000001"},
-	{"lf legacy id", "lf-account-0001"},
-	{"uuid", "123e4567-e89b-12d3-a456-426614174009"},
+	{"organization-service lf id", "lfAbCdEfGhIjKlMnOp"},
+	{"unprefixed random id", "xYzAbCdEfGhIjKlMn1"},
+	{"organization name", "Example Services, Inc. (EXS)"},
+	{"placeholder organization name", "Individual - No Account"},
 }
 
 // A member's organization id never becomes a KV key, so no format of it may
