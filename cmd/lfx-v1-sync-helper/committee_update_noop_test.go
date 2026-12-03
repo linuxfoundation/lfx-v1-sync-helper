@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	noopCommitteeUID      = "committee-uid"
+	noopCommitteeUID      = "00000000-0000-4000-8000-0000000000c1" // seedSettingsHold's default committee
 	noopCommitteeProject  = "a0A000000000001AAA"
 	noopCommitteeRecordID = "a0B000000000009AAA"
 )
