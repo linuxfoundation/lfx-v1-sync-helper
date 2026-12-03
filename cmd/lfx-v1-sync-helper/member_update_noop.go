@@ -151,6 +151,40 @@ func confirmV1Write(ctx context.Context, log *slog.Logger, key string, rec v1Wri
 	}
 }
 
+// invalidateV1WriteConfirmationAttempts bounds the revision-mismatch retries
+// of invalidateV1WriteConfirmation.
+const invalidateV1WriteConfirmationAttempts = 3
+
+// invalidateV1WriteConfirmation drops the confirmed payload hash from a recent
+// record at key, keeping its timestamp so the replica-lag guard still applies.
+// It runs when a v1-originated change is processed: v1 may no longer hold the
+// confirmed body, so an identical later PATCH must not be skipped on the hash
+// alone. The revision-checked Update also bumps the revision, so a confirmation
+// still in flight for that record (confirmV1Write) fails instead of restoring
+// a hash v1 may have since overwritten. Absent, stale and unparseable records
+// carry no usable hash and are left alone.
+func invalidateV1WriteConfirmation(ctx context.Context, key string, freshness time.Duration) error {
+	for range invalidateV1WriteConfirmationAttempts {
+		entry, err := mappingStore.Get(ctx, key)
+		if errors.Is(err, ErrKeyNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		tsPart, _, _ := strings.Cut(strings.TrimSpace(string(entry.Value)), ":")
+		ts, err := strconv.ParseInt(tsPart, 10, 64)
+		if err != nil || time.Since(time.Unix(ts, 0)) > freshness {
+			return nil
+		}
+		_, err = mappingStore.Update(ctx, key, []byte(tsPart), entry.Revision)
+		if !errors.Is(err, ErrRevisionMismatch) {
+			return err
+		}
+	}
+	return fmt.Errorf("invalidate v1 write confirmation at %s: %w", key, ErrRevisionMismatch)
+}
+
 // recentV1Write reports whether the timestamp at key is within freshness. An
 // unreadable or unparseable record counts as recent (fail closed: PATCH).
 func recentV1Write(ctx context.Context, log *slog.Logger, key string, freshness time.Duration) bool {

@@ -10,8 +10,10 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	committeeservice "github.com/linuxfoundation/lfx-v2-committee-service/gen/committee_service"
 	projectservice "github.com/linuxfoundation/lfx-v2-project-service/api/project/v1/gen/project_service"
@@ -990,5 +992,62 @@ func TestCommitteeMemberUpdateDispatcher_TombstonedMappingSkipsSync(t *testing.T
 	// The "unexpected format" Warn must NOT appear.
 	if strings.Contains(logs, "unexpected format") {
 		t.Errorf("unexpected-format Warn fired for a tombstoned mapping (regression):\n%s", logs)
+	}
+}
+
+// TestHandleCommitteeUpdate_InvalidatesConfirmedV1Write verifies that a
+// v1-originated committee change drops the confirmed hash of a recent v2→v1
+// PATCH (keeping its timestamp), while the WAL echo of this service's own
+// write leaves it in place (lfx-self-serve-ops#2154).
+func TestHandleCommitteeUpdate_InvalidatesConfirmedV1Write(t *testing.T) {
+	const (
+		committeeSFID = "c000000000CCC"
+		projectSFID   = "p000000000AAA"
+		uid           = "00000000-0000-4000-8000-0000000000c7"
+	)
+	tests := []struct {
+		name       string
+		modifiedBy string
+		wantHash   bool
+	}{
+		{name: "v1 user change", modifiedBy: "0050M000009AbcDEQ"},
+		{name: "own echo", modifiedBy: "test-client-id@clients", wantHash: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := setupHandlerMarkerTest(t)
+			ctx := context.Background()
+			if _, err := fake.Put(ctx, "committee.sfid."+committeeSFID, []byte(uid)); err != nil {
+				t.Fatal(err)
+			}
+			ts := strconv.FormatInt(time.Now().Unix(), 10)
+			if _, err := fake.Put(ctx, v1CommitteeWriteKey(uid), []byte(ts+":hash")); err != nil {
+				t.Fatal(err)
+			}
+			fetchCommitteeBase = func(context.Context, string) (*committeeservice.CommitteeBaseWithReadonlyAttributes, string, error) {
+				return nil, "", errors.New("stop after invalidation")
+			}
+			v1Data := map[string]any{
+				"sfid": committeeSFID, "mailing_list__c": "Committee C",
+				"project_name__c": projectSFID, "lastmodifiedbyid": tt.modifiedBy,
+			}
+			fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) {
+				return v1Data, true, nil
+			}
+
+			handleCommitteeUpdate(ctx, "platform-collaboration__c."+committeeSFID, v1Data)
+
+			entry, err := fake.Get(ctx, v1CommitteeWriteKey(uid))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := ts
+			if tt.wantHash {
+				want = ts + ":hash"
+			}
+			if string(entry.Value) != want {
+				t.Errorf("write record = %q; want %q", entry.Value, want)
+			}
+		})
 	}
 }
