@@ -310,6 +310,9 @@ func repairMemberDelete(ctx context.Context, c memberDeleteCandidate, res *repai
 
 	writePendingMarker(ctx, markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, c.recordSFID)
 	err = deleteV1CommitteeMember(ctx, strings.TrimSpace(projectSFID), strings.TrimSpace(committeeSFID), contactSFID)
+	// A DELETE cut short by the per-record timeout (or cancellation) may have
+	// been applied in v1. A 404 is a known outcome: nothing was deleted.
+	outcomeUnknown := err != nil && !errors.Is(err, errV1CommitteeMemberNotFound) && ctx.Err() != nil
 	if errors.Is(err, errV1CommitteeMemberNotFound) {
 		live, readErr := v1MemberRecordStillLive(ctx, c.recordSFID)
 		switch {
@@ -323,9 +326,9 @@ func repairMemberDelete(ctx context.Context, c memberDeleteCandidate, res *repai
 			return
 		}
 	}
-	if err != nil && ctx.Err() != nil {
-		// The per-record timeout expired: the DELETE may have been applied.
-		// Keep the marker so its WAL echo is still suppressed.
+	if outcomeUnknown {
+		// Keep the marker so the WAL echo of a DELETE that was applied is
+		// still suppressed.
 		log.With(errKey, err).ErrorContext(ctx, "repair: v1 committee member delete timed out, outcome unknown; check the record in v1")
 		res.errors++
 		return

@@ -7,20 +7,23 @@ import (
 	"context"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
 
 const (
-	repairRecordOrphan  = "11111111-0000-4000-8000-000000000001" // live row, tombstoned forward
-	repairRecordMapped  = "22222222-0000-4000-8000-000000000002" // live row, live forward
-	repairRecordShared  = "33333333-0000-4000-8000-000000000003" // tombstoned forward, contact shared with a mapped row
-	repairRecordDeleted = "44444444-0000-4000-8000-000000000004" // soft-deleted row, tombstoned forward
-	repairRecordPair1   = "66666666-0000-4000-8000-000000000006" // tombstoned forward, contact shared with an unmapped row
-	repairRecordPair2   = "77777777-0000-4000-8000-000000000007" // unmapped row, same contact as pair1
-	repairRecordBad     = "88888888-0000-4000-8000-000000000008" // undecodable row
-	repairContactPair   = "003000000000008AAA"
-	repairContactShared = "003000000000009AAA"
+	repairRecordOrphan   = "11111111-0000-4000-8000-000000000001" // live row, tombstoned forward
+	repairRecordMapped   = "22222222-0000-4000-8000-000000000002" // live row, live forward
+	repairRecordShared   = "33333333-0000-4000-8000-000000000003" // tombstoned forward, contact shared with a mapped row
+	repairRecordDeleted  = "44444444-0000-4000-8000-000000000004" // soft-deleted row, tombstoned forward
+	repairRecordPair1    = "66666666-0000-4000-8000-000000000006" // tombstoned forward, contact shared with an unmapped row
+	repairRecordPair2    = "77777777-0000-4000-8000-000000000007" // unmapped row, same contact as pair1
+	repairRecordBad      = "88888888-0000-4000-8000-000000000008" // undecodable row
+	repairRecordOrphan2  = "99999999-0000-4000-8000-000000000009" // live row, tombstoned forward, own contact
+	repairContactOrphan2 = "003000000000010AAA"
+	repairContactPair    = "003000000000008AAA"
+	repairContactShared  = "003000000000009AAA"
 )
 
 // setupRepairTest seeds v1-objects (in the KV fake and the scan) and a
@@ -35,6 +38,7 @@ func setupRepairTest(t *testing.T, status int) *syncTestHarness {
 		repairMemberForwardPrefix + repairRecordShared:  tombstoneMarker,
 		repairMemberForwardPrefix + repairRecordDeleted: tombstoneMarker,
 		repairMemberForwardPrefix + repairRecordPair1:   tombstoneMarker,
+		repairMemberForwardPrefix + repairRecordOrphan2: tombstoneMarker,
 	})
 	mappingStore = store
 	h.store = store.fakeMappingStore
@@ -47,6 +51,7 @@ func setupRepairTest(t *testing.T, status int) *syncTestHarness {
 		repairRecordPair1:   deleteTestRecordJSON(t, map[string]any{"sfid": repairRecordPair1, "contact_name__c": repairContactPair}),
 		repairRecordPair2:   deleteTestRecordJSON(t, map[string]any{"sfid": repairRecordPair2, "contact_name__c": repairContactPair}),
 		repairRecordBad:     []byte("not json or msgpack \xc1"),
+		repairRecordOrphan2: deleteTestRecordJSON(t, map[string]any{"sfid": repairRecordOrphan2, "contact_name__c": repairContactOrphan2}),
 	}
 	scanned := map[string][]byte{}
 	for record, raw := range rows {
@@ -63,8 +68,8 @@ func TestRepairCommitteeMemberDeletesDryRunListsCandidatesOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.scanned != 7 || res.softDeleted != 1 || res.undecodable != 1 || res.candidates != 3 || res.deleted != 0 || res.failed() {
-		t.Errorf("result = %+v; want scanned 7, soft_deleted 1, undecodable 1, candidates 3, nothing deleted, not failed", res)
+	if res.scanned != 8 || res.softDeleted != 1 || res.undecodable != 1 || res.candidates != 4 || res.deleted != 0 || res.failed() {
+		t.Errorf("result = %+v; want scanned 8, soft_deleted 1, undecodable 1, candidates 4, nothing deleted, not failed", res)
 	}
 	if len(h.recordedRequests()) != 0 {
 		t.Error("dry run sent an HTTP request")
@@ -84,10 +89,10 @@ func TestRepairCommitteeMemberDeletesFindsCandidates(t *testing.T) {
 		records = append(records, c.recordSFID)
 		shared[c.recordSFID] = c.sharedContact
 	}
-	if want := []string{repairRecordOrphan, repairRecordShared, repairRecordPair1}; !reflect.DeepEqual(records, want) {
+	if want := []string{repairRecordOrphan, repairRecordShared, repairRecordPair1, repairRecordOrphan2}; !reflect.DeepEqual(records, want) {
 		t.Errorf("candidates = %v, want %v", records, want)
 	}
-	if shared[repairRecordOrphan] || !shared[repairRecordShared] || !shared[repairRecordPair1] {
+	if shared[repairRecordOrphan] || shared[repairRecordOrphan2] || !shared[repairRecordShared] || !shared[repairRecordPair1] {
 		t.Errorf("shared_contact = %v; want %s (mapped sibling) and %s (unmapped sibling) only", shared, repairRecordShared, repairRecordPair1)
 	}
 }
@@ -181,31 +186,39 @@ func TestRepairCommitteeMemberDeletesRefusesChangedProject(t *testing.T) {
 	}
 }
 
-// blockingTransport never answers; it returns when the request context ends.
-type blockingTransport struct{}
+// blockingTransport never answers requests whose path ends in block; it
+// returns when the request context ends. Other requests go to the test server.
+type blockingTransport struct{ block string }
 
-func (blockingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	<-r.Context().Done()
-	return nil, r.Context().Err()
+func (b blockingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(r.URL.Path, b.block) {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	}
+	return http.DefaultTransport.RoundTrip(r)
 }
 
 func TestRepairCommitteeMemberDeletesTimeoutIsPerRecord(t *testing.T) {
-	setupRepairTest(t, http.StatusNoContent)
+	h := setupRepairTest(t, http.StatusNoContent)
 	origTimeout := repairMemberTimeout
 	t.Cleanup(func() { repairMemberTimeout = origTimeout })
-	repairMemberTimeout = 20 * time.Millisecond
-	v1HTTPClient = &http.Client{Transport: blockingTransport{}}
+	// Long enough for the in-memory re-reads and marker write before the
+	// DELETE even under CI load; the hung DELETE then waits out the rest.
+	repairMemberTimeout = 500 * time.Millisecond
+	v1HTTPClient = &http.Client{Transport: blockingTransport{block: "/members/" + deleteTestContact}}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	res, err := repairCommitteeMemberDeletes(ctx, repairMemberDeletesOpts{emitRate: 100, records: []string{repairRecordOrphan}})
+	res, err := repairCommitteeMemberDeletes(ctx, repairMemberDeletesOpts{emitRate: 100, records: []string{repairRecordOrphan, repairRecordOrphan2}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.errors != 1 || res.deleted != 0 || !res.failed() {
-		t.Errorf("result = %+v; want 1 error", res)
+	// The hung first record is an error; the second still runs.
+	if res.errors != 1 || res.deleted != 1 || !res.failed() {
+		t.Errorf("result = %+v; want 1 error and 1 deleted", res)
 	}
-	// The DELETE outcome is unknown, so the echo marker is kept.
+	assertSyncRequest(t, h, http.MethodDelete, deleteTestPath+repairContactOrphan2, nil)
+	// The timed-out DELETE outcome is unknown, so its echo marker is kept.
 	if !consumePendingMarker(t.Context(), markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, repairRecordOrphan) {
 		t.Error("timed-out repair delete removed its WAL echo marker")
 	}
