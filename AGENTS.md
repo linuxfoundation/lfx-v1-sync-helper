@@ -189,6 +189,24 @@ Boot ordering (`main.go`): NATS + KV bucket handles → when a one-shot flag is 
   - The v1 PATCH/DELETE member endpoints take the contact SFID (`MemberID`) as the path id, not `ID`.
   - Members created before this change are repaired by `--reconcile-committee-member-voting`.
 
+#### Committee member create echo claim — lfx-self-serve-ops#2152
+
+- **The race:** a v1→v2 member create (`handleCommitteeMemberUpdate`) can only write the `committee_member.*` mappings after committee-service returns the server-generated member UID (~1.3 s under load). The `lfx.committee_member.created` echo can reach `syncCommitteeMemberCreateToV1` first. After `getMappingEntryWithRetry` (~350 ms) misses the reverse mapping, it wrote a `create_attempt.committee_member.<uid>` fence and POSTed. v1 rejected that with 400 "some committee members already exist", giving false "manual reconciliation" errors and stale fences.
+- **Claim** (`member_create_claim.go`): before calling committee-service, the create path writes `pending.v1_to_v2.create.committee_member.<committeeUID>.<sha256(lower(trim(email)))>` with value `{"record_sfid","claimed_at"}`.
+  - The email is hashed so it is not in the key.
+  - `.` separates the hash from the committee UID because NATS KV keys do not allow `:`.
+  - The write uses `Create`. A stale, tombstoned or unreadable claim, or one from the same record (a redelivery), is taken over with a revision-checked `Update`. A fresh claim held by another record (a duplicate v1 contact) is left as is, and this record proceeds without owning it.
+  - A store error NAKs the event; a member is never created without a claim.
+- **Echo check:** after the reverse-mapping miss and the current-member read, and before the `create_attempt` fence, `syncCommitteeMemberCreateToV1` checks the claim for (committee UID, email).
+  - A fresh claim → INFO log, ACK, no fence, no POST.
+  - A read error → redelivery.
+- **Release:** the owner deletes the claim after the forward, companion and reverse mappings are all written, because the reverse mapping takes over from then on. It also deletes the claim on a definitive create failure (`isDefinitiveMemberCreateFailure`: a 400, 403 or 404, or an error from before the request such as JWT signing).
+  - A 409, a 5xx, or a transport/timeout error is ambiguous: the member may exist in v2, so the claim is kept.
+  - A claim is also kept when any mapping write fails or is skipped (no `contact_name__c`).
+  - A kept claim stops suppressing after `memberCreateClaimFreshness` (10m), so a genuine v2 member later re-added with the same email syncs again. Release only deletes a claim whose `record_sfid` is this record's.
+- **Limitation:** if a native v2 create with the same email beats an in-flight v1 create on the same committee, its echo is skipped while the claim is fresh. v1 already has a member with that email on that committee, so v1 loses nothing, but no mapping is written.
+- Fences left by the race before this change are not cleared automatically.
+
 #### Committee member no-op PATCH skip — lfx-self-serve-ops#2100
 
 - **v2 → v1** (`syncCommitteeMemberUpdateToV1`, `member_update_noop.go`): after the pending-marker consume and payload build, the member's current `platform-community__c` record is read from `v1-objects` (`getV1ObjectData`), located by the record SFID from a legacy reverse mapping or the `committee_member.record_sfid.<uid>` companion. When every field the PATCH sets already matches, the PATCH is skipped (debug log, ACK).

@@ -829,6 +829,16 @@ func syncCommitteeMemberCreateToV1(ctx context.Context, memberUID, committeeUID,
 		log.WarnContext(ctx, "missing email for committee member create sync, skipping")
 		return nil
 	}
+	// The echo of a v1-originated create can arrive before its mappings are
+	// written. A fresh pre-create claim for this committee + email marks it as
+	// such; skip it before any create_attempt fence is written
+	// (lfx-self-serve-ops#2152).
+	if claimed, err := hasFreshMemberCreateClaim(ctx, committeeUID, email); err != nil {
+		return err // transient: mapping store unavailable, redeliver
+	} else if claimed {
+		log.InfoContext(ctx, "skipping echo of v1-originated committee member create (fresh pre-create claim)")
+		return nil
+	}
 
 	payload := projectServiceCommitteeMemberCreate{Email: email}
 	if firstName, ok := data["first_name"].(string); ok {
