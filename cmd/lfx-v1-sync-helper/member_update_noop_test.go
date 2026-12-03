@@ -344,6 +344,52 @@ func TestCommitteeMemberPatchDiffs(t *testing.T) {
 	}
 }
 
+// TestCommitteeMemberPatchDiffsAppointedBy checks that AppointedBy uses the
+// same None/empty rule as Role (lfx-self-serve-ops#2154): v1→v2 maps an
+// empty appointed_by__c to "None", which must not PATCH back over a v1 null
+// or "", while a real change to or from "None" still PATCHes.
+func TestCommitteeMemberPatchDiffsAppointedBy(t *testing.T) {
+	tests := []struct {
+		name     string
+		want     string
+		v1       any
+		wantDiff bool
+	}{
+		{name: "None vs NULL", want: "None", v1: nil},
+		{name: "None vs empty", want: "None", v1: ""},
+		{name: "none (case) vs empty", want: "none", v1: ""},
+		{name: "None vs None", want: "None", v1: "None"},
+		{name: "None vs a value", want: "None", v1: "Vote of Governing Board", wantDiff: true},
+		{name: "value vs empty", want: "Community", v1: "", wantDiff: true},
+		{name: "value vs NULL", want: "Community", v1: nil, wantDiff: true},
+		{name: "value vs None", want: "Community", v1: "None", wantDiff: true},
+		{name: "value equal", want: "Community", v1: "Community"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			diffs := committeeMemberPatchDiffs(projectServiceCommitteeMemberUpdate{AppointedBy: tt.want}, map[string]any{"appointed_by__c": tt.v1}, false)
+			if got := len(diffs) > 0; got != tt.wantDiff {
+				t.Errorf("diffs = %v; want diff %v", diffs, tt.wantDiff)
+			}
+		})
+	}
+}
+
+// TestSyncCommitteeMemberUpdateToV1NoopAppointedByNone verifies the
+// imported-member case end to end: v2 appointed_by "None" with a v1 null
+// sends no PATCH.
+func TestSyncCommitteeMemberUpdateToV1NoopAppointedByNone(t *testing.T) {
+	h := setupSyncTest(t, http.StatusOK, `{}`)
+	h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+	record := noopMemberRecord()
+	record["appointed_by__c"] = nil
+	seedNoopMemberRecord(t, h, record)
+	data := noopMemberEventData(t)
+	data["appointed_by"] = "None"
+	runNoopMemberUpdate(t, h, data)
+	assertNoopRequests(t, h, false)
+}
+
 // TestSyncCommitteeMemberUpdateToV1NoopAfterRecentWrite verifies the no-op
 // check is bypassed while an earlier PATCH may not be replicated: an A→B→A
 // edit with the v1-objects replica still at A must PATCH v1 back to A.

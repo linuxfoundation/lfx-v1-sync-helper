@@ -104,8 +104,7 @@ func recordV1CommitteeMemberWrite(ctx context.Context, memberUID string) error {
 	if memberUID == "" {
 		return nil
 	}
-	value := strconv.FormatInt(time.Now().Unix(), 10)
-	if _, err := mappingStore.Put(ctx, v1CommitteeMemberWriteKey(memberUID), []byte(value)); err != nil {
+	if _, err := recordV1Write(ctx, v1CommitteeMemberWriteKey(memberUID)); err != nil {
 		return fmt.Errorf("record v1 committee member write for %s: %w", memberUID, err)
 	}
 	return nil
@@ -119,24 +118,68 @@ func recentV1CommitteeMemberWrite(ctx context.Context, log *slog.Logger, memberU
 	if memberUID == "" {
 		return false
 	}
-	entry, err := mappingStore.Get(ctx, v1CommitteeMemberWriteKey(memberUID))
+	return recentV1Write(ctx, log, v1CommitteeMemberWriteKey(memberUID), v1MemberWriteFreshness)
+}
+
+// v1WriteRecord is a recorded v2→v1 PATCH attempt, stored at a
+// pending.v2_to_v1.update.<resource>.<uid> key as "<unix ts>" before the
+// request, and as "<unix ts>:<payload hash>" once the PATCH succeeded
+// (confirmV1Write). The timestamp is always the pre-request one.
+type v1WriteRecord struct {
+	ts       int64
+	revision uint64
+}
+
+// recordV1Write stores the current unix time at key in the shared mapping
+// store. It records a v2→v1 PATCH attempt for a no-op check's replica-lag
+// guard, so it must run before the request.
+func recordV1Write(ctx context.Context, key string) (v1WriteRecord, error) {
+	ts := time.Now().Unix()
+	rev, err := mappingStore.Put(ctx, key, []byte(strconv.FormatInt(ts, 10)))
+	return v1WriteRecord{ts: ts, revision: rev}, err
+}
+
+// confirmV1Write adds the hash of a successfully sent payload to the record
+// written by recordV1Write, keeping its timestamp. It is a revision-checked
+// Update, so a slower request never overwrites a newer attempt's record; a
+// failure just leaves the unconfirmed record, which only bypasses the no-op
+// check (fail closed).
+func confirmV1Write(ctx context.Context, log *slog.Logger, key string, rec v1WriteRecord, payloadHash string) {
+	value := strconv.FormatInt(rec.ts, 10) + ":" + payloadHash
+	if _, err := mappingStore.Update(ctx, key, []byte(value), rec.revision); err != nil {
+		log.With(errKey, err).DebugContext(ctx, "did not confirm recorded v1 write (newer attempt or store error)")
+	}
+}
+
+// recentV1Write reports whether the timestamp at key is within freshness. An
+// unreadable or unparseable record counts as recent (fail closed: PATCH).
+func recentV1Write(ctx context.Context, log *slog.Logger, key string, freshness time.Duration) bool {
+	recent, _ := readV1Write(ctx, log, key, freshness)
+	return recent
+}
+
+// readV1Write is recentV1Write that also returns the confirmed payload hash
+// of a recent record ("" when the record is unconfirmed, stale or absent).
+func readV1Write(ctx context.Context, log *slog.Logger, key string, freshness time.Duration) (bool, string) {
+	entry, err := mappingStore.Get(ctx, key)
 	if errors.Is(err, ErrKeyNotFound) {
-		return false
+		return false, ""
 	}
 	if err != nil {
-		log.With(errKey, err).WarnContext(ctx, "failed to read last v1 committee member write, sending PATCH without no-op check")
-		return true
+		log.With(errKey, err).WarnContext(ctx, "failed to read last v1 write, sending PATCH without no-op check")
+		return true, ""
 	}
-	ts, err := strconv.ParseInt(strings.TrimSpace(string(entry.Value)), 10, 64)
+	tsPart, hash, _ := strings.Cut(strings.TrimSpace(string(entry.Value)), ":")
+	ts, err := strconv.ParseInt(tsPart, 10, 64)
 	if err != nil {
-		log.With(errKey, err).WarnContext(ctx, "unparseable last v1 committee member write, sending PATCH without no-op check")
-		return true
+		log.With(errKey, err).WarnContext(ctx, "unparseable last v1 write, sending PATCH without no-op check")
+		return true, ""
 	}
-	if age := time.Since(time.Unix(ts, 0)); age <= v1MemberWriteFreshness {
-		log.With("last_write_age", age.String()).DebugContext(ctx, "recent v1 committee member write may not be replicated yet, sending PATCH without no-op check")
-		return true
+	if age := time.Since(time.Unix(ts, 0)); age <= freshness {
+		log.With("last_write_age", age.String()).DebugContext(ctx, "recent v1 write may not be replicated yet")
+		return true, hash
 	}
-	return false
+	return false, ""
 }
 
 // v2MemberVotingUnset reports whether a v2 member event carries a voting
@@ -216,7 +259,10 @@ func committeeMemberPatchDiffs(p projectServiceCommitteeMemberUpdate, record map
 	check("RoleStartDate", p.RoleStartDate != nil, date(p.RoleStartDate, "start_date__c"))
 	check("RoleEndDate", p.RoleEndDate != nil, date(p.RoleEndDate, "end_date__c"))
 	check("Status", p.Status != "", str("status__c", p.Status, exact))
-	check("AppointedBy", p.AppointedBy != "", str("appointed_by__c", p.AppointedBy, exact))
+	// v1→v2 maps an empty appointed_by__c to "None" (mapAppointedByToValidValue)
+	// and v2→v1 sends it back, so "None" equals a v1 null or "" like Role. A
+	// non-empty v1 value against "None" is a real change and still PATCHes.
+	check("AppointedBy", p.AppointedBy != "", str("appointed_by__c", p.AppointedBy, noneEqual))
 	check("VotingStatus", p.VotingStatus != "", str("voting_status__c", p.VotingStatus, func(want, got string) bool {
 		return votingStatusesEqual(want, got, votingUnset)
 	}))
@@ -302,7 +348,12 @@ func votingStatusesEqual(want, got string, votingUnset bool) bool {
 }
 
 // rolesEqual treats v1NoRole ("None") and an empty role as the same "no role".
-func rolesEqual(want, got string) bool {
+func rolesEqual(want, got string) bool { return noneEqual(want, got) }
+
+// noneEqual compares two values exactly, except that "None" (v1NoRole,
+// case-insensitive) and "" both mean "no value". Used for Role and
+// AppointedBy, whose v1→v2 mappers turn an empty v1 value into "None".
+func noneEqual(want, got string) bool {
 	norm := func(s string) string {
 		if strings.EqualFold(s, v1NoRole) {
 			return ""
