@@ -335,7 +335,10 @@ same against `platform-community__c` (lfx-self-serve-ops#2100), where
   `pending.v2_to_v1.update.committee.<uid>` (or `.committee_member.<uid>`). The
   check is bypassed for 5 minutes after that, so a quick A→B→A edit is not
   compared against a replica that still shows A. If the timestamp cannot be
-  written, the event is retried instead of PATCHed.
+  written, the event is retried instead of PATCHed. For committees, a PATCH that
+  succeeds also records a hash of its body, so an identical committee event
+  inside the 5 minutes (for example the next member of a bulk import) is still
+  skipped.
 
 #### Committee member role and term dates
 

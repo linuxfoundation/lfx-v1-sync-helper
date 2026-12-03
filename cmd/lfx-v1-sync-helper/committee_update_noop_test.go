@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -127,9 +128,10 @@ func TestSyncCommitteeUpdateToV1PatchesRealDifference(t *testing.T) {
 			if err != nil {
 				t.Fatalf("PATCH not recorded: %v", err)
 			}
-			ts, err := strconv.ParseInt(string(entry.Value), 10, 64)
-			if err != nil || time.Since(time.Unix(ts, 0)) > time.Minute {
-				t.Errorf("recorded write = %q; want a current unix timestamp", entry.Value)
+			tsPart, hash, _ := strings.Cut(string(entry.Value), ":")
+			ts, err := strconv.ParseInt(tsPart, 10, 64)
+			if err != nil || time.Since(time.Unix(ts, 0)) > time.Minute || hash == "" {
+				t.Errorf("recorded write = %q; want a current unix timestamp confirmed with the payload hash", entry.Value)
 			}
 		})
 	}
@@ -319,6 +321,9 @@ func TestCommitteePatchDiffs(t *testing.T) {
 		{name: "ChatChannel NONE vs empty", payload: projectServiceCommitteeUpdate{ChatChannel: s("NONE")}, record: map[string]any{"chat_channel": ""}},
 		{name: "ChatChannel NONE clears a channel", payload: projectServiceCommitteeUpdate{ChatChannel: s("NONE")}, record: map[string]any{"chat_channel": "#c"}, want: []string{"ChatChannel"}},
 		{name: "ChatChannel value vs NULL", payload: projectServiceCommitteeUpdate{ChatChannel: s("#c")}, record: map[string]any{"chat_channel": nil}, want: []string{"ChatChannel"}},
+		// project-management's addIfNotEmptyNA matches NONE case-insensitively,
+		// so a literal "none" channel is cleared by v1 too.
+		{name: "ChatChannel literal none vs empty", payload: projectServiceCommitteeUpdate{ChatChannel: s("none")}, record: map[string]any{"chat_channel": ""}},
 		{name: "ChatChannel equal", payload: projectServiceCommitteeUpdate{ChatChannel: s("#c")}, record: map[string]any{"chat_channel": "#c"}},
 
 		{name: "SSOGroupEnabled false vs NULL", payload: projectServiceCommitteeUpdate{SSOGroupEnabled: b(false)}, record: map[string]any{"sso_group_enabled": nil}},
@@ -341,6 +346,8 @@ func TestCommitteePatchDiffs(t *testing.T) {
 		{name: "PublicEnabled true fills an empty name", payload: projectServiceCommitteeUpdate{PublicEnabled: b(true)}, record: map[string]any{"public_enabled": true, "public_name": nil}, want: []string{"PublicName"}},
 		{name: "PublicName differs", payload: projectServiceCommitteeUpdate{PublicEnabled: b(true), PublicName: s("Q")}, record: map[string]any{"public_enabled": true, "public_name": "P"}, want: []string{"PublicName"}},
 		{name: "PublicName absent column", payload: projectServiceCommitteeUpdate{PublicEnabled: b(true), PublicName: s("P")}, record: map[string]any{"public_enabled": true}, want: []string{"PublicName"}},
+		{name: "PublicEnabled omitted, PublicName equal", payload: projectServiceCommitteeUpdate{PublicName: s("P")}, record: map[string]any{"public_enabled": true, "public_name": "P"}},
+		{name: "PublicEnabled omitted, PublicName differs", payload: projectServiceCommitteeUpdate{PublicName: s("Q")}, record: map[string]any{"public_enabled": true, "public_name": "P"}, want: []string{"PublicName"}},
 		{name: "partial event, public committee fills an empty name", payload: projectServiceCommitteeUpdate{Name: s("N")}, record: map[string]any{"mailing_list__c": "N", "public_enabled": true, "public_name": ""}, want: []string{"PublicName"}},
 		{name: "partial event, private committee", payload: projectServiceCommitteeUpdate{Name: s("N")}, record: map[string]any{"mailing_list__c": "N", "public_enabled": nil}},
 
@@ -364,4 +371,85 @@ func TestCommitteePatchDiffs(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSyncCommitteeUpdateToV1BulkImportDoesNotRenewWindow verifies that after
+// one real PATCH, repeated identical events within the freshness window (one
+// per imported member, replica not yet caught up) send no further PATCH.
+func TestSyncCommitteeUpdateToV1BulkImportDoesNotRenewWindow(t *testing.T) {
+	h := setupSyncTest(t, http.StatusOK, `{}`)
+	record := noopCommitteeRecord()
+	record["join_mode"] = nil // real drift; the replica keeps it until the WAL catches up
+	seedNoopCommitteeRecord(t, h, record)
+	for i := range 5 {
+		data := noopCommitteeEventData()
+		data["total_members"] = float64(12 + i)
+		runNoopCommitteeUpdate(t, data)
+	}
+	if requests := h.recordedRequests(); len(requests) != 1 {
+		t.Fatalf("requests = %d; want one PATCH for the import", len(requests))
+	}
+	// A different payload inside the window still PATCHes.
+	changed := noopCommitteeEventData()
+	changed["description"] = "Changed"
+	runNoopCommitteeUpdate(t, changed)
+	if requests := h.recordedRequests(); len(requests) != 2 {
+		t.Fatalf("requests = %d; want a second PATCH for a changed payload", len(requests))
+	}
+}
+
+// TestSyncCommitteeUpdateToV1RetriesAfterFailedPatch verifies a PATCH whose
+// request failed is not treated as sent: the redelivery inside the freshness
+// window PATCHes again.
+func TestSyncCommitteeUpdateToV1RetriesAfterFailedPatch(t *testing.T) {
+	h := setupSyncTest(t, http.StatusServiceUnavailable, `{"error":"unavailable"}`)
+	record := noopCommitteeRecord()
+	record["join_mode"] = nil
+	seedNoopCommitteeRecord(t, h, record)
+	for range 2 {
+		if err := syncCommitteeUpdateToV1(t.Context(), noopCommitteeUID, noopCommitteeProject, noopCommitteeRecordID, noopCommitteeEventData()); err == nil {
+			t.Fatal("want an error for a failed PATCH")
+		}
+	}
+	if requests := h.recordedRequests(); len(requests) != 2 {
+		t.Fatalf("requests = %d; want the redelivery to PATCH again", len(requests))
+	}
+}
+
+// TestConfirmV1WriteKeepsNewerAttempt verifies a slow request's confirmation
+// cannot overwrite a newer attempt's record.
+func TestConfirmV1WriteKeepsNewerAttempt(t *testing.T) {
+	h := setupSyncTest(t, http.StatusOK, `{}`)
+	older, err := recordV1CommitteeWrite(t.Context(), noopCommitteeUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recordV1CommitteeWrite(t.Context(), noopCommitteeUID); err != nil {
+		t.Fatal(err)
+	}
+	confirmV1CommitteeWrite(t.Context(), logger, noopCommitteeUID, older, "hash")
+	entry, err := h.store.Get(t.Context(), v1CommitteeWriteKey(noopCommitteeUID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(entry.Value), ":") {
+		t.Errorf("newer unconfirmed record was overwritten: %q", entry.Value)
+	}
+}
+
+// TestSyncCommitteeUpdateToV1NoopMappedValues verifies the comparison uses
+// the values the PATCH actually sends: a resolved parent SFID (15 vs 18
+// characters in v1) and a v2 category mapped to its v1 name.
+func TestSyncCommitteeUpdateToV1NoopMappedValues(t *testing.T) {
+	h := setupSyncTest(t, http.StatusOK, `{}`)
+	h.seed(t, "committee.uid.parent-uid", noopCommitteeProject+":a0B000000000002AAA")
+	record := noopCommitteeRecord()
+	record["committee_id"] = "a0B000000000002"
+	record["type__c"] = "Technical Oversight Committee/Technical Advisory Committee"
+	seedNoopCommitteeRecord(t, h, record)
+	data := noopCommitteeEventData()
+	data["parent_uid"] = "parent-uid"
+	data["category"] = "Technical Advisory Committee"
+	runNoopCommitteeUpdate(t, data)
+	assertNoopRequests(t, h, false)
 }

@@ -6,6 +6,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -40,9 +43,17 @@ const v1CommitteeWriteFreshness = v1StaffWriteFreshness
 // project does not match the mapping, or a compared column that is absent or
 // has an unexpected type. A read failure must never drop an update. It also
 // returns false while an earlier PATCH for this committee may not have
-// reached the replica yet (recentV1CommitteeWrite).
-func v1CommitteePatchIsNoop(ctx context.Context, log *slog.Logger, committeeUID, projectSFID, committeeSFID string, payload projectServiceCommitteeUpdate) bool {
-	if recentV1CommitteeWrite(ctx, log, committeeUID) {
+// reached the replica yet (recentV1CommitteeWrite), unless that PATCH
+// succeeded with exactly this payload (payloadHash): resending an identical
+// body changes nothing, and without that exception every event of a bulk
+// member import would renew the window and PATCH again.
+func v1CommitteePatchIsNoop(ctx context.Context, log *slog.Logger, committeeUID, projectSFID, committeeSFID string, payload projectServiceCommitteeUpdate, payloadHash string) bool {
+	if recent, sentHash := readV1CommitteeWrite(ctx, log, committeeUID); recent {
+		if sentHash != "" && sentHash == payloadHash {
+			log.DebugContext(ctx, "identical committee PATCH already sent within the freshness window")
+			return true
+		}
+		log.DebugContext(ctx, "recent v1 committee write may not be replicated yet, sending PATCH without no-op check")
 		return false
 	}
 	if v1KV == nil {
@@ -91,24 +102,43 @@ func v1CommitteeWriteKey(committeeUID string) string {
 // no-op check until v1CommitteeWriteFreshness passes. An error must stop the
 // PATCH: an unrecorded write would let a later revert be compared against the
 // stale replica and dropped.
-func recordV1CommitteeWrite(ctx context.Context, committeeUID string) error {
-	if committeeUID == "" {
-		return nil
+func recordV1CommitteeWrite(ctx context.Context, committeeUID string) (v1WriteRecord, error) {
+	rec, err := recordV1Write(ctx, v1CommitteeWriteKey(committeeUID))
+	if err != nil {
+		return rec, fmt.Errorf("record v1 committee write for %s: %w", committeeUID, err)
 	}
-	if err := recordV1Write(ctx, v1CommitteeWriteKey(committeeUID)); err != nil {
-		return fmt.Errorf("record v1 committee write for %s: %w", committeeUID, err)
-	}
-	return nil
+	return rec, nil
+}
+
+// confirmV1CommitteeWrite marks the recorded attempt as sent successfully
+// with payloadHash (see confirmV1Write).
+func confirmV1CommitteeWrite(ctx context.Context, log *slog.Logger, committeeUID string, rec v1WriteRecord, payloadHash string) {
+	confirmV1Write(ctx, log, v1CommitteeWriteKey(committeeUID), rec, payloadHash)
 }
 
 // recentV1CommitteeWrite reports whether a v1 PATCH for the committee was sent
 // within v1CommitteeWriteFreshness. An unreadable or unparseable record counts
 // as recent, so the PATCH is sent.
 func recentV1CommitteeWrite(ctx context.Context, log *slog.Logger, committeeUID string) bool {
-	if committeeUID == "" {
-		return false
+	recent, _ := readV1CommitteeWrite(ctx, log, committeeUID)
+	return recent
+}
+
+// readV1CommitteeWrite is recentV1CommitteeWrite plus the payload hash of a
+// recent attempt that succeeded ("" when unconfirmed).
+func readV1CommitteeWrite(ctx context.Context, log *slog.Logger, committeeUID string) (bool, string) {
+	return readV1Write(ctx, log, v1CommitteeWriteKey(committeeUID), v1CommitteeWriteFreshness)
+}
+
+// committeePayloadHash identifies a PATCH body. projectServiceCommitteeUpdate
+// marshals deterministically (struct field order), so equal bodies hash equal.
+func committeePayloadHash(payload projectServiceCommitteeUpdate) string {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return "" // Never matches a recorded hash, so the PATCH is sent.
 	}
-	return recentV1Write(ctx, log, v1CommitteeWriteKey(committeeUID), v1CommitteeWriteFreshness)
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
 }
 
 // committeePatchDiffs returns the PATCH fields that would change the v1
