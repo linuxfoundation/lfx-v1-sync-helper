@@ -39,10 +39,11 @@
 #
 # Credentials: --backfill-committees uses LoadMinimalConfig (main.go), which
 # only reads NATS_URL / NATS_FETCH_MAX_WAIT / AUTH0_CLIENT_ID (the latter for
-# shouldSkipSync's loop-prevention check) — it never initializes the Heimdall
-# clients or any v2 API client, and the process exits before the HTTP server
-# starts. So this manifest intentionally carries only the one secretKeyRef
-# below; do not add Heimdall credentials here, this job cannot use them.
+# shouldSkipSync's loop-prevention check) plus the v1-mappings store fields
+# (see "Mapping store" below) — it never initializes the Heimdall clients or
+# any v2 API client. So this manifest intentionally carries only those
+# secretKeyRefs; do not add Heimdall credentials here, this job cannot use
+# them.
 #
 # Deploy with:
 #   kubectl --context lfx-v2-prod -n v1-sync-helper apply -f manifests/backfill-committees-job.yaml
@@ -57,6 +58,16 @@
 #
 # Clean up (auto-cleans after 1h via ttlSecondsAfterFinished):
 #   kubectl --context lfx-v2-prod -n v1-sync-helper delete job backfill-committees
+#
+# Mapping store: this Job reads (and, for the repair jobs, writes) the same
+# v1-mappings backend as the deployment. dev and prod run
+# V1_MAPPINGS_STORE_MODE=postgres (lfx-v2-argocd
+# values/<env>/lfx-v1-sync-helper.yaml), so the Job sets the same mode and the
+# Postgres fields from v1-sync-helper-secrets. Keep the mode equal to the
+# deployment's: in kv mode against a postgres deployment the Job reads stale
+# mappings (a re-emit backfill would re-create records that are already
+# mapped) and writes where the deployment never reads. The Job never creates
+# the v1_mappings table; it fails if the table is missing.
 ---
 apiVersion: batch/v1
 kind: Job
@@ -87,6 +98,36 @@ spec:
           imagePullPolicy: Always
           args: ["--backfill-committees", "--check-committee-names", "--dry-run"]
           env:
+            # v1-mappings store — must match the deployment (postgres in dev and
+            # prod). Same Secret and keys as the chart's database.external "fields"
+            # shape.
+            - name: V1_MAPPINGS_STORE_MODE
+              value: "postgres"
+            - name: V1_MAPPINGS_PGHOST
+              valueFrom:
+                secretKeyRef:
+                  key: host
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGPORT
+              valueFrom:
+                secretKeyRef:
+                  key: port
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGUSER
+              valueFrom:
+                secretKeyRef:
+                  key: username
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: password
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGDATABASE
+              valueFrom:
+                secretKeyRef:
+                  key: dbname
+                  name: v1-sync-helper-secrets
             - name: NATS_URL
               value: "nats://lfx-platform-nats.lfx.svc.cluster.local:4222"
             # Optional: raise if logs show scan-timeout warnings. Defaults to 2m

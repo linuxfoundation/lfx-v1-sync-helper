@@ -40,7 +40,6 @@ const (
 	committeeMemberObjectSubjectPrefix = "$KV.v1-objects.platform-community__c."
 	committeeMemberObjectKeyPrefix     = "platform-community__c."
 	committeeMemberSFIDMappingPrefix   = "committee_member.sfid."
-	kvMappingsSubjectPrefix            = "$KV.v1-mappings."
 
 	defaultMemberSettleTimeout  = 3 * time.Minute
 	memberSettlePollInterval    = 2 * time.Second
@@ -224,7 +223,6 @@ func (r *backfillCommitteeMembersResult) recordSkip(reason string) {
 
 // Seams for tests: every network-dependent step goes through one of these.
 var (
-	scanSubjectDataFn               = ScanSubjectData
 	memberBackfillLookupOrgFn       = lookupV1Org
 	memberBackfillIsB2BOrgFn        = isB2BOrgAccount
 	reEmitCommitteeMemberV1ObjectFn = reEmitCommitteeMemberV1Object
@@ -547,30 +545,6 @@ func splitCommitteeMappings(mappings map[string][]byte) (map[string]string, map[
 		}
 	}
 	return live, tombstoned
-}
-
-// listMappingsWithPrefix returns every mapping whose key starts with prefix,
-// keyed by mapping key, from the backend mappingStore reads: Postgres in
-// postgres mode (the KV bucket is no longer written there), otherwise the KV
-// bucket, which is authoritative in kv and dual modes. Tombstones are returned
-// as the tombstone sentinel.
-func listMappingsWithPrefix(ctx context.Context, prefix string) (map[string][]byte, error) {
-	if pg, ok := mappingStore.(*pgMappingStore); ok {
-		return pg.ListPrefix(ctx, prefix)
-	}
-	opTimeout := cfg.NATSFetchMaxWait
-	if opTimeout <= 0 {
-		opTimeout = defaultNATSFetchMaxWait
-	}
-	data, err := scanSubjectDataFn(ctx, jsContext, "KV_v1-mappings", kvMappingsSubjectPrefix+prefix+"*", opTimeout)
-	if err != nil {
-		return nil, err
-	}
-	result := make(map[string][]byte, len(data))
-	for subject, value := range data {
-		result[strings.TrimPrefix(subject, kvMappingsSubjectPrefix)] = value
-	}
-	return result, nil
 }
 
 // selectMemberCandidates returns the rows with no live or tombstoned member

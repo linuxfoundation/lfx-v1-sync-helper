@@ -153,7 +153,7 @@ func main() {
 	}
 
 	// Create (or update) the NATS JetStream stream that receives DynamoDB events.
-	_, err = jsCtx.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+	stream, err := jsCtx.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
 		Name:        cfg.NATSStreamName,
 		Subjects:    []string{cfg.NATSSubjectPrefix + ".>"},
 		Retention:   jetstream.LimitsPolicy,
@@ -166,6 +166,7 @@ func main() {
 		logger.With(errKey, err, "stream", cfg.NATSStreamName).Error("error creating NATS stream")
 		os.Exit(1)
 	}
+	maxPayload := publishLimit(natsConn.MaxPayload(), stream.CachedInfo().Config.MaxMsgSize)
 
 	// Create (or get) the KV bucket used to store per-shard sequence checkpoints.
 	checkpointKV, err := jsCtx.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
@@ -208,6 +209,7 @@ func main() {
 			js:            jsCtx,
 			checkpointKV:  checkpointKV,
 			logger:        logger.With("table", tableName),
+			maxPayload:    maxPayload,
 		}
 		consumerWG.Add(1)
 		go func() {

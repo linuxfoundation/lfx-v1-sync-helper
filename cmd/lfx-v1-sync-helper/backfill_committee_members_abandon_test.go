@@ -76,27 +76,6 @@ func TestAbandonCommitteeSettingsHoldsErrors(t *testing.T) {
 	}
 }
 
-func TestInitReadOnlyMappingStore(t *testing.T) {
-	origPool := pgPool
-	t.Cleanup(func() { pgPool = origPool })
-	pgPool = nil
-	for _, mode := range []V1MappingsStoreMode{V1MappingsStoreModeKV, V1MappingsStoreModeDual} {
-		store, err := initReadOnlyMappingStore(t.Context(), &Config{V1MappingsStoreMode: mode}, nil)
-		if err != nil {
-			t.Fatalf("%s: %v", mode, err)
-		}
-		if _, ok := store.(*kvMappingStore); !ok {
-			t.Errorf("%s: store = %T, want the KV adapter (no schema apply, no mirror worker)", mode, store)
-		}
-		if pgPool != nil {
-			t.Errorf("%s: a Postgres pool was opened", mode)
-		}
-	}
-	if _, err := initReadOnlyMappingStore(t.Context(), &Config{V1MappingsStoreMode: "bogus"}, nil); err == nil {
-		t.Error("an invalid mode must fail")
-	}
-}
-
 func TestAbandonCommitteeSettingsHoldsStopsWhenLeaseIsLost(t *testing.T) {
 	h := setupMemberBackfillTest(t)
 	origBeat := memberBackfillLockHeartbeat

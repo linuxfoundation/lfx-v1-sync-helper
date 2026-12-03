@@ -41,11 +41,14 @@
 //     BEFORE any mapping lookup and skips.
 //
 // The v2-originated UPDATE round-trip is already closed by
-// shouldSkipSync via lastmodifiedbyid, so no v2_to_v1.update markers
-// are written. (A v1 API PATCH by our machine identity always
+// shouldSkipSync via lastmodifiedbyid, so v2_to_v1.update markers are
+// not used for echo suppression. (A v1 API PATCH by our machine identity always
 // records lastmodifiedbyid = <our-client>@clients on the row, which
 // handleKVPut's shouldSkipSync check catches before
-// handleProject/CommitteeUpdate ever runs.)
+// handleProject/CommitteeUpdate ever runs.) The one exception is
+// pending.v2_to_v1.update.committee_member.<v2uid>, written before each
+// v1 member PATCH and read, never consumed, by the member no-op check
+// (recordV1CommitteeMemberWrite in member_update_noop.go).
 //
 // # Value encoding — wall-clock timestamp
 //
@@ -90,7 +93,7 @@
 // identifier depends on the (direction, op) pair:
 //
 //   - v1_to_v2.update, v1_to_v2.delete, and v2_to_v1.update
-//     (unused today) all key on the v2 UID (project.uid,
+//     (committee_member only, see above) all key on the v2 UID (project.uid,
 //     committee.uid, committee_member.uid). Both writer and
 //     consumer have the UID directly: the WAL-side handler after
 //     mapping lookup, the indexer-side handler from the event's
