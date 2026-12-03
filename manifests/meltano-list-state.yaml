@@ -44,13 +44,5 @@ spec:
             limits:
               memory: "2Gi"
               cpu: "1000m"
-          # Health check - Meltano jobs don't typically have health endpoints
-          # but we can check if the process is running
-          livenessProbe:
-            exec:
-              command: ["pgrep", "-f", "meltano"]
-            initialDelaySeconds: 30
-            periodSeconds: 60
-            failureThreshold: 3
       # Use service account with appropriate permissions for AWS
       serviceAccountName: v1-sync-helper-sa
