@@ -211,9 +211,10 @@ mismatched record SFID is then not used for the echo marker or the forward
 tombstone, since it may belong to another member);
 otherwise the event is ERROR-logged and ACKed for manual reconciliation, with no
 DELETE and no tombstones. With no contact SFID in the reverse mapping, only an
-explicitly deleted record (KV delete, `_sdc_deleted_at`, `isdeleted`) means the
+explicitly deleted record (tombstone value, `_sdc_deleted_at`, `isdeleted`) means the
 v1 row is gone and the mappings are tombstoned without a DELETE; a key missing
-from `v1-objects` fails closed for manual reconciliation. The record SFID is
+from `v1-objects` (including a native KV delete, which reads as not found) fails
+closed for manual reconciliation. The record SFID is
 never sent as the path id. A v1 404 is accepted as "already deleted" only when
 the re-read record is explicitly deleted; a 404 while the record is still live keeps every
 mapping and retries after a delay, and a record key that went missing is

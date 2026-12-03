@@ -70,7 +70,8 @@ func (s *sequencedKV) Get(ctx context.Context, key string) (jetstream.KeyValueEn
 	return s.fakeKV.Get(ctx, key)
 }
 
-// deletedKeyKV reports key as deleted in the bucket (jetstream.ErrKeyDeleted).
+// deletedKeyKV reports key as natively deleted in the bucket the way the real
+// jetstream client does: KeyValue.Get maps ErrKeyDeleted to ErrKeyNotFound.
 type deletedKeyKV struct {
 	*fakeKV
 	key string
@@ -78,7 +79,7 @@ type deletedKeyKV struct {
 
 func (d deletedKeyKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
 	if key == d.key {
-		return nil, jetstream.ErrKeyDeleted
+		return nil, jetstream.ErrKeyNotFound
 	}
 	return d.fakeKV.Get(ctx, key)
 }
@@ -176,12 +177,22 @@ func TestCommitteeMemberDeleteResolvesContactSFID(t *testing.T) {
 			wantErr: errCommitteeCreateManual,
 		},
 		{
-			name: "KV-deleted record skips DELETE and tombstones", status: http.StatusNoContent,
+			name: "tombstone-value record skips DELETE and tombstones", status: http.StatusNoContent,
+			reverse: deleteTestRecord, forward: deleteTestRecord,
+			setup: func(_ *testing.T, h *syncTestHarness) {
+				h.v1.data[v1CommitteeMemberObjectKeyPrefix+deleteTestRecord] = []byte(tombstoneMarker)
+			},
+			tombed: true,
+		},
+		{
+			// A native KV DELETE/PURGE reads as not found (no writer issues
+			// one), so it is treated like a missing key.
+			name: "natively KV-deleted record fails closed", status: http.StatusNoContent,
 			reverse: deleteTestRecord, forward: deleteTestRecord,
 			setup: func(_ *testing.T, h *syncTestHarness) {
 				v1KV = deletedKeyKV{fakeKV: h.v1, key: v1CommitteeMemberObjectKeyPrefix + deleteTestRecord}
 			},
-			tombed: true,
+			wantErr: errCommitteeCreateManual,
 		},
 		{
 			name: "stale companion on another committee falls back to the reverse contact", status: http.StatusNoContent,

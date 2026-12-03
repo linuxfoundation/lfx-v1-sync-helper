@@ -1073,11 +1073,15 @@ type v1ObjectState int
 const (
 	// v1ObjectLive is a decoded record that is not deleted.
 	v1ObjectLive v1ObjectState = iota
-	// v1ObjectDeleted is a record the replica explicitly marks deleted: a
-	// KV delete, the tombstone sentinel, a WAL _sdc_deleted_at or isdeleted.
+	// v1ObjectDeleted is a record the replica explicitly marks deleted: the
+	// tombstone sentinel, a WAL _sdc_deleted_at or isdeleted. Every v1-objects
+	// writer (WAL, DynamoDB consumer, Meltano) marks deletes this way.
 	v1ObjectDeleted
 	// v1ObjectMissing is a key the bucket has never held (or no longer
-	// holds): no evidence either way about the source row.
+	// holds): no evidence either way about the source row. This includes a
+	// native KV DELETE/PURGE: jetstream KeyValue.Get reports it as
+	// ErrKeyNotFound, and no writer issues one, so it can only come from
+	// bucket housekeeping and says nothing about the v1 row.
 	v1ObjectMissing
 )
 
@@ -1087,9 +1091,7 @@ func readV1ObjectState(ctx context.Context, key string) (map[string]any, v1Objec
 	entry, err := v1KV.Get(ctx, key)
 	if err != nil {
 		switch {
-		case errors.Is(err, jetstream.ErrKeyDeleted):
-			return nil, v1ObjectDeleted, nil
-		case errors.Is(err, jetstream.ErrKeyNotFound):
+		case errors.Is(err, jetstream.ErrKeyNotFound), errors.Is(err, jetstream.ErrKeyDeleted):
 			return nil, v1ObjectMissing, nil
 		}
 		return nil, v1ObjectMissing, fmt.Errorf("failed to get data from v1-objects KV bucket: %w", err)

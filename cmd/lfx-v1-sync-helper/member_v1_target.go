@@ -60,9 +60,10 @@ type memberV1Target struct {
 //     contact is used as before.
 //   - A record that is not live, with a contact SFID in the reverse mapping,
 //     DELETEs by that contact as before (v1 is authoritative; the replica may
-//     lag). Without one, only an explicitly deleted record (KV delete,
-//     tombstone, _sdc_deleted_at, isdeleted) is AlreadyAbsent; a key the
-//     replica never held fails closed for manual reconciliation.
+//     lag). Without one, only an explicitly deleted record (tombstone
+//     value, _sdc_deleted_at, isdeleted) is AlreadyAbsent; a missing key
+//     (including a native KV delete, which KeyValue.Get reports as not
+//     found) fails closed for manual reconciliation.
 //   - Without a record SFID the reverse mapping's contact SFID is used.
 //
 // The record SFID is never returned as the contact SFID. Store and v1-objects
