@@ -942,6 +942,9 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 
 	var memberUID string
 	var err error
+	// claimToken is set on the create path once this invocation holds the
+	// pre-create claim (member_create_claim.go).
+	claimToken := ""
 
 	if existingMemberUID != "" {
 		// Update existing committee member.
@@ -985,16 +988,35 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 
 		// Map v1 data to create payload.
 		var payload *committeeservice.CreateCommitteeMemberPayload
-		payload, err = mapV1DataToCommitteeMemberCreatePayload(ctx, committeeUID, v1Data)
+		payload, err = buildCommitteeMemberCreatePayload(ctx, committeeUID, v1Data)
 		if err != nil {
 			logger.With(errKey, err, "sfid", sfid).ErrorContext(ctx, "failed to map v1 data to committee member create payload")
 			return isTransientStoreErr(err)
+		}
+
+		// Claim committee + email before the create so the
+		// lfx.committee_member.created echo, which can arrive before the
+		// mappings below are written, is not POSTed back to v1
+		// (lfx-self-serve-ops#2152). Never create without a claim.
+		var claimErr error
+		if claimToken, claimErr = claimMemberCreate(ctx, committeeUID, email, sfid); claimErr != nil {
+			logger.With(errKey, claimErr, "sfid", sfid, "committee_uid", committeeUID).
+				ErrorContext(ctx, "failed to write committee member create claim; redelivering")
+			return true
 		}
 
 		var response *committeeservice.CommitteeMemberFullWithReadonlyAttributes
 		response, err = createCommitteeMember(ctx, payload, v1Principal)
 		if response != nil && response.UID != nil {
 			memberUID = *response.UID
+		}
+		if err != nil {
+			if isDefinitiveMemberCreateFailure(err) {
+				releaseMemberCreateClaim(ctx, committeeUID, email, sfid, claimToken)
+			} else {
+				logger.With(errKey, err, "sfid", sfid, "committee_uid", committeeUID).
+					WarnContext(ctx, "committee member create outcome ambiguous; keeping create claim so its echo is not POSTed to v1")
+			}
 		}
 	}
 
@@ -1005,9 +1027,14 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 
 	// Store the member mapping.
 	// Store the mapping in new format: "{committee_uuid}:{member_uuid}".
+	// mappingsComplete is cleared when any mapping write below fails or is
+	// skipped; the create claim is released only once the reverse mapping
+	// can take over echo suppression.
+	mappingsComplete := memberUID != ""
 	if memberUID != "" {
 		newMappingValue := fmt.Sprintf("%s:%s", committeeUID, memberUID)
 		if _, err := mappingStore.Put(ctx, memberMappingKey, []byte(newMappingValue)); err != nil {
+			mappingsComplete = false
 			logger.With(errKey, err, "sfid", sfid, "member_uid", memberUID).WarnContext(ctx, "failed to store committee member mapping")
 		} else if needsFormatUpgrade {
 			logger.With("sfid", sfid, "member_uid", memberUID, "committee_uid", committeeUID).InfoContext(ctx, "upgraded committee member mapping to new format")
@@ -1033,6 +1060,7 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 		// separate committeeMemberRecordSFIDKey — see parseCommitteeMemberReverseMapping
 		// in ingest_indexer.go.
 		if contactSFID == "" {
+			mappingsComplete = false
 			logger.With("sfid", sfid, "member_uid", memberUID).
 				WarnContext(ctx, "not storing committee member reverse mapping: missing contact_name__c")
 		} else {
@@ -1043,21 +1071,36 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 			// skip the reverse mapping write too so it isn't left inconsistent —
 			// the next update event for this v1 record will retry both.
 			if _, err := mappingStore.Put(ctx, committeeMemberRecordSFIDKey(memberUID), []byte(sfid)); err != nil {
+				mappingsComplete = false
 				logger.With(errKey, err, "committee_uid", committeeUID, "member_uid", memberUID).
 					WarnContext(ctx, "failed to store committee member record sfid mapping, skipping reverse mapping write to avoid publishing it without a companion")
 			} else {
 				reverseMappingKey := fmt.Sprintf("committee_member.uid.%s", memberUID)
 				reverseMappingValue := fmt.Sprintf("%s:%s:%s", projectSFID, collaborationNameV1, contactSFID)
 				if _, err := mappingStore.Put(ctx, reverseMappingKey, []byte(reverseMappingValue)); err != nil {
+					mappingsComplete = false
 					logger.With(errKey, err, "committee_uid", committeeUID, "member_uid", memberUID).WarnContext(ctx, "failed to store committee member reverse mapping")
 				}
 			}
 		}
 	}
 
+	if claimToken != "" {
+		if mappingsComplete {
+			releaseMemberCreateClaim(ctx, committeeUID, email, sfid, claimToken)
+		} else {
+			logger.With("member_uid", memberUID, "sfid", sfid, "committee_uid", committeeUID).
+				WarnContext(ctx, "committee member mappings incomplete; keeping create claim until it expires")
+		}
+	}
+
 	logger.With("member_uid", memberUID, "sfid", sfid, "committee_uid", committeeUID).InfoContext(ctx, "successfully synced committee member")
 	return false
 }
+
+// buildCommitteeMemberCreatePayload maps v1 data to a member create payload.
+// A variable so tests can avoid the v1 database lookups.
+var buildCommitteeMemberCreatePayload = mapV1DataToCommitteeMemberCreatePayload
 
 // mapV1DataToCommitteeMemberCreatePayload converts v1 platform-community__c data to a CreateCommitteeMemberPayload.
 func mapV1DataToCommitteeMemberCreatePayload(ctx context.Context, committeeUID string, v1Data map[string]any) (*committeeservice.CreateCommitteeMemberPayload, error) {

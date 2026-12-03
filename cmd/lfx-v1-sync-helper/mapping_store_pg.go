@@ -124,7 +124,7 @@ func (s *pgMappingStore) Get(ctx context.Context, key string) (MappingEntry, err
 		if errors.Is(err, pgx.ErrNoRows) {
 			return MappingEntry{}, ErrKeyNotFound
 		}
-		return MappingEntry{}, fmt.Errorf("pgMappingStore.Get %q: %w", key, err)
+		return MappingEntry{}, fmt.Errorf("pgMappingStore.Get %q: %w", redactMappingKey(key), err)
 	}
 	entry := MappingEntry{Revision: uint64(version)}
 	if tombstoned {
@@ -228,7 +228,7 @@ func (s *pgMappingStore) Put(ctx context.Context, key string, value []byte) (uin
 	`
 	var version int64
 	if err := s.pool.QueryRow(ctx, q, key, storedVal, tombstoned).Scan(&version); err != nil {
-		return 0, fmt.Errorf("pgMappingStore.Put %q: %w", key, err)
+		return 0, fmt.Errorf("pgMappingStore.Put %q: %w", redactMappingKey(key), err)
 	}
 	return uint64(version), nil
 }
@@ -264,7 +264,7 @@ func (s *pgMappingStore) Update(ctx context.Context, key string, value []byte, e
 		if errors.Is(err, pgx.ErrNoRows) {
 			return 0, ErrRevisionMismatch
 		}
-		return 0, fmt.Errorf("pgMappingStore.Update %q: %w", key, err)
+		return 0, fmt.Errorf("pgMappingStore.Update %q: %w", redactMappingKey(key), err)
 	}
 	return uint64(version), nil
 }
@@ -297,7 +297,7 @@ func (s *pgMappingStore) Create(ctx context.Context, key string, value []byte) (
 		if errors.Is(err, pgx.ErrNoRows) {
 			return 0, ErrKeyExists
 		}
-		return 0, fmt.Errorf("pgMappingStore.Create %q: %w", key, err)
+		return 0, fmt.Errorf("pgMappingStore.Create %q: %w", redactMappingKey(key), err)
 	}
 	return uint64(version), nil
 }
@@ -314,7 +314,7 @@ func (s *pgMappingStore) Delete(ctx context.Context, key string) error {
 	defer cancel()
 	q := `DELETE FROM ` + s.table + ` WHERE mapping_key = $1`
 	if _, err := s.pool.Exec(ctx, q, key); err != nil {
-		return fmt.Errorf("pgMappingStore.Delete %q: %w", key, err)
+		return fmt.Errorf("pgMappingStore.Delete %q: %w", redactMappingKey(key), err)
 	}
 	return nil
 }

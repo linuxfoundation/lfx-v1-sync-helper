@@ -278,7 +278,7 @@ func (s *dualMappingStore) runMirrorTask(parent context.Context, task mirrorTask
 	ctx, cancel := s.mirrorCtx(parent)
 	defer cancel()
 	if err := task.fn(ctx); err != nil {
-		s.log.With(errKey, err, "mapping_key", task.key, "op", task.op, "kv_revision", task.kvRe).
+		s.log.With(errKey, err, "mapping_key", redactMappingKey(task.key), "op", task.op, "kv_revision", task.kvRe).
 			ErrorContext(parent, "dual-store PG shadow failed; diff scan required before cutover to postgres mode")
 	}
 }
@@ -311,7 +311,7 @@ func (s *dualMappingStore) enqueueMirror(op, key string, kvRev uint64, fn func(c
 	if s.closed {
 		s.closeMu.Unlock()
 		// After Close no new work is accepted; log-and-drop.
-		s.log.With("mapping_key", key, "op", op, "kv_revision", kvRev).
+		s.log.With("mapping_key", redactMappingKey(key), "op", op, "kv_revision", kvRev).
 			Error("dual-store PG shadow rejected: mirror worker is stopped — drift accepted; diff scan required before cutover to postgres mode")
 		return
 	}
@@ -329,7 +329,7 @@ func (s *dualMappingStore) enqueueMirror(op, key string, kvRev uint64, fn func(c
 		s.inFlightWG.Done()
 		s.droppedEnqueues.add(1)
 		s.closeMu.Unlock()
-		s.log.With("mapping_key", key, "op", op, "kv_revision", kvRev, "queue_cap", cap(s.mirrorCh)).
+		s.log.With("mapping_key", redactMappingKey(key), "op", op, "kv_revision", kvRev, "queue_cap", cap(s.mirrorCh)).
 			Error("dual-store PG shadow queue full; drop mirror op — drift accepted; diff scan required before cutover to postgres mode")
 	}
 }
@@ -437,7 +437,7 @@ func (s *dualMappingStore) Create(ctx context.Context, key string, value []byte)
 		if !errors.Is(err, ErrKeyExists) {
 			return err
 		}
-		s.log.With("mapping_key", key, "kv_revision", kvRev).
+		s.log.With("mapping_key", redactMappingKey(key), "kv_revision", kvRev).
 			WarnContext(ctx, "dual-store Create found stale Postgres shadow row; overwriting to keep shadow in sync")
 		_, putErr := s.pg.Put(ctx, key, valueCopy)
 		return putErr

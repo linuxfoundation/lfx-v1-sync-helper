@@ -864,6 +864,25 @@ func syncCommitteeMemberCreateToV1(ctx context.Context, memberUID, committeeUID,
 		log.WarnContext(ctx, "missing email for committee member create sync, skipping")
 		return nil
 	}
+	// The echo of a v1-originated create can arrive before its mappings are
+	// written. A fresh pre-create claim for this committee + email marks it as
+	// such; skip it before any create_attempt fence is written
+	// (lfx-self-serve-ops#2152).
+	if claimed, err := hasFreshMemberCreateClaim(ctx, committeeUID, email); err != nil {
+		return err // transient: mapping store unavailable, redeliver
+	} else if claimed {
+		log.InfoContext(ctx, "skipping echo of v1-originated committee member create (fresh pre-create claim)")
+		return nil
+	}
+	// The v1→v2 path writes the reverse mapping before releasing its claim, so
+	// a create that completed between the reverse lookup above and the claim
+	// read is visible here. Without this re-check that interleaving would POST.
+	if _, err := mappingStore.Get(ctx, reverseKey); err == nil {
+		log.DebugContext(ctx, "committee member mapped while checking its create claim — skipping reverse sync")
+		return nil
+	} else if !errors.Is(err, ErrKeyNotFound) {
+		return err // transient: mapping store unavailable, redeliver
+	}
 
 	payload := projectServiceCommitteeMemberCreate{Email: email}
 	if firstName, ok := data["first_name"].(string); ok {

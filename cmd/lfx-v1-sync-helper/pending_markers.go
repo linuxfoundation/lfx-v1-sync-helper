@@ -84,12 +84,19 @@
 //	handler and consumed by the v2→v1 (indexer) handler.
 //	v2_to_v1 markers are the reverse.
 //
-// op         = "create" (committee settings only) | "update" | "delete"
+// op         = "create" (committee settings, committee member claim) | "update" | "delete"
 // type       = "project" | "committee" | "committee_member" | "committee_settings"
 //
 // Committee settings use their own namespace so their indexer echoes cannot
 // consume the committee-base marker. The settings-created echo of a v1 create
 // also consumes a v1_to_v2.create.committee_settings marker.
+//
+// v1_to_v2.create.committee_member.<committee-uid>.<sha256(email)> is the
+// pre-create member claim (member_create_claim.go, lfx-self-serve-ops#2152).
+// It is keyed on committee + email because the member UID does not exist yet,
+// stores JSON rather than a bare timestamp, and is read, not consumed, by the
+// echo; the v1→v2 writer releases it.
+//
 // identifier depends on the (direction, op) pair:
 //
 //   - v1_to_v2.update, v1_to_v2.delete, and v2_to_v1.update
