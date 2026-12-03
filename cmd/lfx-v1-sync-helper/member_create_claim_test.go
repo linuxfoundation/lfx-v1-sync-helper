@@ -112,7 +112,7 @@ func (ct *claimTest) hasKey(t *testing.T, key string) bool {
 
 func (ct *claimTest) seedClaim(t *testing.T, recordSFID string, claimedAt time.Time) {
 	t.Helper()
-	value, err := json.Marshal(memberCreateClaim{RecordSFID: recordSFID, ClaimedAt: claimedAt.Unix()})
+	value, err := json.Marshal(memberCreateClaim{RecordSFIDs: []string{recordSFID}, ClaimedAt: claimedAt.Unix()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,8 +178,8 @@ func TestMemberCreateClaimEchoBeforeCreateReturns(t *testing.T) {
 	ct.assertNoV1Write(t)
 	ct.assertMapping(t, "committee_member.sfid."+claimTestRecordSFID, claimTestCommitteeUID+":"+claimTestMemberUID)
 	ct.assertMapping(t, "committee_member.uid."+claimTestMemberUID, claimTestProjectSFID+":"+claimTestCommitteeSFID+":"+claimTestContactSFID)
-	if ct.hasKey(t, ct.claimKey()) {
-		t.Error("claim still present after the mappings were written")
+	if _, fresh := ct.claim(t); fresh {
+		t.Error("claim still held after the mappings were written")
 	}
 	// A late echo is skipped by the reverse mapping.
 	if err := ct.echo(t); err != nil {
@@ -201,7 +201,7 @@ func TestMemberCreateClaimAmbiguousOutcomeKeepsClaim(t *testing.T) {
 				return nil, createErr
 			}
 			ct.handle(t, claimTestRecordSFID)
-			if !ct.hasKey(t, ct.claimKey()) {
+			if _, fresh := ct.claim(t); !fresh {
 				t.Fatal("claim released after an ambiguous create outcome")
 			}
 			// The member may exist in v2; its echo must not be POSTed.
@@ -227,7 +227,7 @@ func TestMemberCreateClaimDefinitiveFailureReleasesClaim(t *testing.T) {
 			if retry := ct.handle(t, claimTestRecordSFID); retry {
 				t.Fatal("definitive failure requested redelivery")
 			}
-			if ct.hasKey(t, ct.claimKey()) {
+			if _, fresh := ct.claim(t); fresh {
 				t.Fatal("claim left behind after a definitive create failure")
 			}
 			// A genuine v2 member with the same committee + email still syncs.
@@ -275,51 +275,124 @@ func TestMemberCreateClaimReadFailureRedeliversEcho(t *testing.T) {
 	ct.assertNoV1Write(t)
 }
 
-// A second v1 record with the same email does not take over or release a
-// fresh claim held by the first.
-func TestMemberCreateClaimHeldByAnotherRecord(t *testing.T) {
-	ct := setupClaimTest(t)
-	ct.seedClaim(t, claimTestOtherRecord, time.Now())
-	before, err := ct.store.Get(t.Context(), ct.claimKey())
+func (ct *claimTest) claim(t *testing.T) (memberCreateClaim, bool) {
+	t.Helper()
+	entry, err := ct.store.Get(t.Context(), ct.claimKey())
+	if errors.Is(err, ErrKeyNotFound) {
+		return memberCreateClaim{}, false
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
+	return decodeMemberCreateClaim(entry.Value, time.Now())
+}
+
+// Two v1 records share an email. The first is rejected while the second's
+// create is still in flight: the first must not uncover the second's echo.
+func TestMemberCreateClaimOtherHolderKeepsProtection(t *testing.T) {
+	ct := setupClaimTest(t)
+	ct.seedClaim(t, claimTestOtherRecord, time.Now()) // the other record's create is in flight
 	ct.create = func(context.Context) (*committeeservice.CommitteeMemberFullWithReadonlyAttributes, error) {
-		return nil, &committeeservice.BadRequestError{Message: "duplicate email"}
+		return nil, &committeeservice.BadRequestError{Message: "organization required"}
 	}
 	ct.handle(t, claimTestRecordSFID)
-	after, err := ct.store.Get(t.Context(), ct.claimKey())
-	if err != nil {
-		t.Fatalf("claim held by another record was removed: %v", err)
+	claim, fresh := ct.claim(t)
+	if !fresh || !claim.holds(claimTestOtherRecord) || claim.holds(claimTestRecordSFID) {
+		t.Fatalf("claim = %+v (fresh=%v); want only %s holding it", claim, fresh, claimTestOtherRecord)
 	}
-	if string(after.Value) != string(before.Value) || after.Revision != before.Revision {
-		t.Errorf("claim = %s (rev %d); want unchanged %s (rev %d)", after.Value, after.Revision, before.Value, before.Revision)
+	if err := ct.echo(t); err != nil {
+		t.Fatalf("echo: %v", err)
+	}
+	ct.assertNoV1Write(t)
+
+	// The other record finishes; as the last holder it releases the claim.
+	releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestOtherRecord)
+	if _, fresh := ct.claim(t); fresh {
+		t.Error("claim still fresh after its last holder released it")
 	}
 }
 
-// A redelivery of the same record, or a stale claim, is taken over.
+// Joining a fresh claim adds the record; a later release by a record that is
+// not a holder changes nothing.
+func TestClaimMemberCreateJoinAndForeignRelease(t *testing.T) {
+	ct := setupClaimTest(t)
+	ct.seedClaim(t, claimTestOtherRecord, time.Now())
+	if err := claimMemberCreate(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID); err != nil {
+		t.Fatal(err)
+	}
+	claim, fresh := ct.claim(t)
+	if !fresh || !claim.holds(claimTestOtherRecord) || !claim.holds(claimTestRecordSFID) {
+		t.Fatalf("claim = %+v (fresh=%v); want both records", claim, fresh)
+	}
+	before, _ := ct.store.Get(t.Context(), ct.claimKey())
+	releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, "a0B000000000003AAA")
+	after, _ := ct.store.Get(t.Context(), ct.claimKey())
+	if after.Revision != before.Revision {
+		t.Errorf("release by a non-holder changed the claim (rev %d → %d)", before.Revision, after.Revision)
+	}
+}
+
+// A redelivery of the same record, or a stale claim, leaves one fresh holder.
 func TestClaimMemberCreateTakeover(t *testing.T) {
 	for name, seed := range map[string]memberCreateClaim{
-		"same record": {RecordSFID: claimTestRecordSFID, ClaimedAt: time.Now().Unix()},
-		"stale other": {RecordSFID: claimTestOtherRecord, ClaimedAt: time.Now().Add(-time.Hour).Unix()},
+		"same record": {RecordSFIDs: []string{claimTestRecordSFID}, ClaimedAt: time.Now().Unix()},
+		"stale other": {RecordSFIDs: []string{claimTestOtherRecord}, ClaimedAt: time.Now().Add(-time.Hour).Unix()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ct := setupClaimTest(t)
-			ct.seedClaim(t, seed.RecordSFID, time.Unix(seed.ClaimedAt, 0))
-			owned, err := claimMemberCreate(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID)
-			if err != nil || !owned {
-				t.Fatalf("claimMemberCreate = %v, %v; want owned", owned, err)
-			}
-			entry, err := ct.store.Get(t.Context(), ct.claimKey())
-			if err != nil {
+			ct.seedClaim(t, seed.RecordSFIDs[0], time.Unix(seed.ClaimedAt, 0))
+			if err := claimMemberCreate(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID); err != nil {
 				t.Fatal(err)
 			}
-			claim, fresh := decodeMemberCreateClaim(entry.Value, time.Now())
-			if !fresh || claim.RecordSFID != claimTestRecordSFID {
-				t.Errorf("claim = %+v (fresh=%v); want a fresh claim for %s", claim, fresh, claimTestRecordSFID)
+			claim, fresh := ct.claim(t)
+			if !fresh || len(claim.RecordSFIDs) != 1 || claim.RecordSFIDs[0] != claimTestRecordSFID {
+				t.Errorf("claim = %+v (fresh=%v); want only %s", claim, fresh, claimTestRecordSFID)
 			}
 		})
 	}
+}
+
+// A released (tombstoned) claim is replaced by the next create.
+func TestClaimMemberCreateAfterRelease(t *testing.T) {
+	ct := setupClaimTest(t)
+	if err := claimMemberCreate(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID); err != nil {
+		t.Fatal(err)
+	}
+	releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID)
+	ct.assertMapping(t, ct.claimKey(), tombstoneMarker)
+	if err := claimMemberCreate(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestOtherRecord); err != nil {
+		t.Fatal(err)
+	}
+	if claim, fresh := ct.claim(t); !fresh || !claim.holds(claimTestOtherRecord) {
+		t.Errorf("claim = %+v (fresh=%v); want %s", claim, fresh, claimTestOtherRecord)
+	}
+}
+
+// The claim is kept when the reverse mapping, which takes over echo
+// suppression, is not written.
+func TestMemberCreateClaimKeptWhenMappingsIncomplete(t *testing.T) {
+	t.Run("missing contact", func(t *testing.T) {
+		ct := setupClaimTest(t)
+		v1Data := claimTestV1Data(claimTestRecordSFID)
+		delete(v1Data, "contact_name__c")
+		handleCommitteeMemberUpdate(t.Context(), "platform-community__c."+claimTestRecordSFID, v1Data)
+		if _, fresh := ct.claim(t); !fresh {
+			t.Fatal("claim released without a reverse mapping")
+		}
+		if err := ct.echo(t); err != nil {
+			t.Fatalf("echo: %v", err)
+		}
+		ct.assertNoV1Write(t)
+	})
+	t.Run("reverse mapping write fails", func(t *testing.T) {
+		ct := setupClaimTest(t)
+		// Fail the first Put after the create (the forward mapping).
+		ct.store.nextPutErr = errors.New("store down")
+		handleCommitteeMemberUpdate(t.Context(), "platform-community__c."+claimTestRecordSFID, claimTestV1Data(claimTestRecordSFID))
+		if _, fresh := ct.claim(t); !fresh {
+			t.Fatal("claim released after a failed mapping write")
+		}
+	})
 }
 
 func TestIsDefinitiveMemberCreateFailure(t *testing.T) {

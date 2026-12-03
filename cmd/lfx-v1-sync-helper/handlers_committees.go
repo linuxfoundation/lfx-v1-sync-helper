@@ -942,9 +942,9 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 
 	var memberUID string
 	var err error
-	// createClaimOwned is set on the create path when this record holds the
+	// createClaimHeld is set on the create path once this record holds the
 	// pre-create claim (member_create_claim.go).
-	createClaimOwned := false
+	createClaimHeld := false
 
 	if existingMemberUID != "" {
 		// Update existing committee member.
@@ -998,21 +998,19 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 		// lfx.committee_member.created echo, which can arrive before the
 		// mappings below are written, is not POSTed back to v1
 		// (lfx-self-serve-ops#2152). Never create without a claim.
-		claimOwned, claimErr := claimMemberCreate(ctx, committeeUID, email, sfid)
-		if claimErr != nil {
+		if claimErr := claimMemberCreate(ctx, committeeUID, email, sfid); claimErr != nil {
 			logger.With(errKey, claimErr, "sfid", sfid, "committee_uid", committeeUID).
 				ErrorContext(ctx, "failed to write committee member create claim; redelivering")
 			return true
 		}
-		createClaimOwned = claimOwned
+		createClaimHeld = true
 
 		var response *committeeservice.CommitteeMemberFullWithReadonlyAttributes
 		response, err = createCommitteeMember(ctx, payload, v1Principal)
 		if response != nil && response.UID != nil {
 			memberUID = *response.UID
 		}
-		// A claim held by another record is left alone.
-		if err != nil && createClaimOwned {
+		if err != nil {
 			if isDefinitiveMemberCreateFailure(err) {
 				releaseMemberCreateClaim(ctx, committeeUID, email, sfid)
 			} else {
@@ -1087,7 +1085,7 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 		}
 	}
 
-	if createClaimOwned {
+	if createClaimHeld {
 		if mappingsComplete {
 			releaseMemberCreateClaim(ctx, committeeUID, email, sfid)
 		} else {
