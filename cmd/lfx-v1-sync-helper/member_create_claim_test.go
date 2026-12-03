@@ -170,7 +170,7 @@ func TestMemberCreateClaimKey(t *testing.T) {
 func TestMemberCreateClaimEchoBeforeCreateReturns(t *testing.T) {
 	ct := setupClaimTest(t)
 	var echoErr error
-	ct.create = func(ctx context.Context) (*committeeservice.CommitteeMemberFullWithReadonlyAttributes, error) {
+	ct.create = func(_ context.Context) (*committeeservice.CommitteeMemberFullWithReadonlyAttributes, error) {
 		echoErr = ct.echo(t)
 		uid := claimTestMemberUID
 		return &committeeservice.CommitteeMemberFullWithReadonlyAttributes{UID: &uid}, nil
