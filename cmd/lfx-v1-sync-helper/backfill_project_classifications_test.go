@@ -22,7 +22,7 @@ import (
 func TestClassificationBackfillPayload(t *testing.T) {
 	current := &projectservice.ProjectBase{
 		Name: stringToStringPtr("Test Project"), Slug: stringToStringPtr("test-project"),
-		Description: stringToStringPtr("description"), ParentUID: stringToStringPtr("parent-uid"),
+		Description: stringToStringPtr("description"), ParentUID: stringToStringPtr("00000000-0000-4000-8000-0000000000c2"),
 		ContactEmail: stringToStringPtr("contact@example.com"),
 		Industry:     []string{"Energy & Climate"}, Technology: []string{"Blockchain"},
 	}

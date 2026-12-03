@@ -21,8 +21,8 @@ const (
 	deleteTestRecord   = "0cd79d2c-0000-4000-8000-000000000001"
 	deleteTestContact  = "003000000000001AAA"
 	deleteTestContact2 = "003000000000002AAA"
-	deleteTestMember   = "member-uid"
-	deleteTestForward  = "committee-uid:" + deleteTestMember
+	deleteTestMember   = "00000000-0000-4000-8000-0000000000e1"
+	deleteTestForward  = "00000000-0000-4000-8000-0000000000c1:" + deleteTestMember
 	deleteTestPath     = "/project-service/v2/projects/project-sfid/committees/committee-sfid/members/"
 )
 
@@ -217,12 +217,12 @@ func TestCommitteeMemberDeleteResolvesContactSFID(t *testing.T) {
 			reverse: deleteTestContact, forward: deleteTestContact,
 			setup: func(t *testing.T, h *syncTestHarness) {
 				h.seed(t, committeeMemberRecordSFIDKey(deleteTestMember), deleteTestRecord)
-				h.seed(t, "committee_member.sfid."+deleteTestRecord, "other-committee-uid:other-member")
+				h.seed(t, "committee_member.sfid."+deleteTestRecord, "00000000-0000-4000-8000-0000000000c2:00000000-0000-4000-8000-0000000000e2")
 				h.v1.data[v1CommitteeMemberObjectKeyPrefix+deleteTestRecord] = deleteTestRecordJSON(t, map[string]any{"collaboration_name__c": "other-committee", "contact_name__c": deleteTestContact2})
 			},
 			wantPath: deleteTestPath + deleteTestContact, tombed: true,
 			check: func(t *testing.T, h *syncTestHarness) {
-				h.assertMapping(t, "committee_member.sfid."+deleteTestRecord, "other-committee-uid:other-member")
+				h.assertMapping(t, "committee_member.sfid."+deleteTestRecord, "00000000-0000-4000-8000-0000000000c2:00000000-0000-4000-8000-0000000000e2")
 			},
 		},
 		{
@@ -343,7 +343,7 @@ func TestDeleteV1CommitteeMemberReturnsNotFoundSentinel(t *testing.T) {
 // record-SFID reverse mapping would otherwise PATCH /members/<record sfid>,
 // which v1 answers with 404.
 func TestCommitteeMemberUpdateResolvesContactSFID(t *testing.T) {
-	data := map[string]any{"committee_uid": "committee-uid", "email": "member@example.invalid", "job_title": "Updated"}
+	data := map[string]any{"committee_uid": "00000000-0000-4000-8000-0000000000c1", "email": "member@example.invalid", "job_title": "Updated"}
 	for _, tc := range []struct {
 		name     string
 		reverse  string

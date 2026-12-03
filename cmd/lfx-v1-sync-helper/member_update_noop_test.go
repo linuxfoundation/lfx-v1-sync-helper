@@ -116,6 +116,19 @@ func TestSyncCommitteeMemberUpdateToV1SkipsNoopPatch(t *testing.T) {
 			record: func(r map[string]any) { r["account__c"] = testMemberOrgSFID[:15] },
 		},
 		{
+			// organization-service ids ("lf" + 16 random chars) have no
+			// Salesforce checksum; v1 and v2 both hold the id as minted.
+			name:   "organization-service lf org id equal on both sides",
+			record: func(r map[string]any) { r["account__c"] = testLFOrgID },
+			event:  func(d map[string]any) { d["organization"].(map[string]any)["id"] = testLFOrgID },
+		},
+		{
+			name:      "organization-service lf org id differs",
+			record:    func(r map[string]any) { r["account__c"] = "lfZyXwVuTsRqPoNmLk" },
+			event:     func(d map[string]any) { d["organization"].(map[string]any)["id"] = testLFOrgID },
+			wantPatch: true,
+		},
+		{
 			name:   "legacy voting_start_date__c column",
 			record: func(r map[string]any) { delete(r, "votind_start_date__c"); r["voting_start_date__c"] = "2026-02-01" },
 		},

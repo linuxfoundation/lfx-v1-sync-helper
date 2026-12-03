@@ -106,12 +106,6 @@ spec:
                   value: {{ .Values.meltano.dynamodbEtl.nats.useMessagePack | quote }}
               resources:
                 {{- toYaml .Values.meltano.dynamodbEtl.resources | nindent 16 }}
-              livenessProbe:
-                exec:
-                  command: ["pgrep", "-f", "meltano"]
-                initialDelaySeconds: 30
-                periodSeconds: 60
-                failureThreshold: 3
               {{- if and .Values.meltano.dynamodbEtl.catalog.enabled .Values.meltano.dynamodbEtl.catalog.configMap.name }}
               volumeMounts:
                 - name: tap-dynamodb-catalog

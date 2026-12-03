@@ -105,12 +105,6 @@ spec:
                   value: {{ .Values.meltano.postgresEtl.nats.useMessagePack | quote }}
               resources:
                 {{- toYaml .Values.meltano.postgresEtl.resources | nindent 16 }}
-              livenessProbe:
-                exec:
-                  command: ["pgrep", "-f", "meltano"]
-                initialDelaySeconds: 30
-                periodSeconds: 60
-                failureThreshold: 3
               {{- if and .Values.meltano.postgresEtl.catalog.enabled .Values.meltano.postgresEtl.catalog.configMap.name }}
               volumeMounts:
                 - name: tap-postgres-catalog

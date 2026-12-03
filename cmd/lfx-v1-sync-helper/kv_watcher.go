@@ -113,6 +113,17 @@ func kvMessageHandler(msg jetstream.Msg) {
 		key = subject[len("$KV.v1-objects."):]
 	}
 
+	// A key that fits the publish subject can still be too long for the
+	// direct-get subject the handlers derive from it. Skip it before any KV
+	// operation (lfx-self-serve-ops#1933); retrying cannot fix it.
+	if err := validateObjectKey(key); err != nil {
+		logger.With(errKey, err).Warn("skipping v1-objects KV message with an invalid key")
+		if err := msg.Ack(); err != nil {
+			logger.With(errKey, err).Error("failed to acknowledge KV JetStream message")
+		}
+		return
+	}
+
 	// Determine operation from headers.
 	operation := jetstream.KeyValuePut // Default to PUT.
 	if opHeader := headers.Get("KV-Operation"); opHeader != "" {
