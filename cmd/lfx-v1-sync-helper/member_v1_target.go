@@ -13,15 +13,15 @@ import (
 	"github.com/linuxfoundation/lfx-v1-sync-helper/internal/sfid"
 )
 
-// memberDeleteTarget is the v1 row a v2→v1 committee member delete removes
-// (lfx-self-serve-ops#2153).
+// memberV1Target is the v1 row a v2→v1 committee member delete or update
+// addresses (lfx-self-serve-ops#2153).
 //
-// v1's DELETE .../committees/{c}/members/{id} matches project_name__c,
-// collaboration_name__c and contact_name__c exactly, so {id} must be the
-// member's contact SFID. The platform-community__c record SFID that legacy
-// reverse mappings hold never matches, and v1 answers 404.
-type memberDeleteTarget struct {
-	// ContactSFID is the DELETE path id. Empty only when AlreadyAbsent.
+// v1's DELETE and PATCH .../committees/{c}/members/{id} look the member up by
+// project_name__c, collaboration_name__c and contact_name__c exactly, so {id}
+// must be the member's contact SFID. The platform-community__c record SFID
+// that legacy reverse mappings hold never matches, and v1 answers 404.
+type memberV1Target struct {
+	// ContactSFID is the DELETE/PATCH path id. Empty only when AlreadyAbsent.
 	ContactSFID string
 	// RecordSFID is the platform-community__c record SFID, when known. It keys
 	// the forward mapping, the companion tombstone and the v2_to_v1 marker.
@@ -38,9 +38,10 @@ type memberDeleteTarget struct {
 	ContactSource string
 }
 
-// resolveCommitteeMemberDeleteTarget resolves the contact SFID to DELETE for a
-// v2 committee member, from its parsed reverse mapping (exactly one of
-// recordSFID and contactSFID is set by parseCommitteeMemberReverseMapping).
+// resolveCommitteeMemberV1Target resolves the contact SFID to DELETE (or, for a
+// legacy record-SFID reverse mapping, PATCH) for a v2 committee member, from
+// its parsed reverse mapping (exactly one of recordSFID and contactSFID is set
+// by parseCommitteeMemberReverseMapping).
 //
 //   - The record SFID is the reverse mapping's UUID field or, for a
 //     contact-form reverse mapping, the committee_member.record_sfid.<uid>
@@ -62,19 +63,19 @@ type memberDeleteTarget struct {
 // read failures are returned for redelivery. A record that cannot be matched
 // to the mapping returns errCommitteeCreateManual (ERROR-logged and ACKed),
 // so no DELETE is sent and no mapping is tombstoned.
-func resolveCommitteeMemberDeleteTarget(ctx context.Context, memberUID, projectSFID, committeeSFID, recordSFID, contactSFID string) (memberDeleteTarget, error) {
-	target := memberDeleteTarget{RecordSFID: recordSFID}
+func resolveCommitteeMemberV1Target(ctx context.Context, memberUID, projectSFID, committeeSFID, recordSFID, contactSFID string) (memberV1Target, error) {
+	target := memberV1Target{RecordSFID: recordSFID}
 	if target.RecordSFID == "" {
 		companion, err := readCommitteeMemberRecordSFIDForDelete(ctx, memberUID)
 		if err != nil {
-			return memberDeleteTarget{}, err
+			return memberV1Target{}, err
 		}
 		target.RecordSFID = companion
 	}
 
 	if target.RecordSFID == "" || v1KV == nil {
 		if contactSFID == "" {
-			return memberDeleteTarget{}, fmt.Errorf("%w: committee member %s has no contact SFID and its v1 record cannot be read", errCommitteeCreateManual, memberUID)
+			return memberV1Target{}, fmt.Errorf("%w: committee member %s has no contact SFID and its v1 record cannot be read", errCommitteeCreateManual, memberUID)
 		}
 		target.ContactSFID, target.ContactSource = contactSFID, "reverse_mapping"
 		return target, nil
@@ -82,7 +83,7 @@ func resolveCommitteeMemberDeleteTarget(ctx context.Context, memberUID, projectS
 
 	record, state, err := readV1ObjectState(ctx, v1CommitteeMemberObjectKeyPrefix+target.RecordSFID)
 	if err != nil {
-		return memberDeleteTarget{}, fmt.Errorf("read v1 committee member record %s: %w", target.RecordSFID, err)
+		return memberV1Target{}, fmt.Errorf("read v1 committee member record %s: %w", target.RecordSFID, err)
 	}
 	if state != v1ObjectLive {
 		if contactSFID != "" {
@@ -95,7 +96,7 @@ func resolveCommitteeMemberDeleteTarget(ctx context.Context, memberUID, projectS
 		}
 		// A key the replica never held proves nothing about the v1 row:
 		// tombstoning here would hide a live row again.
-		return memberDeleteTarget{}, fmt.Errorf("%w: v1 committee member record %s is missing from v1-objects and no contact SFID is mapped", errCommitteeCreateManual, target.RecordSFID)
+		return memberV1Target{}, fmt.Errorf("%w: v1 committee member record %s is missing from v1-objects and no contact SFID is mapped", errCommitteeCreateManual, target.RecordSFID)
 	}
 
 	recordContact, err := v1MemberRecordDeleteContact(record, projectSFID, committeeSFID)
@@ -108,7 +109,7 @@ func resolveCommitteeMemberDeleteTarget(ctx context.Context, memberUID, projectS
 			target.ContactSFID, target.ContactSource = contactSFID, "reverse_mapping"
 			return target, nil
 		}
-		return memberDeleteTarget{}, fmt.Errorf("%w: v1 committee member record %s: %w", errCommitteeCreateManual, target.RecordSFID, err)
+		return memberV1Target{}, fmt.Errorf("%w: v1 committee member record %s: %w", errCommitteeCreateManual, target.RecordSFID, err)
 	}
 	if contactSFID != "" && !sfidsEqual(contactSFID, recordContact) {
 		logger.With("member_uid", memberUID, "record_sfid", target.RecordSFID, "mapping_contact_sfid", contactSFID, "record_contact_sfid", recordContact).

@@ -218,7 +218,11 @@ mapping and retries after a delay. If that persists past the consumer's
 delivery limit, the event is ERROR-logged as exhausted and the member stays
 mapped (v2 deleted, v1 live): reconcile it by hand, since the repair job below
 only finds rows with tombstoned mappings. A contact-form reverse mapping with no
-readable record keeps the old behavior.
+readable record keeps the old behavior. v2 member updates resolve the PATCH
+path id the same way for a legacy record-SFID reverse mapping (v1's PATCH also
+looks the member up by contact and 404s on a record SFID); an explicitly
+deleted record skips the update, and a missing or mismatched one is
+ERROR-logged and ACKed.
 Rows already left live by the old path are listed and repaired by
 `--repair-committee-member-deletes` (below).
 

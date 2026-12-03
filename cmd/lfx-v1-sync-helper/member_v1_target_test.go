@@ -294,3 +294,67 @@ func TestDeleteV1CommitteeMemberReturnsNotFoundSentinel(t *testing.T) {
 		t.Fatalf("error = %v, want errV1CommitteeMemberNotFound", err)
 	}
 }
+
+// The update path resolves the contact SFID the same way: a legacy
+// record-SFID reverse mapping would otherwise PATCH /members/<record sfid>,
+// which v1 answers with 404.
+func TestCommitteeMemberUpdateResolvesContactSFID(t *testing.T) {
+	data := map[string]any{"committee_uid": "committee-uid", "email": "member@example.invalid", "job_title": "Updated"}
+	for _, tc := range []struct {
+		name     string
+		reverse  string
+		setup    func(t *testing.T, h *syncTestHarness)
+		wantPath string
+		wantErr  error
+	}{
+		{name: "record-UUID reverse PATCHes the record's contact", reverse: deleteTestRecord, wantPath: deleteTestPath + deleteTestContact},
+		{name: "contact reverse is unchanged", reverse: deleteTestContact2, wantPath: deleteTestPath + deleteTestContact2},
+		{
+			name: "deleted record skips the update", reverse: deleteTestRecord,
+			setup: func(t *testing.T, h *syncTestHarness) {
+				h.v1.data[v1CommitteeMemberObjectKeyPrefix+deleteTestRecord] = deleteTestRecordJSON(t, map[string]any{"_sdc_deleted_at": "2026-12-01T19:49:04Z"})
+			},
+		},
+		{
+			name: "missing record fails closed", reverse: deleteTestRecord,
+			setup: func(_ *testing.T, h *syncTestHarness) {
+				delete(h.v1.data, v1CommitteeMemberObjectKeyPrefix+deleteTestRecord)
+			},
+			wantErr: errCommitteeCreateManual,
+		},
+		{
+			name: "record on another committee fails closed", reverse: deleteTestRecord,
+			setup: func(t *testing.T, h *syncTestHarness) {
+				h.v1.data[v1CommitteeMemberObjectKeyPrefix+deleteTestRecord] = deleteTestRecordJSON(t, map[string]any{"collaboration_name__c": "other-committee"})
+			},
+			wantErr: errCommitteeCreateManual,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := setupSyncTest(t, http.StatusOK, `{}`)
+			h.seed(t, "committee_member.uid."+deleteTestMember, "project-sfid:committee-sfid:"+tc.reverse)
+			h.v1.data[v1CommitteeMemberObjectKeyPrefix+deleteTestRecord] = deleteTestRecordJSON(t, nil)
+			if tc.setup != nil {
+				tc.setup(t, h)
+			}
+			err := processCommitteeMemberIndexingEvent(t.Context(), "lfx.committee_member.updated",
+				committeeRetryEvent(t, "committee_member", "updated", deleteTestMember, data))
+			if tc.wantErr == nil && err != nil {
+				t.Fatalf("update error = %v, want nil", err)
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("update error = %v, want %v", err, tc.wantErr)
+			}
+			requests := h.recordedRequests()
+			if tc.wantPath == "" {
+				if len(requests) != 0 {
+					t.Fatalf("HTTP requests = %+v, want none", requests)
+				}
+				return
+			}
+			if len(requests) != 1 || requests[0].Method != http.MethodPatch || requests[0].Path != tc.wantPath {
+				t.Fatalf("requests = %+v, want one PATCH %s", requests, tc.wantPath)
+			}
+		})
+	}
+}

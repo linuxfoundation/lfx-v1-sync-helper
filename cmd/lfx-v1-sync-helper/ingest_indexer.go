@@ -251,11 +251,22 @@ func processCommitteeMemberIndexingEvent(ctx context.Context, subject string, da
 				WarnContext(ctx, "committee member reverse mapping has unexpected format, skipping")
 			return nil
 		}
-		// Prefer the contact SFID (v1 API "MemberID"); fall back to the record SFID
-		// for mappings written before this field existed.
+		// The PATCH path id must be the contact SFID: v1 looks the member up by
+		// contact_name__c and answers 404 for a record SFID. For a legacy
+		// reverse mapping that holds the record SFID, resolve the contact from
+		// the v1 record (lfx-self-serve-ops#2153).
 		memberSFID := contactSFID
 		if memberSFID == "" {
-			memberSFID = recordSFID
+			target, err := resolveCommitteeMemberV1Target(ctx, event.ObjectID, projectSFID, committeeSFID, recordSFID, "")
+			if err != nil {
+				return err
+			}
+			if target.AlreadyAbsent {
+				logger.With("member_uid", event.ObjectID, "record_sfid", recordSFID, "committee_sfid", committeeSFID).
+					InfoContext(ctx, "v1 committee member record is deleted, skipping update sync")
+				return nil
+			}
+			memberSFID = target.ContactSFID
 		}
 		logger.With("member_uid", event.ObjectID, "member_sfid", memberSFID, "committee_sfid", committeeSFID, "project_sfid", projectSFID).
 			InfoContext(ctx, "committee member updated in v2 — syncing to v1")
@@ -321,7 +332,7 @@ func processCommitteeMemberIndexingEvent(ctx context.Context, subject string, da
 		// contact_name__c, so a legacy record-SFID reverse mapping would 404
 		// and leave the row in place (lfx-self-serve-ops#2153). Resolve it from
 		// the v1 record when the record SFID is known.
-		target, err := resolveCommitteeMemberDeleteTarget(ctx, event.ObjectID, projectSFID, committeeSFID, recordSFID, contactSFID)
+		target, err := resolveCommitteeMemberV1Target(ctx, event.ObjectID, projectSFID, committeeSFID, recordSFID, contactSFID)
 		if err != nil {
 			return err
 		}
@@ -997,8 +1008,10 @@ func completeMemberCreate(ctx context.Context, memberUID string, recorded *membe
 }
 
 // syncCommitteeMemberUpdateToV1 patches a v1 committee member to match the v2 state.
-// memberSFID is the PATCH path id (the contact SFID, or the record SFID for
-// legacy reverse mappings). recordSFID is the platform-community__c record SFID
+// memberSFID is the PATCH path id, always the contact SFID: for a legacy
+// record-SFID reverse mapping the dispatcher resolves it from the v1 record
+// (resolveCommitteeMemberV1Target, lfx-self-serve-ops#2153). recordSFID is the
+// platform-community__c record SFID
 // when the reverse mapping carries it; otherwise it is resolved from the
 // committee_member.record_sfid.<uid> companion for the no-op check.
 //
@@ -1107,7 +1120,7 @@ func mapV2MemberUpdatePayload(ctx context.Context, data map[string]any) (project
 // (processCommitteeMemberIndexingEvent case "deleted") BEFORE reaching
 // this function, so any v1-originated echo is short-circuited there.
 // See the dispatcher for why the consume cannot live here.
-func syncCommitteeMemberDeleteToV1(ctx context.Context, memberUID, projectSFID, committeeSFID string, target memberDeleteTarget) error {
+func syncCommitteeMemberDeleteToV1(ctx context.Context, memberUID, projectSFID, committeeSFID string, target memberV1Target) error {
 	memberSFID, recordSFID := target.ContactSFID, target.RecordSFID
 	log := logger.With("member_uid", memberUID, "project_sfid", projectSFID, "committee_sfid", committeeSFID, "member_sfid", memberSFID, "record_sfid", recordSFID)
 	if target.AlreadyAbsent {
@@ -1171,7 +1184,7 @@ func syncCommitteeMemberDeleteToV1(ctx context.Context, memberUID, projectSFID, 
 // event is retried after a delay, re-resolving from the fresh record. A
 // target whose contact SFID came from a contact-form reverse mapping keeps
 // the earlier behavior: the 404 means already deleted.
-func confirmV1CommitteeMemberAbsent(ctx context.Context, log *slog.Logger, target memberDeleteTarget) error {
+func confirmV1CommitteeMemberAbsent(ctx context.Context, log *slog.Logger, target memberV1Target) error {
 	if !target.RecordLive {
 		log.InfoContext(ctx, "v1 committee member already absent on delete (404 for contact SFID), treating as deleted")
 		return nil
@@ -1979,7 +1992,7 @@ func splitThreeParts(s string) (string, string, string, bool) {
 //   - projectSFID:committeeSFID:recordSFID  (pre-fix; X is the platform-community__c
 //     record sfid, a UUID; this is the poisoned form that made v1 deletes 404. The
 //     delete path now resolves the contact SFID from the v1 record instead, see
-//     resolveCommitteeMemberDeleteTarget; lfx-self-serve-ops#2153)
+//     resolveCommitteeMemberV1Target; lfx-self-serve-ops#2153)
 //   - projectSFID:committeeSFID:contactSFID (post-fix; X is contact_name__c, the v1 API
 //     "MemberID" that DELETE/PATCH .../committees/{c}/members/{MemberID} matches on)
 //
