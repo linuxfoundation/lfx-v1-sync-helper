@@ -876,6 +876,74 @@ func TestBackfillCommitteeMembersLostLeaseStillRestores(t *testing.T) {
 	}
 }
 
+func TestBackfillCommitteeMembersLogsSummaryWhenCancelled(t *testing.T) {
+	h := setupMemberBackfillTest(t)
+	memberRunObjects(t, h)
+	v2 := &fakeV2Committee{enableVoting: true}
+	v2.install(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reEmitCommitteeMemberV1ObjectFn = func(context.Context, string, string) (string, error) {
+		// SIGTERM arrives after the member was re-emitted, before it settles.
+		cancel()
+		return "", nil
+	}
+	lookupCommitteeMemberMappingFn = func(context.Context, string) bool { return false }
+	var buf strings.Builder
+	origLogger := logger
+	logger = slog.New(slog.NewTextHandler(&buf, nil))
+	t.Cleanup(func() { logger = origLogger })
+
+	res, err := backfillCommitteeMembers(ctx, backfillCommitteeMembersOptions{relaxSettings: true, emitRate: 1000, settleTimeout: time.Second})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want the run cancelled", err)
+	}
+	if res.committeesRelaxed != 1 || res.emitted != 1 || res.verified != 0 {
+		t.Errorf("res = %+v", res)
+	}
+	if !v2.enableVoting {
+		t.Error("enable_voting must be restored after the run is cancelled")
+	}
+	var summary string
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(line, `msg="committee member backfill summary"`) {
+			if summary != "" {
+				t.Errorf("summary logged twice:\n%s", buf.String())
+			}
+			summary = line
+		}
+	}
+	for _, want := range []string{"level=INFO", "interrupted=true", `interrupted_reason="context canceled"`, "verify_skipped=1",
+		"committees_relaxed=1", "emitted=1", "unsettled=1", "restore_failures=0", "verified=0"} {
+		if !strings.Contains(summary, want) {
+			t.Errorf("summary missing %s: %q", want, summary)
+		}
+	}
+}
+
+func TestBackfillCommitteeMembersSummaryNotInterruptedOnSuccess(t *testing.T) {
+	h := setupMemberBackfillTest(t)
+	memberRunObjects(t, h)
+	v2 := &fakeV2Committee{enableVoting: true}
+	v2.install(t)
+	reEmitCommitteeMemberV1ObjectFn = func(context.Context, string, string) (string, error) { return "", nil }
+	lookupCommitteeMemberMappingFn = func(context.Context, string) bool { return true }
+	var buf strings.Builder
+	origLogger := logger
+	logger = slog.New(slog.NewTextHandler(&buf, nil))
+	t.Cleanup(func() { logger = origLogger })
+
+	if _, err := backfillCommitteeMembers(t.Context(), backfillCommitteeMembersOptions{relaxSettings: true, emitRate: 1000, settleTimeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(buf.String(), `msg="committee member backfill summary"`); n != 1 {
+		t.Errorf("summary logged %d times:\n%s", n, buf.String())
+	}
+	if strings.Contains(buf.String(), "interrupted=") {
+		t.Errorf("a completed run must not be marked interrupted:\n%s", buf.String())
+	}
+}
+
 func TestBackfillCommitteeMembersResumeHandlesDeletedAndFailingCommittees(t *testing.T) {
 	h := setupMemberBackfillTest(t)
 	memberRunObjects(t, h)

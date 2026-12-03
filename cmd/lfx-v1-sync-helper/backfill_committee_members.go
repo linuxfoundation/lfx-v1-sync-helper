@@ -233,8 +233,8 @@ var (
 )
 
 // backfillCommitteeMembers runs the dry run or the live pass.
-func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembersOptions) (backfillCommitteeMembersResult, error) {
-	res := backfillCommitteeMembersResult{dryRun: opts.dryRun, causes: map[string]int{}}
+func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembersOptions) (res backfillCommitteeMembersResult, err error) {
+	res = backfillCommitteeMembersResult{dryRun: opts.dryRun, causes: map[string]int{}}
 
 	if opts.emitRate <= 0 {
 		return res, fmt.Errorf("--emit-rate must be greater than 0, got %v", opts.emitRate)
@@ -280,6 +280,24 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 		}()
 		ctx = runCtx
 	}
+
+	// A run that stops early (SIGTERM, a lost lease, a restore or scan
+	// failure) still logs its summary, marked interrupted, so the log shows
+	// what it did before the abort. verify_skipped counts the restored or
+	// relaxed committees whose verification did not run.
+	summaryMsg := "committee member backfill summary"
+	if opts.dryRun {
+		summaryMsg = "committee member backfill dry run"
+	}
+	summaryLogged := false
+	unverified := 0
+	defer func() {
+		if summaryLogged || err == nil {
+			return
+		}
+		logger.With(res.logFields()...).With("interrupted", true, "interrupted_reason", err.Error(), "verify_skipped", unverified).
+			InfoContext(context.WithoutCancel(ctx), summaryMsg)
+	}()
 
 	holds, err := listCommitteeSettingsHolds(ctx)
 	if err != nil {
@@ -328,6 +346,7 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 				continue
 			}
 			res.holdsResumed++
+			unverified++
 		}
 		if len(resumeFailures) > 0 {
 			return res, fmt.Errorf("%w for %d committee(s) from an earlier run: %s; re-run to retry, or fix the committee's v2 settings by hand and release its hold with --abandon-hold",
@@ -346,6 +365,7 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 			resumed = append(resumed, h.CommitteeUID)
 		}
 		verifyCommitteeSettingsHolds(ctx, resumed, &res)
+		unverified = 0
 	}
 
 	objects, err := scanSubjectDataFn(ctx, jsContext, kvObjectsStream, committeeMemberObjectSubject, opTimeout)
@@ -392,7 +412,8 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 				}
 			}
 		}
-		logger.With(res.logFields()...).InfoContext(ctx, "committee member backfill dry run")
+		summaryLogged = true
+		logger.With(res.logFields()...).InfoContext(ctx, summaryMsg)
 		if res.errors > 0 {
 			return res, fmt.Errorf("dry run found %d errors", res.errors)
 		}
@@ -412,6 +433,7 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 		relaxed, err := processMemberCommittee(ctx, c, opts, limiter, &res)
 		if relaxed {
 			touched = append(touched, c.uid)
+			unverified++
 		}
 		if errors.Is(err, errCommitteeRestoreFailed) {
 			res.restoreFailures++
@@ -429,11 +451,17 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 		}
 	}
 
+	// Verification reads v2 and v1; a cancelled run skips it (the summary
+	// reports verify_skipped).
+	if ctx.Err() != nil {
+		return res, ctx.Err()
+	}
 	// Resumed holds were verified before the loop; only this run's holds
 	// are verified here.
 	verifyCommitteeSettingsHolds(ctx, touched, &res)
 
-	logger.With(res.logFields()...).InfoContext(ctx, "committee member backfill summary")
+	summaryLogged = true
+	logger.With(res.logFields()...).InfoContext(ctx, summaryMsg)
 	switch {
 	case res.errors > 0:
 		return res, fmt.Errorf("committee member backfill finished with %d errors", res.errors)

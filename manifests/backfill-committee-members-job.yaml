@@ -75,9 +75,12 @@
 #
 # After a live run, the summary log has verified / verify_mismatches: every
 # resumed and relaxed committee's v2 and v1 settings are compared with the
-# hold (resumed holds before any committee is processed). Also
-# check the deployment logs for exhausted v2→v1 retries and member failures:
-#   kubectl --context lfx-v2-prod -n v1-sync-helper logs deploy/lfx-v1-sync-helper --since=2h \
+# hold (resumed holds before any committee is processed). Resolve a
+# mismatch by hand before re-running that committee: relaxing it again
+# records the current v1 values in a new hold, so the next run no longer
+# reports the drift. Also check the deployment logs for exhausted v2→v1
+# retries and member failures:
+#   kubectl --context lfx-v2-prod -n v1-sync-helper logs deploy/lfx-v1-sync-helper-app --since=2h \
 #     | grep -E 'failed to sync committee member|failed to update committee in v1|settings held by member backfill'
 #
 # Deploy with:
@@ -111,9 +114,13 @@
 #   4. Check the committee's v1 values against original_v1_* in the hold.
 #
 # Abort: deleting the Job sends SIGTERM; the run stops and restores the
-# committee it is working on within terminationGracePeriodSeconds. If the pod
-# is killed before that, re-apply the Job (live args) after the lock goes
-# stale (3m) to restore it.
+# committee it is working on within terminationGracePeriodSeconds
+# (kubectl delete pod --grace-period=0 --force also sends SIGTERM). A
+# SIGTERM'd run still logs its summary, with interrupted=true and
+# verify_skipped (committees left unverified), and exits 1. If the process
+# is killed outright (OOM, node loss), it logs no summary and the hold stays
+# relaxed: re-apply the Job (live args) after the lock goes stale (3m) to
+# restore it; a new run is refused while the lock is fresh.
 #   kubectl --context lfx-v2-prod -n v1-sync-helper delete job backfill-committee-members
 #
 # One-shot: applied manually via kubectl — NOT managed by ArgoCD.
@@ -145,8 +152,8 @@ spec:
         - name: backfill
           # XXX: Replace with the image SHA for the release you want to run against.
           # Find the current prod image with:
-          #   kubectl --context lfx-v2-prod -n v1-sync-helper get deployment \
-          #     -o jsonpath='{.items[0].spec.template.spec.containers[0].image}'
+          #   kubectl --context lfx-v2-prod -n v1-sync-helper get deployment lfx-v1-sync-helper-app \
+          #     -o jsonpath='{.spec.template.spec.containers[0].image}'
           image: ghcr.io/linuxfoundation/lfx-v1-sync-helper/lfx-v1-sync-helper:latest
           imagePullPolicy: IfNotPresent
           args: ["--backfill-committee-members", "--dry-run"]
