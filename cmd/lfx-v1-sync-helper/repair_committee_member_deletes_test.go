@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 const (
@@ -221,6 +223,43 @@ func TestRepairCommitteeMemberDeletesTimeoutIsPerRecord(t *testing.T) {
 	// The timed-out DELETE outcome is unknown, so its echo marker is kept.
 	if !consumePendingMarker(t.Context(), markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, repairRecordOrphan) {
 		t.Error("timed-out repair delete removed its WAL echo marker")
+	}
+}
+
+// hangingRereadKV answers the first Get and blocks every later one until the
+// context ends, so the repair's post-404 re-read times out.
+type hangingRereadKV struct {
+	*fakeKV
+	gets int
+}
+
+func (k *hangingRereadKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
+	k.gets++
+	if k.gets == 1 {
+		return k.fakeKV.Get(ctx, key)
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestRepairCommitteeMemberDeletes404ThenRereadTimeoutRemovesMarker(t *testing.T) {
+	h := setupRepairTest(t, http.StatusNotFound)
+	origTimeout := repairMemberTimeout
+	t.Cleanup(func() { repairMemberTimeout = origTimeout })
+	repairMemberTimeout = 500 * time.Millisecond
+	v1KV = &hangingRereadKV{fakeKV: h.v1}
+
+	res, err := repairCommitteeMemberDeletes(t.Context(), repairMemberDeletesOpts{emitRate: 100, records: []string{repairRecordOrphan}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.errors != 1 || res.deleted != 0 || res.alreadyAbsent != 0 {
+		t.Errorf("result = %+v; want 1 error", res)
+	}
+	// v1 answered 404, so nothing was deleted: the outcome is known and the
+	// marker must not linger.
+	if consumePendingMarker(t.Context(), markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, repairRecordOrphan) {
+		t.Error("404 with a timed-out re-read left a WAL echo marker")
 	}
 }
 

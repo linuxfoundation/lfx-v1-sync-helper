@@ -176,6 +176,9 @@ func repairCommitteeMemberDeletes(ctx context.Context, opts repairMemberDeletesO
 // it.
 var repairMemberTimeout = 2 * time.Minute
 
+// repairMarkerCleanupTimeout bounds the marker removal after a failed record.
+const repairMarkerCleanupTimeout = 10 * time.Second
+
 // findMemberDeleteCandidates scans v1-objects and the forward mappings.
 func findMemberDeleteCandidates(ctx context.Context, res *repairMemberDeletesResult) ([]memberDeleteCandidate, error) {
 	opTimeout := cfg.NATSFetchMaxWait
@@ -334,7 +337,11 @@ func repairMemberDelete(ctx context.Context, c memberDeleteCandidate, res *repai
 		return
 	}
 	if err != nil {
-		deletePendingMarker(ctx, markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, c.recordSFID)
+		// Detached and bounded: the per-record timeout may already have
+		// expired (e.g. during the post-404 re-read).
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), repairMarkerCleanupTimeout)
+		deletePendingMarker(cleanupCtx, markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, c.recordSFID)
+		cancel()
 		log.With(errKey, err).ErrorContext(ctx, "repair: failed to delete v1 committee member")
 		res.errors++
 		return
