@@ -119,6 +119,24 @@ func resolveCommitteeMemberV1Target(ctx context.Context, memberUID, projectSFID,
 		return memberV1Target{}, fmt.Errorf("%w: v1 committee member record %s: %w", errCommitteeCreateManual, target.RecordSFID, err)
 	}
 	if contactSFID != "" && !sfidsEqual(contactSFID, recordContact) {
+		// The record came from the companion. Before adopting a contact the
+		// reverse mapping does not hold, prove the record is this member's:
+		// a stale companion pointing at another member's row on the same
+		// committee would otherwise DELETE that member.
+		owner, err := committeeMemberRecordForwardOwner(ctx, target.RecordSFID, memberUID)
+		if err != nil {
+			return memberV1Target{}, err
+		}
+		switch owner {
+		case forwardOwnerOther:
+			logger.With("member_uid", memberUID, "record_sfid", target.RecordSFID, "contact_sfid", contactSFID, "record_contact_sfid", recordContact).
+				WarnContext(ctx, "companion record belongs to another member, deleting by the reverse mapping's contact")
+			target.ContactSFID, target.ContactSource, target.RecordMismatch = contactSFID, "reverse_mapping", true
+			return target, nil
+		case forwardOwnerUnknown:
+			return memberV1Target{}, fmt.Errorf("%w: v1 committee member record %s has contact %s, not the mapped %s, and its forward mapping does not prove it belongs to member %s",
+				errCommitteeCreateManual, target.RecordSFID, recordContact, contactSFID, memberUID)
+		}
 		logger.With("member_uid", memberUID, "record_sfid", target.RecordSFID, "mapping_contact_sfid", contactSFID, "record_contact_sfid", recordContact).
 			WarnContext(ctx, "committee member reverse mapping contact differs from the v1 record, deleting by the record's contact")
 	}
@@ -144,6 +162,43 @@ func v1MemberRecordDeleteContact(record map[string]any, projectSFID, committeeSF
 		return "", fmt.Errorf("record has no valid contact SFID (%q)", contact)
 	}
 	return contact, nil
+}
+
+// forwardOwner is what a record-keyed forward mapping says about a member.
+type forwardOwner int
+
+const (
+	// forwardOwnerUnknown: the forward mapping is missing or tombstoned.
+	forwardOwnerUnknown forwardOwner = iota
+	// forwardOwnerSelf: it names the member ("committeeUID:memberUID" or the
+	// legacy bare memberUID).
+	forwardOwnerSelf
+	// forwardOwnerOther: it names another member.
+	forwardOwnerOther
+)
+
+// committeeMemberRecordForwardOwner reads committee_member.sfid.<recordSFID>
+// with bounded retries and reports whether it names memberUID. Store
+// failures are returned for redelivery.
+func committeeMemberRecordForwardOwner(ctx context.Context, recordSFID, memberUID string) (forwardOwner, error) {
+	entry, err := getMappingEntryWithRetry(ctx, "committee_member.sfid."+recordSFID)
+	if errors.Is(err, ErrKeyNotFound) {
+		return forwardOwnerUnknown, nil
+	}
+	if err != nil {
+		return forwardOwnerUnknown, fmt.Errorf("read committee member forward mapping for record %s: %w", recordSFID, err)
+	}
+	value := strings.TrimSpace(string(entry.Value))
+	if isTombstonedMapping(entry.Value) || value == "" {
+		return forwardOwnerUnknown, nil
+	}
+	if value == memberUID {
+		return forwardOwnerSelf, nil
+	}
+	if _, ownerUID, ok := splitTwoParts(value); ok && ownerUID == memberUID {
+		return forwardOwnerSelf, nil
+	}
+	return forwardOwnerOther, nil
 }
 
 // readCommitteeMemberRecordSFIDForDelete reads the record-sfid companion with

@@ -206,6 +206,11 @@ result, a v2 member delete reads the reverse mapping
 `committee_member.record_sfid.<uid>` companion), the `platform-community__c`
 record is read from `v1-objects` and its `contact_name__c` is sent. The record
 must belong to the mapped project and committee and carry a valid contact SFID.
+When a contact-form reverse mapping holds a different contact, the record's
+`committee_member.sfid.<record>` forward mapping must name this member before
+the record's contact is used: another member's mapping falls back to the
+reverse mapping's contact, and a missing one fails closed for manual
+reconciliation, so a stale companion cannot delete another member's row.
 If it does not, a contact SFID in the reverse mapping is used as before (the
 mismatched record SFID is then not used for the echo marker or the forward
 tombstone, since it may belong to another member);

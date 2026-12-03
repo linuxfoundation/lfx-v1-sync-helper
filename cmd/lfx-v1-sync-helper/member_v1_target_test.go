@@ -226,6 +226,57 @@ func TestCommitteeMemberDeleteResolvesContactSFID(t *testing.T) {
 			},
 		},
 		{
+			// A companion pointing at another member's row on the same
+			// committee must not make the delete adopt that member's contact.
+			name: "same-committee stale companion owned by another member deletes by the reverse contact", status: http.StatusNoContent,
+			reverse: deleteTestContact, forward: deleteTestContact,
+			setup: func(t *testing.T, h *syncTestHarness) {
+				h.seed(t, committeeMemberRecordSFIDKey(deleteTestMember), deleteTestRecord)
+				h.seed(t, "committee_member.sfid."+deleteTestRecord, "00000000-0000-4000-8000-0000000000c1:00000000-0000-4000-8000-0000000000e2")
+				h.v1.data[v1CommitteeMemberObjectKeyPrefix+deleteTestRecord] = deleteTestRecordJSON(t, map[string]any{"contact_name__c": deleteTestContact2})
+			},
+			wantPath: deleteTestPath + deleteTestContact, tombed: true,
+			check: func(t *testing.T, h *syncTestHarness) {
+				h.assertMapping(t, "committee_member.sfid."+deleteTestRecord, "00000000-0000-4000-8000-0000000000c1:00000000-0000-4000-8000-0000000000e2")
+				if _, err := h.store.Get(t.Context(), pendingMarkerKey(markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, deleteTestRecord)); !errors.Is(err, ErrKeyNotFound) {
+					t.Errorf("delete wrote a v2_to_v1 marker for another member's record: %v", err)
+				}
+			},
+		},
+		{
+			name: "companion with a different contact and no forward mapping fails closed", status: http.StatusNoContent,
+			reverse: deleteTestContact, forward: deleteTestContact,
+			setup: func(t *testing.T, h *syncTestHarness) {
+				h.seed(t, committeeMemberRecordSFIDKey(deleteTestMember), deleteTestRecord)
+				h.v1.data[v1CommitteeMemberObjectKeyPrefix+deleteTestRecord] = deleteTestRecordJSON(t, map[string]any{"contact_name__c": deleteTestContact2})
+			},
+			wantErr: errCommitteeCreateManual,
+		},
+		{
+			name: "companion with a different contact and a legacy bare forward owner uses the record's contact", status: http.StatusNoContent,
+			reverse: deleteTestContact, forward: deleteTestRecord,
+			setup: func(t *testing.T, h *syncTestHarness) {
+				h.seed(t, committeeMemberRecordSFIDKey(deleteTestMember), deleteTestRecord)
+				h.seed(t, "committee_member.sfid."+deleteTestRecord, deleteTestMember)
+				h.v1.data[v1CommitteeMemberObjectKeyPrefix+deleteTestRecord] = deleteTestRecordJSON(t, map[string]any{"contact_name__c": deleteTestContact2})
+			},
+			wantPath: deleteTestPath + deleteTestContact2, tombed: true,
+		},
+		{
+			name: "forward mapping read failure retries before adopting a different contact", status: http.StatusNoContent,
+			reverse: deleteTestContact, forward: deleteTestContact,
+			setup: func(t *testing.T, h *syncTestHarness) {
+				h.seed(t, committeeMemberRecordSFIDKey(deleteTestMember), deleteTestRecord)
+				h.v1.data[v1CommitteeMemberObjectKeyPrefix+deleteTestRecord] = deleteTestRecordJSON(t, map[string]any{"contact_name__c": deleteTestContact2})
+				errs := make([]error, mappingGetMaxAttempts)
+				for i := range errs {
+					errs[i] = errors.New("store unavailable")
+				}
+				mappingStore = &scriptedMappingGet{MappingStore: h.store, key: "committee_member.sfid." + deleteTestRecord, errs: errs}
+			},
+			wantErr: errAny,
+		},
+		{
 			name: "record on another committee fails closed", status: http.StatusNoContent,
 			reverse: deleteTestRecord, forward: deleteTestRecord,
 			setup: func(t *testing.T, h *syncTestHarness) {
