@@ -43,8 +43,8 @@ func TestReconcileFormationLead(t *testing.T) {
 	now := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
 	formationReconcileNow = func() time.Time { return now }
 	staffWriteNow = func() time.Time { return now }
-	const key = formationReconcilePrefix + "test-uid"
-	if err := markFormationLeadReconcile(t.Context(), "test-uid", "test-sfid", 10, map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
+	const key = formationReconcilePrefix + "00000000-0000-4000-8000-000000000001"
+	if err := markFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 10, map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
 		t.Fatal(err)
 	}
 	entry, err := store.Get(t.Context(), key)
@@ -88,7 +88,7 @@ func TestReconcileFormationLead(t *testing.T) {
 	}
 	patchDeferredFormationLead = func(_ context.Context, _ string, _ any) error {
 		patches++
-		marker, found, readErr := formationLeadObligation(t.Context(), "test-uid")
+		marker, found, readErr := formationLeadObligation(t.Context(), "00000000-0000-4000-8000-000000000001")
 		if readErr != nil || !found || !marker.Due.After(now) {
 			t.Errorf("repair PATCH sent without a fresh durable deadline: marker=%+v found=%t err=%v", marker, found, readErr)
 		}
@@ -135,19 +135,19 @@ func TestReconcileFormationLead(t *testing.T) {
 	if err != nil || json.Unmarshal(entry.Value, &completed) != nil || !completed.Completed || completed.SourceRev != 12 {
 		t.Fatalf("completed marker = %v, error %v; want observed WAL revision 12", entry, err)
 	}
-	if older, err := olderFormationLeadDelivery(t.Context(), "test-uid", 9); err != nil || !older {
+	if older, err := olderFormationLeadDelivery(t.Context(), "00000000-0000-4000-8000-000000000001", 9); err != nil || !older {
 		t.Errorf("older human delivery should be rejected after completion: older=%t err=%v", older, err)
 	}
-	if handled, err := olderFormationLeadDelivery(t.Context(), "test-uid", 10); err != nil || !handled {
+	if handled, err := olderFormationLeadDelivery(t.Context(), "00000000-0000-4000-8000-000000000001", 10); err != nil || !handled {
 		t.Errorf("same human revision redelivered after restart must preserve its contact: handled=%t err=%v", handled, err)
 	}
-	if err := markFormationLeadReconcile(t.Context(), "test-uid", "test-sfid", 9); err != nil {
+	if err := markFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 9); err != nil {
 		t.Fatal(err)
 	}
 	if entryAfter, err := store.Get(t.Context(), key); err != nil || string(entryAfter.Value) != string(entry.Value) {
 		t.Fatal("older delivery replaced the completed high-water mark")
 	}
-	if err := rearmFormationLeadReconcile(t.Context(), "test-uid", "test-sfid", 12, map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
+	if err := rearmFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 12, map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(v1StaffWriteFreshness + time.Second)
@@ -208,10 +208,10 @@ func TestReconcileFormationLead(t *testing.T) {
 	if err := json.Unmarshal(finalEntry.Value, &finalMarker); err != nil || !finalMarker.Completed || finalMarker.SourceRev != 14 || finalMarker.ProcessedHumanRev != 13 {
 		t.Errorf("second-pass marker = %+v, error %v; want completed observed 14, processed human 13", finalMarker, err)
 	}
-	if older, err := olderFormationLeadDelivery(t.Context(), "test-uid", 11); err != nil || !older {
+	if older, err := olderFormationLeadDelivery(t.Context(), "00000000-0000-4000-8000-000000000001", 11); err != nil || !older {
 		t.Errorf("redelivery 11 was not rejected after accepting revision 12: older=%t err=%v", older, err)
 	}
-	if err := rearmFormationLeadReconcile(t.Context(), "test-uid", "test-sfid", 10); err != nil {
+	if err := rearmFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 10); err != nil {
 		t.Fatal(err)
 	}
 	rearmed, err := store.Get(t.Context(), key)
@@ -249,8 +249,8 @@ func TestRearmFormationLeadReconcile_CompletedBaseline(t *testing.T) {
 	store := newFakeMappingStore()
 	mappingStore = store
 	t.Cleanup(func() { mappingStore = origStore })
-	const key = formationReconcilePrefix + "test-uid"
-	if err := markFormationLeadReconcile(t.Context(), "test-uid", "test-sfid", 10,
+	const key = formationReconcilePrefix + "00000000-0000-4000-8000-000000000001"
+	if err := markFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 10,
 		map[string]uint64{"name": 0, "email": 1, "avatar": 0}); err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +272,7 @@ func TestRearmFormationLeadReconcile_CompletedBaseline(t *testing.T) {
 	}
 	// An intervening human email edit was already synced before this
 	// reverse dispatch. Its generation belongs in the new baseline.
-	if err := rearmFormationLeadReconcile(t.Context(), "test-uid", "test-sfid", 14,
+	if err := rearmFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 14,
 		map[string]uint64{"name": 0, "email": 2, "avatar": 0}); err != nil {
 		t.Fatal(err)
 	}
@@ -299,10 +299,10 @@ func TestReconcileFormationLead_LateBridgeEchoThenRename(t *testing.T) {
 	now := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
 	formationReconcileNow = func() time.Time { return now }
 	baseline := map[string]uint64{"name": 0, "email": 1, "avatar": 0}
-	if err := markFormationLeadReconcile(t.Context(), "test-uid", "test-sfid", 9, baseline); err != nil {
+	if err := markFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 9, baseline); err != nil {
 		t.Fatal(err)
 	}
-	if err := rearmFormationLeadReconcile(t.Context(), "test-uid", "test-sfid", 10, baseline); err != nil {
+	if err := rearmFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 10, baseline); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(v1StaffWriteFreshness + time.Second)
@@ -327,14 +327,14 @@ func TestReconcileFormationLead_LateBridgeEchoThenRename(t *testing.T) {
 		}
 		return nil
 	}
-	if err := reconcileFormationLead(t.Context(), formationReconcilePrefix+"test-uid"); err != nil || humanWrites != 0 || repairs != 1 {
+	if err := reconcileFormationLead(t.Context(), formationReconcilePrefix+"00000000-0000-4000-8000-000000000001"); err != nil || humanWrites != 0 || repairs != 1 {
 		t.Errorf("base-only rename after late bridge echo must repair v1, not revert v2: err=%v humanWrites=%d repairs=%d", err, humanWrites, repairs)
 	}
 	// This time a PCC email edit advanced the generation before the late
 	// bridge PATCH overwrote its value. A subsequent rename must not treat
 	// the bridge's current stale value as that human's original intent.
 	mappingStore = newFakeMappingStore()
-	if err := rearmFormationLeadReconcile(t.Context(), "test-uid", "test-sfid", 10,
+	if err := rearmFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 10,
 		map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
 		t.Fatal(err)
 	}
@@ -345,10 +345,10 @@ func TestReconcileFormationLead_LateBridgeEchoThenRename(t *testing.T) {
 	fetchLiveFormationLeadState = func(context.Context, string) (*liveFormationLeadState, error) {
 		return &liveFormationLeadState{Lead: &events.FormationLead{Email: "stale@example.com"}, SystemModStamp: "2026-11-11T00:00:03Z"}, nil
 	}
-	if err := reconcileFormationLead(t.Context(), formationReconcilePrefix+"test-uid"); err == nil || humanWrites != 0 || repairs != 1 {
+	if err := reconcileFormationLead(t.Context(), formationReconcilePrefix+"00000000-0000-4000-8000-000000000001"); err == nil || humanWrites != 0 || repairs != 1 {
 		t.Errorf("overwritten human contact must remain pending, without marking stale bridge value processed: err=%v humanWrites=%d repairs=%d", err, humanWrites, repairs)
 	}
-	entry, err := mappingStore.Get(t.Context(), formationReconcilePrefix+"test-uid")
+	entry, err := mappingStore.Get(t.Context(), formationReconcilePrefix+"00000000-0000-4000-8000-000000000001")
 	var marker formationReconcileObligation
 	if err != nil || json.Unmarshal(entry.Value, &marker) != nil || marker.ProcessedHumanRev != 0 || marker.Completed {
 		t.Errorf("ambiguous human contact was acknowledged: marker=%+v err=%v", marker, err)
@@ -369,7 +369,7 @@ func TestReconcileFormationLead_InitialEmptyContactAfterRename(t *testing.T) {
 	recentV1StaffWrites = newV1StaffWriteLog()
 	now := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
 	formationReconcileNow = func() time.Time { return now }
-	if err := retainUncertainFormationLeadWrite(t.Context(), "test-uid", "test-sfid", 0); err != nil {
+	if err := retainUncertainFormationLeadWrite(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 0); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(v1StaffWriteFreshness + time.Second)
@@ -390,10 +390,10 @@ func TestReconcileFormationLead_InitialEmptyContactAfterRename(t *testing.T) {
 		}
 		return nil
 	}
-	if err := reconcileFormationLead(t.Context(), formationReconcilePrefix+"test-uid"); err != nil || repairs != 1 {
+	if err := reconcileFormationLead(t.Context(), formationReconcilePrefix+"00000000-0000-4000-8000-000000000001"); err != nil || repairs != 1 {
 		t.Fatalf("initial empty v1 contact after rename should be repaired: err=%v patches=%d", err, repairs)
 	}
-	entry, err := mappingStore.Get(t.Context(), formationReconcilePrefix+"test-uid")
+	entry, err := mappingStore.Get(t.Context(), formationReconcilePrefix+"00000000-0000-4000-8000-000000000001")
 	var marker formationReconcileObligation
 	if err != nil || json.Unmarshal(entry.Value, &marker) != nil || marker.Completed {
 		t.Fatalf("initial repair should await WAL echo: marker=%+v err=%v", marker, err)
@@ -407,7 +407,7 @@ func TestReconcileFormationLead_InitialEmptyContactAfterRename(t *testing.T) {
 		return &liveFormationLeadState{Lead: &events.FormationLead{Email: "human@example.com"}, SystemModStamp: "2026-11-11T00:00:03Z"}, nil
 	}
 	now = now.Add(v1StaffWriteFreshness + time.Second)
-	if err := reconcileFormationLead(t.Context(), formationReconcilePrefix+"test-uid"); err == nil || repairs != 1 {
+	if err := reconcileFormationLead(t.Context(), formationReconcilePrefix+"00000000-0000-4000-8000-000000000001"); err == nil || repairs != 1 {
 		t.Errorf("initial marker without a human baseline must retain later contact edit: err=%v patches=%d", err, repairs)
 	}
 }
@@ -428,7 +428,7 @@ func TestReconcileFormationLead_FailedForwardContactAfterRetries(t *testing.T) {
 	formationReconcileNow = func() time.Time { return now }
 	// This is the identifier-only pre-edit baseline retained after all
 	// JetStream deliveries of the failed v2 settings write have expired.
-	if err := rearmFormationLeadReconcile(t.Context(), "test-uid", "test-sfid", 10,
+	if err := rearmFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 10,
 		map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
 		t.Fatal(err)
 	}
@@ -451,10 +451,10 @@ func TestReconcileFormationLead_FailedForwardContactAfterRetries(t *testing.T) {
 		return nil
 	}
 	patchDeferredFormationLead = func(context.Context, string, any) error { reversePatches++; return nil }
-	if err := reconcileFormationLead(t.Context(), formationReconcilePrefix+"test-uid"); err != nil || humanWrites != 1 || reversePatches != 0 {
+	if err := reconcileFormationLead(t.Context(), formationReconcilePrefix+"00000000-0000-4000-8000-000000000001"); err != nil || humanWrites != 1 || reversePatches != 0 {
 		t.Errorf("forward repair after retry exhaustion: err=%v humanWrites=%d reversePatches=%d", err, humanWrites, reversePatches)
 	}
-	marker, found, err := formationLeadObligation(t.Context(), "test-uid")
+	marker, found, err := formationLeadObligation(t.Context(), "00000000-0000-4000-8000-000000000001")
 	if err != nil || !found || marker.Completed || marker.ProcessedHumanRev != 11 {
 		t.Errorf("forward repair did not retain processed watermark: marker=%+v found=%t err=%v", marker, found, err)
 	}
@@ -475,8 +475,8 @@ func TestReconcileFormationLead_QueuedHumanBeforeReverseSnapshot(t *testing.T) {
 	recentV1StaffWrites = newV1StaffWriteLog()
 	now := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
 	formationReconcileNow = func() time.Time { return now }
-	const key = formationReconcilePrefix + "test-uid"
-	if err := markFormationLeadReconcile(t.Context(), "test-uid", "test-sfid", 9,
+	const key = formationReconcilePrefix + "00000000-0000-4000-8000-000000000001"
+	if err := markFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 9,
 		map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +499,7 @@ func TestReconcileFormationLead_QueuedHumanBeforeReverseSnapshot(t *testing.T) {
 	// An email edit is replicated but still queued for v2 when an avatar
 	// reverse PATCH snapshots its generation. An unrelated ED/PM PATCH
 	// makes the latest project row service-authored without touching email.
-	if err := rearmFormationLeadReconcile(t.Context(), "test-uid", "test-sfid", 10,
+	if err := rearmFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 10,
 		map[string]uint64{"name": 0, "email": 1, "avatar": 0}); err != nil {
 		t.Fatal(err)
 	}
@@ -526,14 +526,14 @@ func TestReconcileFormationLead_QueuedHumanBeforeReverseSnapshot(t *testing.T) {
 	if err := reconcileFormationLead(t.Context(), key); err != nil || humanWrites != 1 || reversePatches != 0 {
 		t.Errorf("service-authored ED/PM row must not hide queued PCC email: err=%v humanWrites=%d reversePatches=%d", err, humanWrites, reversePatches)
 	}
-	marker, found, err := formationLeadObligation(t.Context(), "test-uid")
+	marker, found, err := formationLeadObligation(t.Context(), "00000000-0000-4000-8000-000000000001")
 	if err != nil || !found || marker.ProcessedFields["email"] != 1 {
 		t.Errorf("processed email generation not retained: marker=%+v found=%t err=%v", marker, found, err)
 	}
 	// An existing nonzero replica generation with no prior processed
 	// watermark is ambiguous: it may be queued or already synced.
 	mappingStore = newFakeMappingStore()
-	if err := rearmFormationLeadReconcile(t.Context(), "test-uid", "test-sfid", 10,
+	if err := rearmFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 10,
 		map[string]uint64{"name": 0, "email": 1, "avatar": 0}); err != nil {
 		t.Fatal(err)
 	}
@@ -544,7 +544,7 @@ func TestReconcileFormationLead_QueuedHumanBeforeReverseSnapshot(t *testing.T) {
 	// If that reverse PATCH had overwritten email, the generation alone
 	// does not recover the human's value. Leave the marker unresolved.
 	mappingStore = newFakeMappingStore()
-	if err := rearmFormationLeadReconcile(t.Context(), "test-uid", "test-sfid", 10,
+	if err := rearmFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 10,
 		map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
 		t.Fatal(err)
 	}
@@ -565,7 +565,7 @@ func TestReconcileFormationLead_DeletedProjectMarker(t *testing.T) {
 	cfg = &Config{}
 	now := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
 	formationReconcileNow = func() time.Time { return now }
-	if err := rearmFormationLeadReconcile(t.Context(), "test-uid", "test-sfid", 10,
+	if err := rearmFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 10,
 		map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
 		t.Fatal(err)
 	}
@@ -577,7 +577,7 @@ func TestReconcileFormationLead_DeletedProjectMarker(t *testing.T) {
 		t.Fatal("deleted project marker must not query the v1 project")
 		return nil, 0, nil
 	}
-	key := formationReconcilePrefix + "test-uid"
+	key := formationReconcilePrefix + "00000000-0000-4000-8000-000000000001"
 	if err := reconcileFormationLead(t.Context(), key); err != nil {
 		t.Fatal(err)
 	}
@@ -612,7 +612,7 @@ func TestReconcileFormationLead_RearmedWhileWaitingForLock(t *testing.T) {
 	cfg = &Config{}
 	now := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
 	formationReconcileNow = func() time.Time { return now }
-	const uid, sfid = "test-uid", "test-sfid"
+	const uid, sfid = "00000000-0000-4000-8000-000000000001", "test-sfid"
 	if err := markFormationLeadReconcile(t.Context(), uid, sfid, 10); err != nil {
 		t.Fatal(err)
 	}
@@ -673,8 +673,8 @@ func TestReconcileFormationLead_BaseOnlyRetainsAmbiguousMarker(t *testing.T) {
 	recentV1StaffWrites = newV1StaffWriteLog()
 	now := time.Date(2026, 11, 11, 0, 0, 0, 0, time.UTC)
 	formationReconcileNow = func() time.Time { return now }
-	const key = formationReconcilePrefix + "test-uid"
-	if err := markFormationLeadReconcile(t.Context(), "test-uid", "test-sfid", 10); err != nil {
+	const key = formationReconcilePrefix + "00000000-0000-4000-8000-000000000001"
+	if err := markFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid", 10); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(v1StaffWriteFreshness + time.Second)

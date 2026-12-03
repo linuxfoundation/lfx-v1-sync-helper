@@ -161,7 +161,7 @@ func createCommitteeMemberAgainst(t *testing.T, srv *httptest.Server) error {
 	token := "test-token"
 	_, err = client.CreateCommitteeMember()(context.Background(), &committeeservice.CreateCommitteeMemberPayload{
 		BearerToken: &token,
-		UID:         "committee-uid",
+		UID:         "00000000-0000-4000-8000-0000000000c1",
 		Email:       "member@example.com",
 		Role: &struct {
 			Name      string
@@ -265,7 +265,7 @@ func TestCommitteeForbiddenIsLoggedWithCause(t *testing.T) {
 	token := "test-token"
 	_, err := client.GetCurrentWeeklyBrief()(context.Background(), &committeeservice.GetCurrentWeeklyBriefPayload{
 		BearerToken: &token,
-		UID:         "committee-uid",
+		UID:         "00000000-0000-4000-8000-0000000000c1",
 	})
 	if err == nil {
 		t.Fatal("GetCurrentWeeklyBrief succeeded against a failing stub, want an error")

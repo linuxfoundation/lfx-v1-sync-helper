@@ -68,7 +68,7 @@ func TestHandleProjectUpdate_MarkerCleanedOnFetchBaseError(t *testing.T) {
 
 	const (
 		sfid = "a000000000AAA"
-		uid  = "proj-uid-1"
+		uid  = "00000000-0000-4000-8000-0000000000a4"
 	)
 
 	// Seed the SFID→UID mapping so handleProjectUpdate takes the
@@ -150,10 +150,10 @@ func TestHandleProjectUpdate_RefreshBeforeMapping(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// Each ordering case needs an independent marker baseline.
 			mappingStore = newFakeMappingStore()
-			if _, err := mappingStore.Put(t.Context(), "project.sfid."+sfid, []byte("test-uid")); err != nil {
+			if _, err := mappingStore.Put(t.Context(), "project.sfid."+sfid, []byte("00000000-0000-4000-8000-000000000001")); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := mappingStore.Put(t.Context(), "project.sfid.parent", []byte("parent-uid")); err != nil {
+			if _, err := mappingStore.Put(t.Context(), "project.sfid.parent", []byte("00000000-0000-4000-8000-0000000000c2")); err != nil {
 				t.Fatal(err)
 			}
 			recentV1StaffWrites = newV1StaffWriteLog()
@@ -173,28 +173,28 @@ func TestHandleProjectUpdate_RefreshBeforeMapping(t *testing.T) {
 				}
 			}
 			if tt.olderDelivery {
-				if err := markFormationLeadReconcile(t.Context(), "test-uid", sfid, 13); err != nil {
+				if err := markFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", sfid, 13); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if tt.activeMarker {
-				if err := markFormationLeadReconcile(t.Context(), "test-uid", sfid, 1); err != nil {
+				if err := markFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", sfid, 1); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if tt.observedHuman {
-				if err := markFormationLeadReconcile(t.Context(), "test-uid", sfid, 9, map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
+				if err := markFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", sfid, 9, map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
 					t.Fatal(err)
 				}
-				if err := rearmFormationLeadReconcile(t.Context(), "test-uid", sfid, 13, map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
+				if err := rearmFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", sfid, 13, map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if tt.historicalMask {
-				if err := markFormationLeadReconcile(t.Context(), "test-uid", sfid, 9, map[string]uint64{"name": 0, "email": 1, "avatar": 0}); err != nil {
+				if err := markFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", sfid, 9, map[string]uint64{"name": 0, "email": 1, "avatar": 0}); err != nil {
 					t.Fatal(err)
 				}
-				if err := rearmFormationLeadReconcile(t.Context(), "test-uid", sfid, 12, map[string]uint64{"name": 0, "email": 1, "avatar": 0}); err != nil {
+				if err := rearmFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", sfid, 12, map[string]uint64{"name": 0, "email": 1, "avatar": 0}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -240,10 +240,10 @@ func TestHandleProjectUpdate_ContactMaskWithoutPendingWrite(t *testing.T) {
 	origUpdate := updateProjectFromV1
 	t.Cleanup(func() { updateProjectFromV1 = origUpdate })
 	const sfid = "a000000000AAA"
-	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("test-uid")); err != nil {
+	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("00000000-0000-4000-8000-000000000001")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("parent-uid")); err != nil {
+	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("00000000-0000-4000-8000-0000000000c2")); err != nil {
 		t.Fatal(err)
 	}
 	for _, tt := range []struct {
@@ -261,10 +261,10 @@ func TestHandleProjectUpdate_ContactMaskWithoutPendingWrite(t *testing.T) {
 			if tt.ambiguous {
 				latest[formationLeadVersionsKey] = map[string]any{"name": float64(0), "email": float64(1), "avatar": float64(0)}
 				latest[formationLeadCurrentHumanKey] = map[string]any{"name": false, "email": false, "avatar": false}
-				if err := markFormationLeadReconcile(t.Context(), "test-uid", sfid, 9, map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
+				if err := markFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", sfid, 9, map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
 					t.Fatal(err)
 				}
-				if err := rearmFormationLeadReconcile(t.Context(), "test-uid", sfid, 12, map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
+				if err := rearmFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", sfid, 12, map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -295,7 +295,7 @@ func TestHandleProjectUpdate_ContactMaskWithoutPendingWrite(t *testing.T) {
 				t.Errorf("forward masked project update: retry=%t called=%t", retry, called)
 			}
 			if tt.ambiguous {
-				marker, found, err := formationLeadObligation(t.Context(), "test-uid")
+				marker, found, err := formationLeadObligation(t.Context(), "00000000-0000-4000-8000-000000000001")
 				if err != nil || !found || marker.ProcessedHumanRev != 9 {
 					t.Errorf("overwritten human email was marked processed: marker=%+v found=%t err=%v", marker, found, err)
 				}
@@ -310,10 +310,10 @@ func TestHandleProjectUpdate_FailedContactSurvivesBaseOnlySave(t *testing.T) {
 	t.Cleanup(func() { updateProjectFromV1, recentV1StaffWrites = origUpdate, origWrites })
 	recentV1StaffWrites = newV1StaffWriteLog()
 	const sfid = "a000000000AAA"
-	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("test-uid")); err != nil {
+	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("00000000-0000-4000-8000-000000000001")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("parent-uid")); err != nil {
+	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("00000000-0000-4000-8000-0000000000c2")); err != nil {
 		t.Fatal(err)
 	}
 	row := map[string]any{"sfid": sfid, "slug__c": "test-project", "parent_project__c": "parent", "name": "Test Project", "lastmodifiedbyid": "human-editor", "formation_lead_email": "human@example.com", formationLeadChangesKey: []any{"email"}, formationLeadVersionsKey: map[string]any{"name": float64(0), "email": float64(1), "avatar": float64(0)}, formationLeadCurrentHumanKey: map[string]any{"name": false, "email": true, "avatar": false}}
@@ -335,7 +335,7 @@ func TestHandleProjectUpdate_FailedContactSurvivesBaseOnlySave(t *testing.T) {
 	if retry := handleProjectUpdateAtRevision(t.Context(), "salesforce-project__c."+sfid, row, revision); !retry {
 		t.Fatal("failed PCC contact write was acknowledged without retry")
 	}
-	marker, found, err := formationLeadObligation(t.Context(), "test-uid")
+	marker, found, err := formationLeadObligation(t.Context(), "00000000-0000-4000-8000-000000000001")
 	if err != nil || !found || marker.Completed || marker.ProcessedHumanRev != 0 || marker.FieldVersions["email"] != 0 {
 		t.Fatalf("failed contact write lacks durable pre-edit baseline: %+v found=%t err=%v", marker, found, err)
 	}
@@ -355,17 +355,17 @@ func TestHandleProjectUpdate_QueuedContactInReverseSnapshot(t *testing.T) {
 	t.Cleanup(func() { updateProjectFromV1, recentV1StaffWrites = origUpdate, origWrites })
 	recentV1StaffWrites = newV1StaffWriteLog()
 	const sfid = "a000000000AAA"
-	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("test-uid")); err != nil {
+	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("00000000-0000-4000-8000-000000000001")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("parent-uid")); err != nil {
+	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("00000000-0000-4000-8000-0000000000c2")); err != nil {
 		t.Fatal(err)
 	}
-	if err := markFormationLeadReconcile(t.Context(), "test-uid", sfid, 9,
+	if err := markFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", sfid, 9,
 		map[string]uint64{"name": 0, "email": 0, "avatar": 0}); err != nil {
 		t.Fatal(err)
 	}
-	markerKey := formationReconcilePrefix + "test-uid"
+	markerKey := formationReconcilePrefix + "00000000-0000-4000-8000-000000000001"
 	entry, err := store.Get(t.Context(), markerKey)
 	if err != nil {
 		t.Fatal(err)
@@ -382,7 +382,7 @@ func TestHandleProjectUpdate_QueuedContactInReverseSnapshot(t *testing.T) {
 	if _, err := store.Update(t.Context(), markerKey, encoded, entry.Revision); err != nil {
 		t.Fatal(err)
 	}
-	if err := rearmFormationLeadReconcile(t.Context(), "test-uid", sfid, 13,
+	if err := rearmFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", sfid, 13,
 		map[string]uint64{"name": 0, "email": 1, "avatar": 0}); err != nil {
 		t.Fatal(err)
 	}
@@ -408,7 +408,7 @@ func TestHandleProjectUpdate_InitialContactProcessingHistory(t *testing.T) {
 	origCreate, origUpdate := createProjectFromV1, updateProjectFromV1
 	t.Cleanup(func() { createProjectFromV1, updateProjectFromV1 = origCreate, origUpdate })
 	const sfid = "a000000000AAA"
-	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("parent-uid")); err != nil {
+	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("00000000-0000-4000-8000-0000000000c2")); err != nil {
 		t.Fatal(err)
 	}
 	row := map[string]any{"sfid": sfid, "slug__c": "test-project", "parent_project__c": "parent", "name": "Test Project", "lastmodifiedbyid": "human-editor", "formation_lead_name": "Alice Example", "formation_lead_email": "alice@example.com", formationLeadChangesKey: []any{"name", "email"}, formationLeadVersionsKey: map[string]any{"name": float64(1), "email": float64(1), "avatar": float64(0)}, formationLeadCurrentHumanKey: map[string]any{"name": true, "email": true, "avatar": false}}
@@ -420,13 +420,13 @@ func TestHandleProjectUpdate_InitialContactProcessingHistory(t *testing.T) {
 		if payload.FormationLead == nil || payload.FormationLead.Email == nil || *payload.FormationLead.Email != "alice@example.com" {
 			t.Errorf("create did not sync initial v1 email: %+v", payload.FormationLead)
 		}
-		uid := "test-uid"
+		uid := "00000000-0000-4000-8000-000000000001"
 		return &projectservice.ProjectFull{UID: &uid}, nil
 	}
 	if retry := handleProjectUpdateAtRevision(t.Context(), "salesforce-project__c."+sfid, row, revision); retry {
 		t.Fatal("initial contact create requested retry")
 	}
-	marker, found, err := formationLeadObligation(t.Context(), "test-uid")
+	marker, found, err := formationLeadObligation(t.Context(), "00000000-0000-4000-8000-000000000001")
 	if err != nil || !found || marker.ProcessedFields["name"] != 1 || marker.ProcessedFields["email"] != 1 {
 		t.Fatalf("initial v1 contact missing processed generations: marker=%+v found=%t err=%v", marker, found, err)
 	}
@@ -441,7 +441,7 @@ func TestHandleProjectUpdate_InitialContactProcessingHistory(t *testing.T) {
 	if retry := handleProjectUpdateAtRevision(t.Context(), "salesforce-project__c."+sfid, row, revision); retry {
 		t.Fatal("later name-only contact edit requested retry")
 	}
-	marker, found, err = formationLeadObligation(t.Context(), "test-uid")
+	marker, found, err = formationLeadObligation(t.Context(), "00000000-0000-4000-8000-000000000001")
 	if err != nil || !found || marker.ProcessedFields["name"] != 2 || marker.ProcessedFields["email"] != 1 {
 		t.Errorf("partial update lost already-synced email watermark: marker=%+v found=%t err=%v", marker, found, err)
 	}
@@ -452,10 +452,10 @@ func TestHandleProjectUpdate_TwoQueuedFieldsBeforeFirstMarker(t *testing.T) {
 	origUpdate := updateProjectFromV1
 	t.Cleanup(func() { updateProjectFromV1 = origUpdate })
 	const sfid = "a000000000AAA"
-	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("test-uid")); err != nil {
+	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("00000000-0000-4000-8000-000000000001")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("parent-uid")); err != nil {
+	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("00000000-0000-4000-8000-0000000000c2")); err != nil {
 		t.Fatal(err)
 	}
 	delivered := map[string]any{"sfid": sfid, "slug__c": "test-project", "parent_project__c": "parent", "name": "Test Project", "lastmodifiedbyid": "human-editor", "formation_lead_name": "Bob Fixture", "formation_lead_email": "alice@example.com", formationLeadChangesKey: []any{"name"}, formationLeadVersionsKey: map[string]any{"name": float64(2), "email": float64(1), "avatar": float64(0)}}
@@ -474,7 +474,7 @@ func TestHandleProjectUpdate_TwoQueuedFieldsBeforeFirstMarker(t *testing.T) {
 	if retry := handleProjectUpdateAtRevision(t.Context(), "salesforce-project__c."+sfid, delivered, 2); retry || !called {
 		t.Errorf("queued contact merge: retry=%t called=%t", retry, called)
 	}
-	marker, found, err := formationLeadObligation(t.Context(), "test-uid")
+	marker, found, err := formationLeadObligation(t.Context(), "00000000-0000-4000-8000-000000000001")
 	if err != nil || !found || marker.ProcessedFields["name"] != 2 || marker.ProcessedFields["email"] != 2 {
 		t.Errorf("queued email was not recorded after v2 accepted it: marker=%+v found=%t err=%v", marker, found, err)
 	}
@@ -485,10 +485,10 @@ func TestHandleProjectUpdate_LegacyContactDoesNotCreateUnrepairableMarker(t *tes
 	origUpdate := updateProjectFromV1
 	t.Cleanup(func() { updateProjectFromV1 = origUpdate })
 	const sfid = "a000000000AAA"
-	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("test-uid")); err != nil {
+	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("00000000-0000-4000-8000-000000000001")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("parent-uid")); err != nil {
+	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("00000000-0000-4000-8000-0000000000c2")); err != nil {
 		t.Fatal(err)
 	}
 	updates := 0
@@ -511,7 +511,7 @@ func TestHandleProjectUpdate_LegacyContactDoesNotCreateUnrepairableMarker(t *tes
 		if retry := handleProjectUpdateAtRevision(t.Context(), "salesforce-project__c."+sfid, row, revision); retry {
 			t.Errorf("legacy contact edit %d unexpectedly requested retry", i)
 		}
-		if _, found, err := formationLeadObligation(t.Context(), "test-uid"); err != nil || found {
+		if _, found, err := formationLeadObligation(t.Context(), "00000000-0000-4000-8000-000000000001"); err != nil || found {
 			t.Errorf("successful legacy edit %d created an unrepairable marker: found=%t err=%v", i, found, err)
 		}
 	}
@@ -526,14 +526,14 @@ func TestHandleProjectUpdate_RecoveredDeliveryKeepsItsGenerations(t *testing.T) 
 	t.Cleanup(func() { updateProjectFromV1, recentV1StaffWrites = origUpdate, origWrites })
 	recentV1StaffWrites = newV1StaffWriteLog()
 	const sfid = "a000000000AAA"
-	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("test-uid")); err != nil {
+	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("00000000-0000-4000-8000-000000000001")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("parent-uid")); err != nil {
+	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("00000000-0000-4000-8000-0000000000c2")); err != nil {
 		t.Fatal(err)
 	}
 	baseline := map[string]uint64{"name": 0, "email": 0, "avatar": 0}
-	if err := rearmFormationLeadReconcile(t.Context(), "test-uid", sfid, 10, baseline); err != nil {
+	if err := rearmFormationLeadReconcile(t.Context(), "00000000-0000-4000-8000-000000000001", sfid, 10, baseline); err != nil {
 		t.Fatal(err)
 	}
 	writeID := recentV1StaffWrites.record(sfid, map[string]string{"formation_lead_email": "bridge@example.com"}, 10, staffWriteNow(), map[string]string{"formation_lead_email": "old@example.com"})
@@ -555,7 +555,7 @@ func TestHandleProjectUpdate_RecoveredDeliveryKeepsItsGenerations(t *testing.T) 
 	if retry := handleProjectUpdateAtRevision(t.Context(), "salesforce-project__c."+sfid, delivered, 11); retry || !called {
 		t.Errorf("recovered delivery: retry=%t called=%t", retry, called)
 	}
-	marker, found, err := formationLeadObligation(t.Context(), "test-uid")
+	marker, found, err := formationLeadObligation(t.Context(), "00000000-0000-4000-8000-000000000001")
 	if err != nil || !found || marker.ProcessedFields["email"] != 1 {
 		t.Errorf("newer generation falsely marked processed with older value: marker=%+v found=%t err=%v", marker, found, err)
 	}
@@ -592,7 +592,7 @@ func TestHandleProjectDelete_MarkerCleanedOnDeleteError(t *testing.T) {
 
 	const (
 		sfid = "a000000000AAB"
-		uid  = "proj-uid-2"
+		uid  = "00000000-0000-4000-8000-0000000000a5"
 	)
 
 	// Seed the SFID→UID mapping.
@@ -626,7 +626,7 @@ func TestHandleProjectDelete_TombstonesFormationLeadRepair(t *testing.T) {
 	store := setupHandlerMarkerTest(t)
 	origDelete := deleteProjectFromV1
 	t.Cleanup(func() { deleteProjectFromV1 = origDelete })
-	const sfid, uid = "a000000000AAB", "test-uid"
+	const sfid, uid = "a000000000AAB", "00000000-0000-4000-8000-000000000001"
 	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte(uid)); err != nil {
 		t.Fatal(err)
 	}
@@ -696,7 +696,7 @@ func TestHandleProjectDelete_ConsumesFreshMarkerBeforeMappingLookup(t *testing.T
 func TestCommitteeDeleteDispatcher_ConsumesMarkerOnTombstonedMapping(t *testing.T) {
 	fake := setupHandlerMarkerTest(t)
 
-	const uid = "cmt-uid-1"
+	const uid = "00000000-0000-4000-8000-0000000000c5"
 
 	// Seed a fresh v1_to_v2 delete marker (as handleCommitteeDelete
 	// would have written before the v2 DELETE succeeded).
@@ -747,7 +747,7 @@ func TestHandleCommitteeUpdate_MarkerCleanedOnFetchBaseError(t *testing.T) {
 	const (
 		committeeSFID = "c000000000BBB"
 		projectSFID   = "p000000000AAA"
-		uid           = "cmt-uid-3"
+		uid           = "00000000-0000-4000-8000-0000000000c6"
 	)
 
 	// Seed the committee SFID→UID mapping so handleCommitteeUpdate
@@ -757,7 +757,7 @@ func TestHandleCommitteeUpdate_MarkerCleanedOnFetchBaseError(t *testing.T) {
 	}
 	// Seed the parent project SFID→UID mapping so
 	// mapV1DataToCommitteeUpdateBasePayload can resolve the parent.
-	if _, err := fake.Put(context.Background(), "project.sfid."+projectSFID, []byte("proj-uid-parent")); err != nil {
+	if _, err := fake.Put(context.Background(), "project.sfid."+projectSFID, []byte("00000000-0000-4000-8000-0000000000a3")); err != nil {
 		t.Fatalf("seed parent project mapping: %v", err)
 	}
 
@@ -801,7 +801,7 @@ func TestHandleCommitteeUpdate_MarkerCleanedOnFetchBaseError(t *testing.T) {
 func TestProjectDeleteDispatcher_ConsumesMarkerOnTombstonedMapping(t *testing.T) {
 	fake := setupHandlerMarkerTest(t)
 
-	const uid = "proj-uid-3"
+	const uid = "00000000-0000-4000-8000-0000000000a6"
 
 	// Seed a fresh v1_to_v2 delete marker (as handleProjectDelete
 	// would have written before the v2 DELETE succeeded).
@@ -850,7 +850,7 @@ func TestProjectDeleteDispatcher_ConsumesMarkerOnTombstonedMapping(t *testing.T)
 func TestCommitteeMemberDeleteDispatcher_ConsumesMarkerOnTombstonedMapping(t *testing.T) {
 	fake := setupHandlerMarkerTest(t)
 
-	const uid = "member-uid-1"
+	const uid = "00000000-0000-4000-8000-0000000000e4"
 
 	// Seed a fresh v1_to_v2 delete marker (as
 	// handleCommitteeMemberDelete would have written before the v2
@@ -900,7 +900,7 @@ func TestCommitteeMemberDeleteDispatcher_ConsumesMarkerOnTombstonedMapping(t *te
 func TestCommitteeMemberDeleteDispatcher_TombstonedMappingNoMarker(t *testing.T) {
 	fake := setupHandlerMarkerTest(t)
 
-	const uid = "member-uid-v2-delete"
+	const uid = "00000000-0000-4000-8000-0000000000e2"
 
 	// No pending marker — already consumed on a prior delivery (or absent
 	// because the delete originated in v2).
@@ -955,7 +955,7 @@ func TestCommitteeMemberDeleteDispatcher_TombstonedMappingNoMarker(t *testing.T)
 func TestCommitteeMemberUpdateDispatcher_TombstonedMappingSkipsSync(t *testing.T) {
 	fake := setupHandlerMarkerTest(t)
 
-	const uid = "member-uid-stale-update"
+	const uid = "00000000-0000-4000-8000-0000000000e3"
 
 	// Seed the reverse mapping as tombstoned — member was previously deleted.
 	if _, err := fake.Put(context.Background(), "committee_member.uid."+uid, []byte(tombstoneMarker)); err != nil {

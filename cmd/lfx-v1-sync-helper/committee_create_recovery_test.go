@@ -26,7 +26,7 @@ func recoveryTestPayload() projectServiceCommitteeCreate {
 func recoveryTestCandidate(start time.Time) committeeCreateCandidate {
 	created := start.Add(time.Second)
 	return committeeCreateCandidate{
-		ID: "committee-sfid", CreatedAt: created, ModifiedAt: created,
+		ID: "a0a000000000002AAA", CreatedAt: created, ModifiedAt: created,
 		CreatedBy: "synthetic-sync-client@clients", Payload: recoveryTestPayload(),
 	}
 }
@@ -35,7 +35,7 @@ func recoveryTestState(t *testing.T) *committeeCreateState {
 	t.Helper()
 	state := &committeeCreateState{Now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Primary: true, NormalizedName: "synthetic committee"}
 	readCommitteeCreateState = func(ctx context.Context, project, name string) (committeeCreateState, error) {
-		if project != "project-sfid" || name != "Synthetic Committee" {
+		if project != "a0a000000000001AAA" || name != "Synthetic Committee" {
 			t.Errorf("unexpected recovery scope: %q / %q", project, name)
 		}
 		if err := ctx.Err(); err != nil {
@@ -52,16 +52,16 @@ func TestCommitteeCreateRecoveryLostResponse(t *testing.T) {
 	state := recoveryTestState(t)
 	start := state.Now
 	call := func() error {
-		return createOrRecoverCommittee(t.Context(), "committee-uid", "project-sfid", recoveryTestPayload())
+		return createOrRecoverCommittee(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", recoveryTestPayload())
 	}
 	if err := call(); !errors.Is(err, errCommitteeCreatePending) {
 		t.Fatalf("first create = %v, want pending recovery", err)
 	}
-	attempt, _, err := readCommitteeCreateAttempt(t.Context(), "committee-uid")
+	attempt, _, err := readCommitteeCreateAttempt(t.Context(), "00000000-0000-4000-8000-0000000000c1")
 	if err != nil || !attempt.StartedAt.Equal(start) || attempt.V1ID != "" {
 		t.Fatalf("attempt = %+v, %v", attempt, err)
 	}
-	entry, _ := h.store.Get(t.Context(), committeeCreateAttemptKey("committee-uid"))
+	entry, _ := h.store.Get(t.Context(), committeeCreateAttemptKey("00000000-0000-4000-8000-0000000000c1"))
 	if strings.Contains(string(entry.Value), "Synthetic Committee") || strings.Contains(string(entry.Value), "synthetic-sync-client") {
 		t.Fatal("attempt must retain fingerprints, not raw payload or creator")
 	}
@@ -74,8 +74,8 @@ func TestCommitteeCreateRecoveryLostResponse(t *testing.T) {
 	if err := call(); err != nil {
 		t.Fatal(err)
 	}
-	h.assertMapping(t, "committee.sfid.committee-sfid", "committee-uid")
-	h.assertMapping(t, "committee.uid.committee-uid", "project-sfid:committee-sfid")
+	h.assertMapping(t, "committee.sfid.a0a000000000002AAA", "00000000-0000-4000-8000-0000000000c1")
+	h.assertMapping(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
 	// A later replay uses the recorded ID, not another POST, even if the
 	// successfully linked committee has since acquired members.
 	state.Candidates[0].Members = 3
@@ -115,17 +115,17 @@ func TestCommitteeCreateRecoveryRejectsUnsafeCandidates(t *testing.T) {
 			h := setupSyncTest(t, 409, `{"message":"already exists"}`)
 			state := recoveryTestState(t)
 			start := state.Now
-			if err := createOrRecoverCommittee(t.Context(), "committee-uid", "project-sfid", recoveryTestPayload()); !errors.Is(err, errCommitteeCreatePending) {
+			if err := createOrRecoverCommittee(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", recoveryTestPayload()); !errors.Is(err, errCommitteeCreatePending) {
 				t.Fatal(err)
 			}
 			candidate := recoveryTestCandidate(start)
 			tc.mutate(&candidate)
 			state.Now, state.Candidates = start.Add(71*time.Second), []committeeCreateCandidate{candidate}
-			err := createOrRecoverCommittee(t.Context(), "committee-uid", "project-sfid", recoveryTestPayload())
+			err := createOrRecoverCommittee(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", recoveryTestPayload())
 			if !errors.Is(err, errCommitteeCreateManual) {
 				t.Fatalf("unsafe candidate = %v, want manual reconciliation", err)
 			}
-			if _, err := h.store.Get(t.Context(), "committee.uid.committee-uid"); !errors.Is(err, ErrKeyNotFound) {
+			if _, err := h.store.Get(t.Context(), "committee.uid.00000000-0000-4000-8000-0000000000c1"); !errors.Is(err, ErrKeyNotFound) {
 				t.Fatal("unsafe candidate acquired a mapping")
 			}
 			if len(h.recordedRequests()) != 1 {
@@ -152,7 +152,7 @@ func TestCommitteeCreateRecoveryPreflightAndMissingCandidate(t *testing.T) {
 					return committeeCreateState{}, errors.New("synthetic database unavailable")
 				}
 			}
-			err := createOrRecoverCommittee(t.Context(), "committee-uid", "project-sfid", payload)
+			err := createOrRecoverCommittee(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", payload)
 			if err == nil {
 				t.Fatal("preflight/ambiguous response unexpectedly succeeded")
 			}
@@ -174,7 +174,7 @@ func TestCommitteeCreateRecoveryPreflightAndMissingCandidate(t *testing.T) {
 			case "v2 deleted":
 				checkCommitteeCreateV2 = func(context.Context, string, string, string, string) error { return errCommitteeCreateManual }
 			}
-			err = createOrRecoverCommittee(t.Context(), "committee-uid", "project-sfid", payload)
+			err = createOrRecoverCommittee(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", payload)
 			want := errCommitteeCreateManual
 			if test == "missing" {
 				want = errCommitteeCreatePending
@@ -200,20 +200,20 @@ func (s *failingCommitteeClaimStore) Create(ctx context.Context, key string, val
 }
 
 func TestCommitteeCreateRecoveryPartialMappings(t *testing.T) {
-	for _, key := range []string{"committee.sfid.committee-sfid", "committee.uid.committee-uid"} {
+	for _, key := range []string{"committee.sfid.a0a000000000002AAA", "committee.uid.00000000-0000-4000-8000-0000000000c1"} {
 		t.Run(key, func(t *testing.T) {
-			h := setupSyncTest(t, 201, `{"ID":"committee-sfid"}`)
+			h := setupSyncTest(t, 201, `{"ID":"a0a000000000002AAA"}`)
 			state := recoveryTestState(t)
 			mappingStore = &failingCommitteeClaimStore{MappingStore: h.store, key: key}
-			if err := createOrRecoverCommittee(t.Context(), "committee-uid", "project-sfid", recoveryTestPayload()); err == nil {
+			if err := createOrRecoverCommittee(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", recoveryTestPayload()); err == nil {
 				t.Fatal("expected partial mapping write failure")
 			}
 			state.Candidates = []committeeCreateCandidate{recoveryTestCandidate(state.Now)}
-			if err := createOrRecoverCommittee(t.Context(), "committee-uid", "project-sfid", recoveryTestPayload()); err != nil {
+			if err := createOrRecoverCommittee(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", recoveryTestPayload()); err != nil {
 				t.Fatal(err)
 			}
-			h.assertMapping(t, "committee.sfid.committee-sfid", "committee-uid")
-			h.assertMapping(t, "committee.uid.committee-uid", "project-sfid:committee-sfid")
+			h.assertMapping(t, "committee.sfid.a0a000000000002AAA", "00000000-0000-4000-8000-0000000000c1")
+			h.assertMapping(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
 			if len(h.recordedRequests()) != 1 {
 				t.Fatal("mapping recovery repeated POST")
 			}
@@ -223,15 +223,15 @@ func TestCommitteeCreateRecoveryPartialMappings(t *testing.T) {
 
 func TestCommitteeCreateMappingOwnership(t *testing.T) {
 	for _, tc := range []struct{ key, value string }{
-		{"committee.sfid.committee-sfid", "another-uid"},
-		{"committee.sfid.committee-sfid", tombstoneMarker},
-		{"committee.uid.committee-uid", "other-project:other-committee"},
-		{"committee.uid.committee-uid", tombstoneMarker},
+		{"committee.sfid.a0a000000000002AAA", "00000000-0000-4000-8000-000000000002"},
+		{"committee.sfid.a0a000000000002AAA", tombstoneMarker},
+		{"committee.uid.00000000-0000-4000-8000-0000000000c1", "other-project:other-committee"},
+		{"committee.uid.00000000-0000-4000-8000-0000000000c1", tombstoneMarker},
 	} {
 		t.Run(tc.key+tc.value, func(t *testing.T) {
 			h := setupSyncTest(t, 201, `{}`)
 			h.seed(t, tc.key, tc.value)
-			if err := completeCommitteeCreateMapping(t.Context(), "committee-uid", "project-sfid", "committee-sfid"); !errors.Is(err, errCommitteeCreateManual) {
+			if err := completeCommitteeCreateMapping(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", "a0a000000000002AAA"); !errors.Is(err, errCommitteeCreateManual) {
 				t.Fatal(err)
 			}
 			h.assertMapping(t, tc.key, tc.value)
@@ -259,7 +259,7 @@ func (r *recoveryGateTransport) RoundTrip(req *http.Request) (*http.Response, er
 }
 
 func TestCommitteeCreateRecoveryConcurrentDelivery(t *testing.T) {
-	h := setupSyncTest(t, 201, `{"ID":"committee-sfid"}`)
+	h := setupSyncTest(t, 201, `{"ID":"a0a000000000002AAA"}`)
 	recoveryTestState(t)
 	release, started := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -269,14 +269,14 @@ func TestCommitteeCreateRecoveryConcurrentDelivery(t *testing.T) {
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		result <- createOrRecoverCommittee(ctx, "committee-uid", "project-sfid", recoveryTestPayload())
+		result <- createOrRecoverCommittee(ctx, "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", recoveryTestPayload())
 	}()
 	select {
 	case <-started:
 	case <-ctx.Done():
 		t.Fatal("first POST did not start")
 	}
-	if err := createOrRecoverCommittee(ctx, "committee-uid", "project-sfid", recoveryTestPayload()); !errors.Is(err, errCommitteeCreatePending) {
+	if err := createOrRecoverCommittee(ctx, "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", recoveryTestPayload()); !errors.Is(err, errCommitteeCreatePending) {
 		t.Fatalf("concurrent delivery = %v", err)
 	}
 	once.Do(func() { close(release) })
@@ -315,18 +315,18 @@ func TestCommitteeCreateRecoveryFingerprintNormalization(t *testing.T) {
 }
 
 func TestCommitteeCreateRecoveryRepairsForwardBehindLoopGuard(t *testing.T) {
-	h := setupSyncTest(t, 201, `{"ID":"committee-sfid"}`)
+	h := setupSyncTest(t, 201, `{"ID":"a0a000000000002AAA"}`)
 	recoveryTestState(t)
-	if err := createOrRecoverCommittee(t.Context(), "committee-uid", "project-sfid", recoveryTestPayload()); err != nil {
+	if err := createOrRecoverCommittee(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", recoveryTestPayload()); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.store.Delete(t.Context(), "committee.sfid.committee-sfid"); err != nil {
+	if err := h.store.Delete(t.Context(), "committee.sfid.a0a000000000002AAA"); err != nil {
 		t.Fatal(err)
 	}
-	if err := syncCommitteeCreateToV1(t.Context(), "committee-uid", "project-sfid", map[string]any{"name": "Synthetic Committee"}); err != nil {
+	if err := syncCommitteeCreateToV1(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", map[string]any{"name": "Synthetic Committee"}); err != nil {
 		t.Fatal(err)
 	}
-	h.assertMapping(t, "committee.sfid.committee-sfid", "committee-uid")
+	h.assertMapping(t, "committee.sfid.a0a000000000002AAA", "00000000-0000-4000-8000-0000000000c1")
 	if len(h.recordedRequests()) != 1 {
 		t.Fatal("partial forward mapping recovery must not repeat POST")
 	}
@@ -363,15 +363,15 @@ func TestCommitteeMemberWaitsForRecordedCreate(t *testing.T) {
 			h := setupSyncTest(t, 201, `{}`)
 			if recorded {
 				attempt := committeeCreateAttempt{
-					Version: 1, OperationID: "11111111-2222-4333-8444-555555555555", ProjectSFID: "project-sfid",
+					Version: 1, OperationID: "11111111-2222-4333-8444-555555555555", ProjectSFID: "a0a000000000001AAA",
 					Fingerprint: committeeCreateHash([]byte("synthetic payload")), CreatorHash: committeeCreateHash([]byte("synthetic creator")), StartedAt: time.Now(),
 				}
 				value, _ := json.Marshal(attempt)
-				h.seed(t, committeeCreateAttemptKey("committee-uid"), string(value))
+				h.seed(t, committeeCreateAttemptKey("00000000-0000-4000-8000-0000000000c1"), string(value))
 			}
 			data, _ := json.Marshal(indexingEvent{
-				ObjectID: "member-uid", ObjectType: "committee_member", Action: "created",
-				Body: json.RawMessage(`{"data":{"committee_uid":"committee-uid"}}`),
+				ObjectID: "00000000-0000-4000-8000-0000000000e1", ObjectType: "committee_member", Action: "created",
+				Body: json.RawMessage(`{"data":{"committee_uid":"00000000-0000-4000-8000-0000000000c1"}}`),
 			})
 			msg := &fakeMsg{subject: "lfx.committee_member.created", data: data}
 			newCommitteeEventsIngestHandler(processCommitteeIndexingEvent, processCommitteeMemberIndexingEvent, processCommitteeSettingsIndexingEvent)(msg)
@@ -404,39 +404,39 @@ func (r canceledCommitteeResponseTransport) RoundTrip(req *http.Request) (*http.
 }
 
 func TestCommitteeCreateRecoveryUsesFreshContext(t *testing.T) {
-	h := setupSyncTest(t, 201, `{"ID":"committee-sfid"}`)
+	h := setupSyncTest(t, 201, `{"ID":"a0a000000000002AAA"}`)
 	state := recoveryTestState(t)
 	start := state.Now
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	v1HTTPClient.Transport = canceledCommitteeResponseTransport{base: v1HTTPClient.Transport, cancel: cancel}
-	if err := createOrRecoverCommittee(ctx, "committee-uid", "project-sfid", recoveryTestPayload()); !errors.Is(err, errCommitteeCreatePending) || ctx.Err() == nil {
+	if err := createOrRecoverCommittee(ctx, "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", recoveryTestPayload()); !errors.Is(err, errCommitteeCreatePending) || ctx.Err() == nil {
 		t.Fatalf("canceled response = %v, context error = %v", err, ctx.Err())
 	}
 	state.Now, state.Candidates = start.Add(71*time.Second), []committeeCreateCandidate{recoveryTestCandidate(start)}
-	if err := createOrRecoverCommittee(t.Context(), "committee-uid", "project-sfid", recoveryTestPayload()); err != nil {
+	if err := createOrRecoverCommittee(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", recoveryTestPayload()); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.recordedRequests()) != 1 {
 		t.Fatal("fresh delivery must reconcile, not POST again")
 	}
-	h.assertMapping(t, "committee.uid.committee-uid", "project-sfid:committee-sfid")
+	h.assertMapping(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
 }
 
 func TestCommitteeCreateRecoveryUsesDualStore(t *testing.T) {
-	h := setupSyncTest(t, 201, `{"ID":"committee-sfid"}`)
+	h := setupSyncTest(t, 201, `{"ID":"a0a000000000002AAA"}`)
 	recoveryTestState(t)
 	shadow := newFakeMappingStore()
 	dual := newDualMappingStore(shadow, h.store, discardLogger())
 	t.Cleanup(func() { _ = dual.Close() })
 	mappingStore = dual
-	if err := createOrRecoverCommittee(t.Context(), "committee-uid", "project-sfid", recoveryTestPayload()); err != nil {
+	if err := createOrRecoverCommittee(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", recoveryTestPayload()); err != nil {
 		t.Fatal(err)
 	}
 	if err := dual.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{committeeCreateAttemptKey("committee-uid"), "committee.sfid.committee-sfid", "committee.uid.committee-uid"} {
+	for _, key := range []string{committeeCreateAttemptKey("00000000-0000-4000-8000-0000000000c1"), "committee.sfid.a0a000000000002AAA", "committee.uid.00000000-0000-4000-8000-0000000000c1"} {
 		kv, kvErr := h.store.Get(t.Context(), key)
 		pg, pgErr := shadow.Get(t.Context(), key)
 		if kvErr != nil || pgErr != nil || string(kv.Value) != string(pg.Value) {
@@ -452,11 +452,11 @@ func TestCommitteeCreateRecoveryInvalidAttemptAndRejectedRequest(t *testing.T) {
 			recoveryTestState(t)
 			switch name {
 			case "corrupt attempt":
-				h.seed(t, committeeCreateAttemptKey("committee-uid"), `{"operation_id":"unknown"}`)
+				h.seed(t, committeeCreateAttemptKey("00000000-0000-4000-8000-0000000000c1"), `{"operation_id":"unknown"}`)
 			case "attempt write fails":
 				h.store.nextCreateErr = errors.New("synthetic attempt storage failure")
 			}
-			err := createOrRecoverCommittee(t.Context(), "committee-uid", "project-sfid", recoveryTestPayload())
+			err := createOrRecoverCommittee(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", recoveryTestPayload())
 			if err == nil {
 				t.Fatal("expected create rejection")
 			}
@@ -479,7 +479,7 @@ func TestCommitteeCreateRecoveryCurrentV2Identity(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := setupSyncTest(t, 201, `{}`)
 			base := &committeeservice.CommitteeBaseWithReadonlyAttributes{
-				UID: ptr("committee-uid"), ProjectUID: ptr("project-uid"), Name: ptr("Synthetic Committee"),
+				UID: ptr("00000000-0000-4000-8000-0000000000c1"), ProjectUID: ptr("00000000-0000-4000-8000-0000000000a1"), Name: ptr("Synthetic Committee"),
 			}
 			originalBase, originalNATS := fetchCommitteeBase, natsConn
 			t.Cleanup(func() { fetchCommitteeBase, natsConn = originalBase, originalNATS })
@@ -489,20 +489,20 @@ func TestCommitteeCreateRecoveryCurrentV2Identity(t *testing.T) {
 				}
 				return base, "revision", nil
 			}
-			h.seed(t, "project.uid.project-uid", "project-sfid")
+			h.seed(t, "project.uid.00000000-0000-4000-8000-0000000000a1", "a0a000000000001AAA")
 			switch name {
 			case "renamed":
 				base.Name = ptr("Different Committee")
 			case "project changed":
-				h.seed(t, "project.uid.project-uid", "other-project-sfid")
+				h.seed(t, "project.uid.00000000-0000-4000-8000-0000000000a1", "other-project-sfid")
 			case "project tombstoned":
-				h.seed(t, "project.uid.project-uid", tombstoneMarker)
+				h.seed(t, "project.uid.00000000-0000-4000-8000-0000000000a1", tombstoneMarker)
 			case "parent changed", "valid parent":
-				base.ParentUID = ptr("parent-uid")
-				h.seed(t, "committee.uid.parent-uid", "project-sfid:parent-sfid")
+				base.ParentUID = ptr("00000000-0000-4000-8000-0000000000c2")
+				h.seed(t, "committee.uid.00000000-0000-4000-8000-0000000000c2", "a0a000000000001AAA:parent-sfid")
 			case "parent wrong project":
-				base.ParentUID = ptr("parent-uid")
-				h.seed(t, "committee.uid.parent-uid", "other-project:parent-sfid")
+				base.ParentUID = ptr("00000000-0000-4000-8000-0000000000c2")
+				h.seed(t, "committee.uid.00000000-0000-4000-8000-0000000000c2", "other-project:parent-sfid")
 			}
 			if name == "valid" || name == "valid parent" || name == "different name owner" || name == "name missing" {
 				nc, err := nats.Connect(startCommitteeEventsTestBroker(t))
@@ -512,10 +512,10 @@ func TestCommitteeCreateRecoveryCurrentV2Identity(t *testing.T) {
 				natsConn = nc
 				t.Cleanup(nc.Close)
 				if _, err := nc.Subscribe("lfx.committee-api.name_to_uid", func(msg *nats.Msg) {
-					owner := "committee-uid"
+					owner := "00000000-0000-4000-8000-0000000000c1"
 					switch name {
 					case "different name owner":
-						owner = "another-uid"
+						owner = "00000000-0000-4000-8000-000000000002"
 					case "name missing":
 						owner = ""
 					}
@@ -529,7 +529,7 @@ func TestCommitteeCreateRecoveryCurrentV2Identity(t *testing.T) {
 			if name == "valid parent" {
 				parent = "parent-sfid"
 			}
-			err := validateCommitteeCreateV2(t.Context(), "committee-uid", "project-sfid", "Synthetic Committee", parent)
+			err := validateCommitteeCreateV2(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", "Synthetic Committee", parent)
 			if name == "valid" || name == "valid parent" {
 				if err != nil {
 					t.Fatal(err)
@@ -542,7 +542,7 @@ func TestCommitteeCreateRecoveryCurrentV2Identity(t *testing.T) {
 }
 
 func TestCommitteeCreateRecoveryV2DeletedDuringPost(t *testing.T) {
-	h := setupSyncTest(t, 201, `{"ID":"committee-sfid"}`)
+	h := setupSyncTest(t, 201, `{"ID":"a0a000000000002AAA"}`)
 	recoveryTestState(t)
 	deleted := false
 	checkCommitteeCreateV2 = func(context.Context, string, string, string, string) error {
@@ -559,7 +559,7 @@ func TestCommitteeCreateRecoveryV2DeletedDuringPost(t *testing.T) {
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
-		result <- createOrRecoverCommittee(ctx, "committee-uid", "project-sfid", recoveryTestPayload())
+		result <- createOrRecoverCommittee(ctx, "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", recoveryTestPayload())
 	}()
 	select {
 	case <-started:
@@ -571,11 +571,11 @@ func TestCommitteeCreateRecoveryV2DeletedDuringPost(t *testing.T) {
 	if err := <-result; !errors.Is(err, errCommitteeCreateManual) {
 		t.Fatalf("deleted native committee = %v", err)
 	}
-	if _, err := h.store.Get(t.Context(), "committee.uid.committee-uid"); !errors.Is(err, ErrKeyNotFound) {
+	if _, err := h.store.Get(t.Context(), "committee.uid.00000000-0000-4000-8000-0000000000c1"); !errors.Is(err, ErrKeyNotFound) {
 		t.Fatal("deleted native committee acquired a mapping")
 	}
-	attempt, _, err := readCommitteeCreateAttempt(t.Context(), "committee-uid")
-	if err != nil || attempt.V1ID != "committee-sfid" {
+	attempt, _, err := readCommitteeCreateAttempt(t.Context(), "00000000-0000-4000-8000-0000000000c1")
+	if err != nil || attempt.V1ID != "a0a000000000002AAA" {
 		t.Fatal("retain the committed v1 result for manual cleanup")
 	}
 }
@@ -585,14 +585,14 @@ func TestCommitteeCreateRecoverySiblingCommitsDuringSnapshot(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	readCommitteeCreateState = func(context.Context, string, string) (committeeCreateState, error) {
 		attempt := committeeCreateAttempt{
-			Version: 1, OperationID: "11111111-2222-4333-8444-555555555555", ProjectSFID: "project-sfid",
+			Version: 1, OperationID: "11111111-2222-4333-8444-555555555555", ProjectSFID: "a0a000000000001AAA",
 			Fingerprint: committeeCreateFingerprint(recoveryTestPayload()), CreatorHash: committeeCreateHash([]byte("synthetic-sync-client@clients")), StartedAt: start,
 		}
 		data, _ := json.Marshal(attempt)
-		h.seed(t, committeeCreateAttemptKey("committee-uid"), string(data))
+		h.seed(t, committeeCreateAttemptKey("00000000-0000-4000-8000-0000000000c1"), string(data))
 		return committeeCreateState{Now: start, Primary: true, NormalizedName: "synthetic committee", Candidates: []committeeCreateCandidate{recoveryTestCandidate(start)}}, nil
 	}
-	err := createOrRecoverCommittee(t.Context(), "committee-uid", "project-sfid", recoveryTestPayload())
+	err := createOrRecoverCommittee(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", recoveryTestPayload())
 	if !errors.Is(err, errCommitteeCreatePending) || len(h.recordedRequests()) != 0 {
 		t.Fatalf("sibling race = %v; must wait without POST or permanent rejection", err)
 	}
@@ -602,8 +602,8 @@ type tombstoningCommitteeClaimStore struct{ MappingStore }
 
 func (s tombstoningCommitteeClaimStore) Create(ctx context.Context, key string, value []byte) (uint64, error) {
 	revision, err := s.MappingStore.Create(ctx, key, value)
-	if err == nil && key == "committee.uid.committee-uid" {
-		_, err = s.Put(ctx, "committee.sfid.committee-sfid", []byte(tombstoneMarker))
+	if err == nil && key == "committee.uid.00000000-0000-4000-8000-0000000000c1" {
+		_, err = s.Put(ctx, "committee.sfid.a0a000000000002AAA", []byte(tombstoneMarker))
 	}
 	return revision, err
 }
@@ -611,9 +611,9 @@ func (s tombstoningCommitteeClaimStore) Create(ctx context.Context, key string, 
 func TestCommitteeCreateRecoveryDeleteRacesWithMappingCompletion(t *testing.T) {
 	h := setupSyncTest(t, 201, `{}`)
 	mappingStore = tombstoningCommitteeClaimStore{MappingStore: h.store}
-	err := completeCommitteeCreateMapping(t.Context(), "committee-uid", "project-sfid", "committee-sfid")
+	err := completeCommitteeCreateMapping(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", "a0a000000000002AAA")
 	if !errors.Is(err, errCommitteeCreateManual) {
 		t.Fatalf("concurrent tombstone = %v; must not report successful completion", err)
 	}
-	h.assertMapping(t, "committee.sfid.committee-sfid", tombstoneMarker)
+	h.assertMapping(t, "committee.sfid.a0a000000000002AAA", tombstoneMarker)
 }

@@ -34,7 +34,7 @@ func lifecycleEvent(t *testing.T, kind, action, uid string, data map[string]any)
 func TestCommitteeCreateParentNormalization(t *testing.T) {
 	for _, name := range []string{"omitted", "empty", "null", "whitespace", "parent"} {
 		t.Run(name, func(t *testing.T) {
-			h := setupSyncTest(t, 201, `{"ID":"committee-sfid"}`)
+			h := setupSyncTest(t, 201, `{"ID":"a0a000000000002AAA"}`)
 			data := map[string]any{"name": "Synthetic Committee"}
 			want := ""
 			switch name {
@@ -45,8 +45,8 @@ func TestCommitteeCreateParentNormalization(t *testing.T) {
 			case "whitespace":
 				data["parent_uid"] = " \t "
 			case "parent":
-				data["parent_uid"], want = "parent-uid", "parent-sfid"
-				h.seed(t, "committee.uid.parent-uid", "project-sfid:parent-sfid")
+				data["parent_uid"], want = "00000000-0000-4000-8000-0000000000c2", "parent-sfid"
+				h.seed(t, "committee.uid.00000000-0000-4000-8000-0000000000c2", "a0a000000000001AAA:parent-sfid")
 			}
 			checkCommitteeCreateV2 = func(_ context.Context, _, _, _, parent string) error {
 				if parent != want {
@@ -54,10 +54,10 @@ func TestCommitteeCreateParentNormalization(t *testing.T) {
 				}
 				return nil
 			}
-			if err := syncCommitteeCreateToV1(t.Context(), "committee-uid", "project-sfid", data); err != nil {
+			if err := syncCommitteeCreateToV1(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", data); err != nil {
 				t.Fatal(err)
 			}
-			attempt, _, err := readCommitteeCreateAttempt(t.Context(), "committee-uid")
+			attempt, _, err := readCommitteeCreateAttempt(t.Context(), "00000000-0000-4000-8000-0000000000c1")
 			if err != nil || attempt.ParentSFID != want {
 				t.Fatalf("attempt = %+v, %v", attempt, err)
 			}
@@ -70,7 +70,7 @@ func TestCommitteeCreateParentNormalization(t *testing.T) {
 				t.Fatalf("POST parent = %q, want %q", got, want)
 			}
 			if name != "omitted" && name != "parent" {
-				parent, err := resolveV2CommitteeParentSFID(t.Context(), "project-sfid", data, false)
+				parent, err := resolveV2CommitteeParentSFID(t.Context(), "a0a000000000001AAA", data, false)
 				if err != nil || parent == nil || *parent != "NONE" {
 					t.Fatalf("PATCH clearing changed: %v, %v", parent, err)
 				}
@@ -90,7 +90,7 @@ func setupMemberLifecycle(t *testing.T) *syncTestHarness {
 	resolveV1UserSFIDByEmailFn = func(context.Context, string) (string, error) { return "", nil }
 	fetchMemberForCreate = func(context.Context, string, string) (*committeeservice.CommitteeMemberFullWithReadonlyAttributes, string, error) {
 		return &committeeservice.CommitteeMemberFullWithReadonlyAttributes{
-			UID: ptr("member-uid"), CommitteeUID: ptr("committee-uid"), Email: ptr("current@example.com"),
+			UID: ptr("00000000-0000-4000-8000-0000000000e1"), CommitteeUID: ptr("00000000-0000-4000-8000-0000000000c1"), Email: ptr("current@example.com"),
 			FirstName: ptr("Current"), LastName: ptr("Member"), JobTitle: ptr("Engineer"), Status: "Active", AppointedBy: "Community",
 			Role: &struct {
 				Name      string
@@ -114,7 +114,7 @@ func setupMemberLifecycle(t *testing.T) *syncTestHarness {
 
 func createLifecycleMember(t *testing.T) error {
 	t.Helper()
-	return syncCommitteeMemberCreateToV1(t.Context(), "member-uid", "committee-uid", "project-sfid", "committee-sfid", map[string]any{
+	return syncCommitteeMemberCreateToV1(t.Context(), "00000000-0000-4000-8000-0000000000e1", "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", "a0a000000000002AAA", map[string]any{
 		"email": "stale@example.com", "first_name": "Stale", "voting": map[string]any{"status": "Observer"},
 	})
 }
@@ -129,8 +129,8 @@ func TestMemberCreateUsesCurrentFields(t *testing.T) {
 		"Status": "Active", "AppointedBy": "Community", "Role": "Chair", "RoleStartDate": "2026-01-01",
 		"VotingStatus": "Voting Rep", "VotingEndDate": "2027-01-01", "OrganizationID": testMemberOrgSFID,
 	}
-	assertSyncRequest(t, h, http.MethodPost, "/project-service/v2/projects/project-sfid/committees/committee-sfid/members", want)
-	entry, _ := h.store.Get(t.Context(), memberCreateResultKey("member-uid"))
+	assertSyncRequest(t, h, http.MethodPost, "/project-service/v2/projects/a0a000000000001AAA/committees/a0a000000000002AAA/members", want)
+	entry, _ := h.store.Get(t.Context(), memberCreateResultKey("00000000-0000-4000-8000-0000000000e1"))
 	if strings.Contains(string(entry.Value), "example.com") || strings.Contains(string(entry.Value), "Engineer") {
 		t.Fatal("member attempt retained profile data")
 	}
@@ -151,7 +151,7 @@ func TestMemberCreateCurrentReadFailures(t *testing.T) {
 				t.Fatalf("create = %v, requests = %+v", err, h.recordedRequests())
 			}
 			if missing {
-				deleted, err := hasCreateDeletion(t.Context(), "committee_member", "member-uid")
+				deleted, err := hasCreateDeletion(t.Context(), "committee_member", "00000000-0000-4000-8000-0000000000e1")
 				if err != nil || !deleted {
 					t.Fatal("NotFound did not retain deletion intent")
 				}
@@ -165,26 +165,26 @@ func TestDelayedMemberCreateAfterDelete(t *testing.T) {
 	// Record an ambiguous parent POST, then let its member create wait.
 	state := recoveryTestState(t)
 	attempt := committeeCreateAttempt{
-		Version: 3, Phase: "dispatched", ScopeKey: committeeScopeKey("project-sfid", state.NormalizedName), OperationID: "11111111-2222-4333-8444-555555555555", ProjectSFID: "project-sfid",
+		Version: 3, Phase: "dispatched", ScopeKey: committeeScopeKey("a0a000000000001AAA", state.NormalizedName), OperationID: "11111111-2222-4333-8444-555555555555", ProjectSFID: "a0a000000000001AAA",
 		Fingerprint: committeeCreateFingerprint(recoveryTestPayload()), CreatorHash: committeeCreateHash([]byte("synthetic-sync-client@clients")), StartedAt: state.Now,
 	}
 	encoded, _ := json.Marshal(attempt)
-	h.seed(t, committeeCreateAttemptKey("committee-uid"), string(encoded))
-	if err := claimCommitteeCreateScope(t.Context(), "committee-uid", &attempt); err != nil {
+	h.seed(t, committeeCreateAttemptKey("00000000-0000-4000-8000-0000000000c1"), string(encoded))
+	if err := claimCommitteeCreateScope(t.Context(), "00000000-0000-4000-8000-0000000000c1", &attempt); err != nil {
 		t.Fatal(err)
 	}
-	data := map[string]any{"committee_uid": "committee-uid", "email": "stale@example.com"}
-	if err := lifecycleEvent(t, "committee_member", "created", "member-uid", data); !errors.Is(err, errCommitteeCreatePending) {
+	data := map[string]any{"committee_uid": "00000000-0000-4000-8000-0000000000c1", "email": "stale@example.com"}
+	if err := lifecycleEvent(t, "committee_member", "created", "00000000-0000-4000-8000-0000000000e1", data); !errors.Is(err, errCommitteeCreatePending) {
 		t.Fatal(err)
 	}
-	if err := lifecycleEvent(t, "committee_member", "deleted", "member-uid", nil); err != nil {
+	if err := lifecycleEvent(t, "committee_member", "deleted", "00000000-0000-4000-8000-0000000000e1", nil); err != nil {
 		t.Fatal(err)
 	}
 	state.Now, state.Candidates = state.Now.Add(71*time.Second), []committeeCreateCandidate{recoveryTestCandidate(attempt.StartedAt)}
-	if err := createOrRecoverCommittee(t.Context(), "committee-uid", "project-sfid", recoveryTestPayload()); err != nil {
+	if err := createOrRecoverCommittee(t.Context(), "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", recoveryTestPayload()); err != nil {
 		t.Fatal(err)
 	}
-	if err := lifecycleEvent(t, "committee_member", "created", "member-uid", data); err != nil {
+	if err := lifecycleEvent(t, "committee_member", "created", "00000000-0000-4000-8000-0000000000e1", data); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.recordedRequests()) != 0 {
@@ -243,13 +243,13 @@ func TestCreateDeletionCompletionWindows(t *testing.T) {
 		for _, window := range []string{"post in flight", "before reverse claim", "after reverse claim"} {
 			t.Run(kind+"/"+window, func(t *testing.T) {
 				var h *syncTestHarness
-				uid, forward := "committee-uid", "committee.sfid.committee-sfid"
+				uid, forward := "00000000-0000-4000-8000-0000000000c1", "committee.sfid.a0a000000000002AAA"
 				if kind == "committee" {
-					h = setupSyncTest(t, 201, `{"ID":"committee-sfid"}`)
+					h = setupSyncTest(t, 201, `{"ID":"a0a000000000002AAA"}`)
 					recoveryTestState(t)
 				} else {
 					h = setupMemberLifecycle(t)
-					uid, forward = "member-uid", "committee_member.sfid.record-sfid"
+					uid, forward = "00000000-0000-4000-8000-0000000000e1", "committee_member.sfid.record-sfid"
 				}
 				v1HTTPClient.Transport = &lifecycleTransport{base: v1HTTPClient.Transport}
 				deleteEvent := func() {
@@ -269,7 +269,7 @@ func TestCreateDeletionCompletionWindows(t *testing.T) {
 				}
 				var err error
 				if kind == "committee" {
-					err = createOrRecoverCommittee(t.Context(), uid, "project-sfid", recoveryTestPayload())
+					err = createOrRecoverCommittee(t.Context(), uid, "a0a000000000001AAA", recoveryTestPayload())
 				} else {
 					err = createLifecycleMember(t)
 				}
@@ -308,7 +308,7 @@ func TestMemberCreateCleanupRetriesFromRecordedResult(t *testing.T) {
 		return readState(ctx, result)
 	}
 	transport.afterPost = func() {
-		if err := recordCreateDeletion(t.Context(), "committee_member", "member-uid"); err != nil {
+		if err := recordCreateDeletion(t.Context(), "committee_member", "00000000-0000-4000-8000-0000000000e1"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -319,7 +319,7 @@ func TestMemberCreateCleanupRetriesFromRecordedResult(t *testing.T) {
 	if err := createLifecycleMember(t); err != nil {
 		t.Fatal(err)
 	}
-	h.assertMapping(t, "committee_member.uid.member-uid", tombstoneMarker)
+	h.assertMapping(t, "committee_member.uid.00000000-0000-4000-8000-0000000000e1", tombstoneMarker)
 	requests := h.recordedRequests()
 	if len(requests) != 2 || requests[0].Method != http.MethodPost || requests[1].Method != http.MethodDelete {
 		t.Fatalf("retry repeated POST: %+v", requests)
@@ -348,7 +348,7 @@ func TestMemberCreateRefreshAfterPost(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				h.assertMapping(t, "committee_member.uid.member-uid", tombstoneMarker)
+				h.assertMapping(t, "committee_member.uid.00000000-0000-4000-8000-0000000000e1", tombstoneMarker)
 			} else {
 				if err == nil {
 					t.Fatal("completion read outage must retry")
@@ -356,7 +356,7 @@ func TestMemberCreateRefreshAfterPost(t *testing.T) {
 				if err := createLifecycleMember(t); err != nil {
 					t.Fatal(err)
 				}
-				h.assertMapping(t, "committee_member.uid.member-uid", "project-sfid:committee-sfid:contact-sfid")
+				h.assertMapping(t, "committee_member.uid.00000000-0000-4000-8000-0000000000e1", "a0a000000000001AAA:a0a000000000002AAA:contact-sfid")
 			}
 			posts := 0
 			for _, request := range h.recordedRequests() {
@@ -380,7 +380,7 @@ func TestMemberCreateConcurrentDelivery(t *testing.T) {
 	defer cancel()
 	finished := make(chan error, 1)
 	go func() {
-		finished <- syncCommitteeMemberCreateToV1(ctx, "member-uid", "committee-uid", "project-sfid", "committee-sfid", nil)
+		finished <- syncCommitteeMemberCreateToV1(ctx, "00000000-0000-4000-8000-0000000000e1", "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", "a0a000000000002AAA", nil)
 	}()
 	select {
 	case <-started:
@@ -405,16 +405,16 @@ func TestRecordedCreateCleanupPreservesConflicts(t *testing.T) {
 	for _, kind := range []string{"committee", "committee_member"} {
 		t.Run(kind, func(t *testing.T) {
 			var h *syncTestHarness
-			uid, forward := "committee-uid", "committee.sfid.committee-sfid"
+			uid, forward := "00000000-0000-4000-8000-0000000000c1", "committee.sfid.a0a000000000002AAA"
 			if kind == "committee" {
-				h = setupSyncTest(t, 201, `{"ID":"committee-sfid"}`)
+				h = setupSyncTest(t, 201, `{"ID":"a0a000000000002AAA"}`)
 				recoveryTestState(t)
-				if err := createOrRecoverCommittee(t.Context(), uid, "project-sfid", recoveryTestPayload()); err != nil {
+				if err := createOrRecoverCommittee(t.Context(), uid, "a0a000000000001AAA", recoveryTestPayload()); err != nil {
 					t.Fatal(err)
 				}
 			} else {
 				h = setupMemberLifecycle(t)
-				uid, forward = "member-uid", "committee_member.sfid.record-sfid"
+				uid, forward = "00000000-0000-4000-8000-0000000000e1", "committee_member.sfid.record-sfid"
 				if err := createLifecycleMember(t); err != nil {
 					t.Fatal(err)
 				}
@@ -442,7 +442,7 @@ func TestMemberCreateAttemptStorageAndAmbiguousOutcome(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				v1HTTPClient.Transport = canceledCommitteeResponseTransport{base: v1HTTPClient.Transport, cancel: cancel}
-				if err := syncCommitteeMemberCreateToV1(ctx, "member-uid", "committee-uid", "project-sfid", "committee-sfid", nil); !errors.Is(err, errCommitteeCreatePending) {
+				if err := syncCommitteeMemberCreateToV1(ctx, "00000000-0000-4000-8000-0000000000e1", "00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA", "a0a000000000002AAA", nil); !errors.Is(err, errCommitteeCreatePending) {
 					t.Fatalf("lost response = %v", err)
 				}
 			}

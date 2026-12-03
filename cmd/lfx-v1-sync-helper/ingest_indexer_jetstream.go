@@ -95,6 +95,16 @@ func newCommitteeEventsIngestHandler(committeeProc, memberProc, settingsProc com
 			if json.Unmarshal(data, &identity) == nil && identity.ObjectID != "" {
 				eventLog = eventLog.With("object_id", identity.ObjectID)
 			}
+			// An invalid key is permanent: the key guard rejected it before any
+			// NATS operation, and a redelivery would fail the same way
+			// (lfx-self-serve-ops#1933).
+			if errors.Is(procErr, ErrInvalidKey) {
+				eventLog.With(errKey, procErr).ErrorContext(ctx, "committee-events message needs an invalid KV key, skipping")
+				if err := msg.Ack(); err != nil {
+					logger.With(errKey, err, "subject", subject).ErrorContext(ctx, "failed to ACK invalid-key event")
+				}
+				return
+			}
 			if errors.Is(procErr, errCommitteeCreateManual) {
 				eventLog.With(errKey, procErr).ErrorContext(ctx, "committee create rejected for manual reconciliation")
 				if err := msg.Ack(); err != nil {

@@ -27,7 +27,7 @@ func stubSettingsBase(t *testing.T, projectUID string, err error) {
 			return nil, "", err
 		}
 		return &committeeservice.CommitteeBaseWithReadonlyAttributes{
-			UID: sptr("committee-uid"), ProjectUID: &projectUID, Name: sptr("Committee"), Category: sptr("Other"),
+			UID: sptr("00000000-0000-4000-8000-0000000000c1"), ProjectUID: &projectUID, Name: sptr("Committee"), Category: sptr("Other"),
 		}, "base-etag", nil
 	}
 	t.Cleanup(func() { fetchCommitteeBase = orig })
@@ -35,16 +35,16 @@ func stubSettingsBase(t *testing.T, projectUID string, err error) {
 
 func settingsWALData(required bool) map[string]any {
 	return map[string]any{
-		"sfid": "committee-sfid", "project_name__c": "project-sfid",
+		"sfid": "a0a000000000002AAA", "project_name__c": "a0a000000000001AAA",
 		"mailing_list__c": "Committee", "type__c": "Other", "business_email_required__c": required,
 	}
 }
 
 func seedSettingsMappings(t *testing.T, h *syncTestHarness) {
 	t.Helper()
-	h.seed(t, "committee.sfid.committee-sfid", "committee-uid")
-	h.seed(t, "committee.uid.committee-uid", "project-sfid:committee-sfid")
-	h.seed(t, "project.sfid.project-sfid", "project-uid")
+	h.seed(t, "committee.sfid.a0a000000000002AAA", "00000000-0000-4000-8000-0000000000c1")
+	h.seed(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
+	h.seed(t, "project.sfid.a0a000000000001AAA", "00000000-0000-4000-8000-0000000000a1")
 }
 
 func TestCommitteeSettingsPermanentAndEligibleMappingMisses(t *testing.T) {
@@ -59,19 +59,19 @@ func TestCommitteeSettingsPermanentAndEligibleMappingMisses(t *testing.T) {
 			{name: "parent tombstoned", projectMapping: tombstoneMarker},
 			{name: "deleted committee", baseErr: wrapCommitteeServiceError("get base", &committeeservice.NotFoundError{Message: "gone"})},
 			{name: "base unavailable", baseErr: &committeeservice.ServiceUnavailableError{Message: "later"}, wantRetry: true},
-			{name: "eligible create race", projectMapping: "project-sfid", wantRetry: true},
+			{name: "eligible create race", projectMapping: "a0a000000000001AAA", wantRetry: true},
 		} {
 			t.Run(action+"/"+tt.name, func(t *testing.T) {
 				h := setupSyncTest(t, 200, `{}`)
-				stubSettingsBase(t, "project-uid", tt.baseErr)
+				stubSettingsBase(t, "00000000-0000-4000-8000-0000000000a1", tt.baseErr)
 				if tt.projectMapping != "" {
-					h.seed(t, "project.uid.project-uid", tt.projectMapping)
+					h.seed(t, "project.uid.00000000-0000-4000-8000-0000000000a1", tt.projectMapping)
 				}
 				msg := dispatchSettings(t, action, map[string]any{"business_email_required": true})
 				if msg.nacked != tt.wantRetry {
 					t.Errorf("NAK = %v, want %v", msg.nacked, tt.wantRetry)
 				}
-				if tt.projectMapping == "project-sfid" && msg.nakDelay != 70*time.Second {
+				if tt.projectMapping == "a0a000000000001AAA" && msg.nakDelay != 70*time.Second {
 					t.Error("eligible mapping race must retain delayed retry")
 				}
 				if len(h.recordedRequests()) != 0 {
@@ -94,27 +94,27 @@ func TestCommitteeCreateMissingSettingsChecksLiveBase(t *testing.T) {
 		{name: "base unavailable", baseErr: &committeeservice.ServiceUnavailableError{Message: "later"}, wantRetry: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			h := setupSyncTest(t, http.StatusCreated, `{"ID":"committee-sfid"}`)
-			h.seed(t, "project.uid.project-uid", "project-sfid")
-			stubSettingsBase(t, "project-uid", tt.baseErr)
+			h := setupSyncTest(t, http.StatusCreated, `{"ID":"a0a000000000002AAA"}`)
+			h.seed(t, "project.uid.00000000-0000-4000-8000-0000000000a1", "a0a000000000001AAA")
+			stubSettingsBase(t, "00000000-0000-4000-8000-0000000000a1", tt.baseErr)
 			// Use the real generated HTTP client and error wrapper for settings 404.
 			setupSettingsClient(t, func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusNotFound)
 				_, _ = w.Write([]byte(`{"message":"settings not found"}`))
 			})
-			_, _, err := fetchCommitteeSettings(t.Context(), "committee-uid")
+			_, _, err := fetchCommitteeSettings(t.Context(), "00000000-0000-4000-8000-0000000000c1")
 			var notFound *committeeservice.NotFoundError
 			if !errors.As(err, &notFound) {
 				t.Fatalf("wrapped settings error must preserve NotFound: %v", err)
 			}
-			c := indexerSyncCase{resource: markerResourceCommittee, uid: "committee-uid", sfid: "committee-sfid"}
-			acked := c.dispatch(t, "created", map[string]any{"project_uid": "project-uid", "name": "Committee", "category": "Other"})
+			c := indexerSyncCase{resource: markerResourceCommittee, uid: "00000000-0000-4000-8000-0000000000c1", sfid: "a0a000000000002AAA"}
+			acked := c.dispatch(t, "created", map[string]any{"project_uid": "00000000-0000-4000-8000-0000000000a1", "name": "Committee", "category": "Other"})
 			if acked == tt.wantRetry {
 				t.Errorf("ACK = %v, wantRetry %v", acked, tt.wantRetry)
 			}
 			if tt.wantCreate {
-				assertSyncRequest(t, h, http.MethodPost, "/project-service/v2/projects/project-sfid/committees", map[string]any{"Name": "Committee", "Category": "Other"})
+				assertSyncRequest(t, h, http.MethodPost, "/project-service/v2/projects/a0a000000000001AAA/committees", map[string]any{"Name": "Committee", "Category": "Other"})
 			} else if len(h.recordedRequests()) != 0 {
 				t.Error("deleted or unverified committee must not be created")
 			}
@@ -134,7 +134,7 @@ func deliverSettingsWAL(t *testing.T, data map[string]any) *settingsWALMessage {
 	if err != nil {
 		t.Fatal(err)
 	}
-	msg := &settingsWALMessage{fakeMsg: fakeMsg{subject: "$KV.v1-objects.platform-collaboration__c.committee-sfid", data: body}}
+	msg := &settingsWALMessage{fakeMsg: fakeMsg{subject: "$KV.v1-objects.platform-collaboration__c.a0a000000000002AAA", data: body}}
 	kvMessageHandler(msg)
 	if msg.ackCalls+msg.nakCalls != 1 {
 		t.Fatal("WAL delivery must ACK or NAK once")
@@ -145,7 +145,7 @@ func deliverSettingsWAL(t *testing.T, data map[string]any) *settingsWALMessage {
 func TestCommitteeSettingsWALRedeliveryUsesCurrentV1(t *testing.T) {
 	h := setupSyncTest(t, 200, `{}`)
 	seedSettingsMappings(t, h)
-	stubSettingsBase(t, "project-uid", nil)
+	stubSettingsBase(t, "00000000-0000-4000-8000-0000000000a1", nil)
 	origKV := v1KV
 	kv := newFakeKV()
 	v1KV = kv
@@ -186,10 +186,10 @@ func TestCommitteeSettingsWALRedeliveryUsesCurrentV1(t *testing.T) {
 	committeeClient.UpdateCommitteeBaseEndpoint = func(_ context.Context, input any) (any, error) {
 		baseName = input.(*committeeservice.UpdateCommitteeBasePayload).Name
 		baseWrites = append(baseWrites, baseName)
-		b, _, _ := fetchCommitteeBase(t.Context(), "committee-uid")
+		b, _, _ := fetchCommitteeBase(t.Context(), "00000000-0000-4000-8000-0000000000c1")
 		return b, nil
 	}
-	key := "platform-collaboration__c.committee-sfid"
+	key := "platform-collaboration__c.a0a000000000002AAA"
 	old := settingsWALData(true)
 	newer := settingsWALData(false)
 	old["mailing_list__c"] = "Rename A"
@@ -232,7 +232,7 @@ func TestCommitteeSettingsLatestV1MissingDeletedAndUnavailable(t *testing.T) {
 		{name: "tombstone", value: tombstoneMarker},
 		{name: "soft-deleted", value: `{"business_email_required__c":true,"_sdc_deleted_at":"2026-01-01T00:00:00Z"}`},
 		{name: "SFDC-deleted", value: `{"business_email_required__c":true,"isdeleted":true}`},
-		{name: "flag absent", value: `{"sfid":"committee-sfid"}`},
+		{name: "flag absent", value: `{"sfid":"a0a000000000002AAA"}`},
 		{name: "malformed record", value: `not-json-or-msgpack`, wantErr: true},
 		{name: "KV unavailable", readErr: errors.New("KV unavailable"), wantErr: true},
 	} {
@@ -243,7 +243,7 @@ func TestCommitteeSettingsLatestV1MissingDeletedAndUnavailable(t *testing.T) {
 			v1KV = kv
 			t.Cleanup(func() { v1KV = origKV })
 			if tt.value != "" {
-				kv.data["platform-collaboration__c.committee-sfid"] = []byte(tt.value)
+				kv.data["platform-collaboration__c.a0a000000000002AAA"] = []byte(tt.value)
 			}
 			if tt.readErr != nil {
 				fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) { return nil, false, tt.readErr }
@@ -252,7 +252,7 @@ func TestCommitteeSettingsLatestV1MissingDeletedAndUnavailable(t *testing.T) {
 				t.Error("no live v1 flag: settings API must not be called")
 				return nil, "", errors.New("unexpected read")
 			}
-			err := updateCommitteeSettingsFromV1(t.Context(), "committee-uid", settingsWALData(true), "test-principal")
+			err := updateCommitteeSettingsFromV1(t.Context(), "00000000-0000-4000-8000-0000000000c1", settingsWALData(true), "test-principal")
 			if (err != nil) != tt.wantErr {
 				t.Errorf("error=%v, wantErr=%v", err, tt.wantErr)
 			}
@@ -290,7 +290,7 @@ func TestCommitteeBaseFailuresRetryBeforeSettings(t *testing.T) {
 		t.Run(failure, func(t *testing.T) {
 			h := setupSyncTest(t, 200, `{}`)
 			seedSettingsMappings(t, h)
-			stubSettingsBase(t, "project-uid", nil)
+			stubSettingsBase(t, "00000000-0000-4000-8000-0000000000a1", nil)
 			data := settingsWALData(true)
 			fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) { return data, true, nil }
 			puts := 0
@@ -324,7 +324,7 @@ func TestCommitteeBaseFailuresRetryBeforeSettings(t *testing.T) {
 					if calls == 1 {
 						return nil, &committeeservice.ConflictError{Message: "concurrent base edit"}
 					}
-					b, _, _ := base(t.Context(), "committee-uid")
+					b, _, _ := base(t.Context(), "00000000-0000-4000-8000-0000000000c1")
 					return b, nil
 				}
 			}
@@ -341,7 +341,7 @@ func TestCommitteeBaseFailuresRetryBeforeSettings(t *testing.T) {
 func TestCommitteeSettingsFailureDoesNotSkipSSONameWriteback(t *testing.T) {
 	h := setupSyncTest(t, 200, `{}`)
 	seedSettingsMappings(t, h)
-	stubSettingsBase(t, "project-uid", nil)
+	stubSettingsBase(t, "00000000-0000-4000-8000-0000000000a1", nil)
 	data := settingsWALData(true)
 	latest := settingsWALData(true)
 	data["lastmodifiedbyid"] = "test-v1-editor"
@@ -382,15 +382,15 @@ func TestCommitteeSettingsFailureDoesNotSkipSSONameWriteback(t *testing.T) {
 	}
 	committeeClient.UpdateCommitteeBaseEndpoint = func(context.Context, any) (any, error) {
 		mutated = true
-		b, _, _ := base(t.Context(), "committee-uid")
+		b, _, _ := base(t.Context(), "00000000-0000-4000-8000-0000000000c1")
 		b.SsoGroupName = sptr("test-project-committee")
 		return b, nil
 	}
 	if !deliverSettingsWAL(t, data).nacked {
 		t.Fatal("settings failure must retry")
 	}
-	assertSyncRequest(t, h, http.MethodPatch, "/project-service/v2/projects/project-sfid/committees/committee-sfid", map[string]any{"SSOGroupName": "test-project-committee"})
-	h.assertMapping(t, "committee.uid.committee-uid", "project-sfid:committee-sfid")
+	assertSyncRequest(t, h, http.MethodPatch, "/project-service/v2/projects/a0a000000000001AAA/committees/a0a000000000002AAA", map[string]any{"SSOGroupName": "test-project-committee"})
+	h.assertMapping(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
 	// The completed SSO-name PATCH is now replicated as a service-authored row.
 	// Retrying the original human-authored WAL event must still finish settings.
 	cfg.Auth0ClientID = "test-client"
@@ -406,7 +406,7 @@ func TestCommitteeSettingsFailureDoesNotSkipSSONameWriteback(t *testing.T) {
 func TestCommitteeWALMissingSettingsDoesNotRetry(t *testing.T) {
 	h := setupSyncTest(t, 200, `{}`)
 	seedSettingsMappings(t, h)
-	stubSettingsBase(t, "project-uid", nil)
+	stubSettingsBase(t, "00000000-0000-4000-8000-0000000000a1", nil)
 	data := settingsWALData(true)
 	fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) { return data, true, nil }
 	setupSettingsClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -428,7 +428,7 @@ func TestCommitteeWALMissingSettingsDoesNotRetry(t *testing.T) {
 func TestCommitteeSettingsPATCHDoesNotSuppressPendingRename(t *testing.T) {
 	h := setupSyncTest(t, 200, `{}`)
 	seedSettingsMappings(t, h)
-	stubSettingsBase(t, "project-uid", nil)
+	stubSettingsBase(t, "00000000-0000-4000-8000-0000000000a1", nil)
 	cfg.Auth0ClientID = "test-client"
 	setupSettingsClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -442,7 +442,7 @@ func TestCommitteeSettingsPATCHDoesNotSuppressPendingRename(t *testing.T) {
 	kv := newFakeKV()
 	v1KV = kv
 	t.Cleanup(func() { v1KV = origKV })
-	key := "platform-collaboration__c.committee-sfid"
+	key := "platform-collaboration__c.a0a000000000002AAA"
 	rename := settingsWALData(true)
 	rename["mailing_list__c"] = "Pending rename"
 	rename["lastmodifiedbyid"] = "test-v1-editor"
@@ -456,7 +456,7 @@ func TestCommitteeSettingsPATCHDoesNotSuppressPendingRename(t *testing.T) {
 	if !dispatchSettings(t, "updated", map[string]any{"business_email_required": false}).acked {
 		t.Fatal("settings PATCH should succeed")
 	}
-	assertSyncRequest(t, h, http.MethodPatch, "/project-service/v2/projects/project-sfid/committees/committee-sfid", map[string]any{"BusinessEmailRequired": false, "MembersCanViewSocialListening": false})
+	assertSyncRequest(t, h, http.MethodPatch, "/project-service/v2/projects/a0a000000000001AAA/committees/a0a000000000002AAA", map[string]any{"BusinessEmailRequired": false, "MembersCanViewSocialListening": false})
 	latest := settingsWALData(false)
 	latest["mailing_list__c"] = "Pending rename"
 	latest["lastmodifiedbyid"] = "test-client@clients"
@@ -480,7 +480,7 @@ func TestCommitteeSettingsPATCHDoesNotSuppressPendingRename(t *testing.T) {
 		}
 		baseName = payload.Name
 		baseWrites++
-		b, _, _ := fetchCommitteeBase(t.Context(), "committee-uid")
+		b, _, _ := fetchCommitteeBase(t.Context(), "00000000-0000-4000-8000-0000000000c1")
 		return b, nil
 	}
 	if !deliverSettingsWAL(t, rename).acked {
@@ -513,7 +513,7 @@ func TestCommitteeSettingsPATCHPreservesV2TechnicalCategory(t *testing.T) {
 	t.Cleanup(func() { fetchCommitteeBase = origBase })
 	fetchCommitteeBase = func(context.Context, string) (*committeeservice.CommitteeBaseWithReadonlyAttributes, string, error) {
 		return &committeeservice.CommitteeBaseWithReadonlyAttributes{
-			UID: sptr("committee-uid"), ProjectUID: sptr("project-uid"),
+			UID: sptr("00000000-0000-4000-8000-0000000000c1"), ProjectUID: sptr("00000000-0000-4000-8000-0000000000a1"),
 			Name: sptr("Old v2 name"), Category: sptr("Technical Advisory Committee"),
 		}, "base-etag", nil
 	}
@@ -522,7 +522,7 @@ func TestCommitteeSettingsPATCHPreservesV2TechnicalCategory(t *testing.T) {
 		got = input.(*committeeservice.UpdateCommitteeBasePayload)
 		return &committeeservice.CommitteeBaseWithReadonlyAttributes{}, nil
 	}
-	if handleCommitteeUpdate(t.Context(), "platform-collaboration__c.committee-sfid", data) {
+	if handleCommitteeUpdate(t.Context(), "platform-collaboration__c.a0a000000000002AAA", data) {
 		t.Fatal("pending human rename should ACK")
 	}
 	if got == nil || got.Name != "Architecture Council" || got.Category != "Technical Advisory Committee" {
@@ -535,7 +535,7 @@ func TestCommitteeBaseRetryRefreshesAbsentAndNullSettingsFlag(t *testing.T) {
 		t.Run(flag, func(t *testing.T) {
 			h := setupSyncTest(t, 200, `{}`)
 			seedSettingsMappings(t, h)
-			stubSettingsBase(t, "project-uid", nil)
+			stubSettingsBase(t, "00000000-0000-4000-8000-0000000000a1", nil)
 			setupSettingsClient(t, func(http.ResponseWriter, *http.Request) { t.Error("no boolean flag: settings API must not be called") })
 			old, newer := settingsWALData(true), settingsWALData(false)
 			old["mailing_list__c"], newer["mailing_list__c"] = "Rename A", "Rename B"
@@ -562,7 +562,7 @@ func TestCommitteeBaseRetryRefreshesAbsentAndNullSettingsFlag(t *testing.T) {
 					return nil, &committeeservice.ServiceUnavailableError{Message: "later"}
 				}
 				baseName = name
-				b, _, _ := fetchCommitteeBase(t.Context(), "committee-uid")
+				b, _, _ := fetchCommitteeBase(t.Context(), "00000000-0000-4000-8000-0000000000c1")
 				return b, nil
 			}
 			if !deliverSettingsWAL(t, old).nacked {

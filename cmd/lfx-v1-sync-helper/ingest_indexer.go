@@ -44,6 +44,10 @@ func processCommitteeIndexingEvent(ctx context.Context, subject string, data []b
 		logger.With(errKey, err, "subject", subject).ErrorContext(ctx, "failed to unmarshal committee indexing event")
 		return nil // permanent: bad payload, retrying won't help
 	}
+	// ids become KV keys; reject malformed ones before any lookup (lfx-self-serve-ops#1933).
+	if rejectIndexingEventIDs(ctx, subject, event, nil) {
+		return nil // permanent
+	}
 
 	logger.With(
 		"subject", subject,
@@ -58,6 +62,9 @@ func processCommitteeIndexingEvent(ctx context.Context, subject string, data []b
 				ErrorContext(ctx, "failed to unmarshal committee event body, skipping")
 			return nil // permanent
 		}
+	}
+	if rejectIndexingEventIDs(ctx, subject, event, body.Data, "project_uid", "parent_uid") {
+		return nil // permanent
 	}
 
 	switch event.Action {
@@ -174,6 +181,10 @@ func processCommitteeMemberIndexingEvent(ctx context.Context, subject string, da
 		logger.With(errKey, err, "subject", subject).ErrorContext(ctx, "failed to unmarshal committee member indexing event")
 		return nil // permanent: bad payload, retrying won't help
 	}
+	// ids become KV keys; reject malformed ones before any lookup (lfx-self-serve-ops#1933).
+	if rejectIndexingEventIDs(ctx, subject, event, nil) {
+		return nil // permanent
+	}
 
 	logger.With(
 		"subject", subject,
@@ -187,6 +198,9 @@ func processCommitteeMemberIndexingEvent(ctx context.Context, subject string, da
 			logger.With(errKey, err, "member_uid", event.ObjectID).
 				WarnContext(ctx, "failed to unmarshal committee member event body, proceeding without body data")
 		}
+	}
+	if rejectIndexingEventIDs(ctx, subject, event, body.Data, "committee_uid") {
+		return nil // permanent
 	}
 
 	switch event.Action {
@@ -1251,6 +1265,10 @@ func projectIndexerEventHandler(msg *nats.Msg) {
 		logger.With(errKey, err, "subject", msg.Subject).ErrorContext(ctx, "failed to unmarshal project indexing event")
 		return
 	}
+	// ids become KV keys; reject malformed ones before any lookup (lfx-self-serve-ops#1933).
+	if rejectIndexingEventIDs(ctx, msg.Subject, event, nil) {
+		return
+	}
 
 	logger.With(
 		"subject", msg.Subject,
@@ -1265,6 +1283,9 @@ func projectIndexerEventHandler(msg *nats.Msg) {
 				ErrorContext(ctx, "failed to unmarshal project event body, skipping")
 			return
 		}
+	}
+	if rejectIndexingEventIDs(ctx, msg.Subject, event, body.Data, "parent_uid", "legal_parent_uid") {
+		return
 	}
 
 	switch event.Action {

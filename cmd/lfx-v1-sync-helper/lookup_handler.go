@@ -16,6 +16,10 @@ import (
 // of interpreting it as an ID. Updated clients recognize this exact error code.
 const lookupTombstonedResponse = "error: mapping_tombstoned"
 
+// lookupInvalidKeyResponse answers a request whose payload is not a well-formed
+// mapping key. The store is never consulted for such a request.
+const lookupInvalidKeyResponse = "error: invalid mapping key"
+
 // Fixed error replies of the meeting-invite e-mail lookup. They are codes, not
 // messages: the text of a Go or database error is never put in a reply.
 const (
@@ -38,6 +42,17 @@ const (
 func lookupHandler(msg *nats.Msg) {
 	ctx := context.Background()
 	mappingKey := string(msg.Data)
+
+	// Reject a malformed or over-long key before it reaches the store: an
+	// attacker-sized key would otherwise become an over-long KV subject
+	// (lfx-self-serve-ops#1933). Log the length only, not the payload.
+	if err := validateMappingKey(mappingKey); err != nil {
+		logger.With(errKey, err, "key_length", len(mappingKey), "subject", msg.Subject).WarnContext(ctx, "rejecting invalid mapping lookup key")
+		if err := msg.Respond([]byte(lookupInvalidKeyResponse)); err != nil {
+			logger.With(errKey, err).ErrorContext(ctx, "failed to respond to lookup request")
+		}
+		return
+	}
 
 	logger.With("mapping_key", mappingKey, "subject", msg.Subject).DebugContext(ctx, "received mapping lookup request")
 

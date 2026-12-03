@@ -99,7 +99,7 @@ func TestCommitteeUpdateClearVsOmit(t *testing.T) {
 		{"v2 mailing list key", map[string]any{"mailing_list": "list@example.invalid"}, map[string]any{"MailingList": "list@example.invalid"}},
 		{"null omitted", map[string]any{"description": nil}, map[string]any{}},
 		{"partial payload does not infer clears", map[string]any{
-			"uid": "committee-test-uid", "project_uid": "project-test-uid",
+			"uid": "00000000-0000-4000-8000-0000000000c3", "project_uid": "00000000-0000-4000-8000-0000000000a2",
 			"name": "Committee", "category": "Other",
 		}, map[string]any{"Name": "Committee", "Category": "Other"}},
 	} {
@@ -135,7 +135,7 @@ func TestCommitteeUpdateClearsFromSerializedSnapshot(t *testing.T) {
 		SSOGroupName     string  `json:"sso_group_name,omitempty"`
 	}
 	base := committeeSnapshot{
-		UID: "committee-test-uid", ProjectUID: "project-test-uid", Name: "Committee", Category: "Other",
+		UID: "00000000-0000-4000-8000-0000000000c3", ProjectUID: "00000000-0000-4000-8000-0000000000a2", Name: "Committee", Category: "Other",
 		CreatedAt: "2026-01-01T00:00:00Z", UpdatedAt: "2026-01-02T00:00:00Z",
 	}
 	for _, tt := range []struct {
@@ -615,8 +615,8 @@ func TestV2CommitteePublicWrittenToV1Create(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := setupSyncTest(t, 201, `{"ID":"committee-sfid"}`)
-			if err := syncCommitteeCreateToV1(t.Context(), "committee-uid", "project-a", tt.data); err != nil {
+			h := setupSyncTest(t, 201, `{"ID":"a0a000000000002AAA"}`)
+			if err := syncCommitteeCreateToV1(t.Context(), "00000000-0000-4000-8000-0000000000c1", "project-a", tt.data); err != nil {
 				t.Fatal(err)
 			}
 			requests := h.recordedRequests()
@@ -664,7 +664,7 @@ func TestV2CommitteePublicWrittenToV1Update(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := setupSyncTest(t, 200, `{}`)
-			if err := syncCommitteeUpdateToV1(t.Context(), "committee-uid", "project-a", "committee-sfid", tt.data); err != nil {
+			if err := syncCommitteeUpdateToV1(t.Context(), "00000000-0000-4000-8000-0000000000c1", "project-a", "a0a000000000002AAA", tt.data); err != nil {
 				t.Fatal(err)
 			}
 			requests := h.recordedRequests()
@@ -693,8 +693,8 @@ func TestV2CommitteeEnableVotingWrittenToV1Create(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			h := setupSyncTest(t, 201, `{"ID":"committee-sfid"}`)
-			if err := syncCommitteeCreateToV1(t.Context(), "committee-uid", "project-a", tt.data); err != nil {
+			h := setupSyncTest(t, 201, `{"ID":"a0a000000000002AAA"}`)
+			if err := syncCommitteeCreateToV1(t.Context(), "00000000-0000-4000-8000-0000000000c1", "project-a", tt.data); err != nil {
 				t.Fatal(err)
 			}
 			requests := h.recordedRequests()
@@ -721,7 +721,7 @@ func TestV2CommitteeEnableVotingWrittenToV1Update(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := setupSyncTest(t, 200, `{}`)
-			if err := syncCommitteeUpdateToV1(t.Context(), "committee-uid", "project-a", "committee-sfid", tt.data); err != nil {
+			if err := syncCommitteeUpdateToV1(t.Context(), "00000000-0000-4000-8000-0000000000c1", "project-a", "a0a000000000002AAA", tt.data); err != nil {
 				t.Fatal(err)
 			}
 			requests := h.recordedRequests()
@@ -737,8 +737,8 @@ func TestV2CommitteeEnableVotingWrittenToV1Update(t *testing.T) {
 
 func TestV2CommitteeSSOGroupEnabledWrittenToV1(t *testing.T) {
 	c := indexerSyncCase{
-		resource: markerResourceCommittee, uid: "committee-uid", sfid: "committee-sfid",
-		path: "/project-service/v2/projects/project-sfid/committees", reverse: "project-sfid:committee-sfid",
+		resource: markerResourceCommittee, uid: "00000000-0000-4000-8000-0000000000c1", sfid: "a0a000000000002AAA",
+		path: "/project-service/v2/projects/a0a000000000001AAA/committees", reverse: "a0a000000000001AAA:a0a000000000002AAA",
 	}
 	for _, action := range []string{"created", "updated"} {
 		t.Run(action, func(t *testing.T) {
@@ -759,12 +759,12 @@ func TestV2CommitteeSSOGroupEnabledWrittenToV1(t *testing.T) {
 					if action == "updated" {
 						status, method, path = 200, "PATCH", c.path+"/"+c.sfid
 					}
-					h := setupSyncTest(t, status, `{"ID":"committee-sfid"}`)
+					h := setupSyncTest(t, status, `{"ID":"a0a000000000002AAA"}`)
 					c.seedParent(t, h)
 					if action == "updated" {
 						h.seed(t, "committee.uid."+c.uid, c.reverse)
 					}
-					data := map[string]any{"name": "Committee", "project_uid": "project-uid"}
+					data := map[string]any{"name": "Committee", "project_uid": "00000000-0000-4000-8000-0000000000a1"}
 					want := map[string]any{"Name": "Committee"}
 					if action == "created" {
 						data["category"] = "Other"
@@ -801,7 +801,7 @@ func TestV2CommitteeChatChannelWrittenToV1Update(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := setupSyncTest(t, 200, `{}`)
-			if err := syncCommitteeUpdateToV1(t.Context(), "committee-uid", "project-a", "committee-sfid", tt.data); err != nil {
+			if err := syncCommitteeUpdateToV1(t.Context(), "00000000-0000-4000-8000-0000000000c1", "project-a", "a0a000000000002AAA", tt.data); err != nil {
 				t.Fatal(err)
 			}
 			requests := h.recordedRequests()

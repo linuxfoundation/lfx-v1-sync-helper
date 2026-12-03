@@ -40,7 +40,7 @@ func (f *fakeV2Committee) install(t *testing.T) {
 	})
 	fetchCommitteeBase = func(_ context.Context, uid string) (*committeeservice.CommitteeBaseWithReadonlyAttributes, string, error) {
 		return &committeeservice.CommitteeBaseWithReadonlyAttributes{
-			UID: &uid, ProjectUID: sptr("project-uid"), Name: sptr("Committee"), Category: sptr("Other"),
+			UID: &uid, ProjectUID: sptr("00000000-0000-4000-8000-0000000000a1"), Name: sptr("Committee"), Category: sptr("Other"),
 			EnableVoting: f.enableVoting, JoinMode: "open", Scope: []string{"scope"},
 		}, fmt.Sprintf("base-%d", f.baseWrites), nil
 	}
@@ -56,7 +56,7 @@ func (f *fakeV2Committee) install(t *testing.T) {
 		if p.IfMatch == nil || *p.IfMatch != fmt.Sprintf("base-%d", f.baseWrites) {
 			t.Errorf("base write If-Match = %v", p.IfMatch)
 		}
-		if p.JoinMode != "open" || len(p.Scope) != 1 || p.Name != "Committee" || p.ProjectUID != "project-uid" {
+		if p.JoinMode != "open" || len(p.Scope) != 1 || p.Name != "Committee" || p.ProjectUID != "00000000-0000-4000-8000-0000000000a1" {
 			t.Errorf("base write must copy the current base: %+v", p)
 		}
 		f.baseWrites++
@@ -114,7 +114,7 @@ func memberObject(t *testing.T, sfid, committee, contact, account string) []byte
 	t.Helper()
 	return mustJSON(t, map[string]any{
 		"sfid": sfid, "collaboration_name__c": committee, "contact_name__c": contact,
-		"account__c": account, "project_name__c": "project-sfid", "contactemail__c": sfid + "@example.org",
+		"account__c": account, "project_name__c": "a0a000000000001AAA", "contactemail__c": sfid + "@example.org",
 	})
 }
 
@@ -367,7 +367,7 @@ func TestClassifyMemberCommittees(t *testing.T) {
 }
 
 func blockedCommittee() *memberCommittee {
-	return &memberCommittee{sfid: "committee-sfid", uid: "committee-uid", projectSFID: "project-sfid", members: []memberRow{
+	return &memberCommittee{sfid: "a0a000000000002AAA", uid: "00000000-0000-4000-8000-0000000000c1", projectSFID: "a0a000000000001AAA", members: []memberRow{
 		{sfid: "m1", key: "platform-community__c.m1", cause: memberCauseOrgMissing},
 		{sfid: "m2", key: "platform-community__c.m2", cause: memberCauseNotBlocked},
 	}}
@@ -401,14 +401,14 @@ func TestProcessMemberCommitteeRelaxesAndRestores(t *testing.T) {
 	if !v2.enableVoting || !v2.businessEmailRequired || v2.baseWrites != 2 || v2.settingsWrites != 2 {
 		t.Errorf("settings not restored: %+v", v2)
 	}
-	hold, _, err := getCommitteeSettingsHold(t.Context(), "committee-uid")
+	hold, _, err := getCommitteeSettingsHold(t.Context(), "00000000-0000-4000-8000-0000000000c1")
 	if err != nil || hold.State != holdStateRestored || hold.RestoredAt == nil || len(hold.RelaxedFields) != 2 ||
 		!hold.OriginalEnableVoting || !hold.OriginalBusinessEmailRequired || hold.OriginalV1EnableVoting == nil || !*hold.OriginalV1EnableVoting {
 		t.Errorf("unexpected hold %+v, err %v", hold, err)
 	}
 	// Each toggle leaves a marker for its echo; the restore rewrote them.
 	for _, resource := range []markerResource{markerResourceCommittee, markerResourceCommitteeSettings} {
-		if _, err := h.store.Get(t.Context(), pendingMarkerKey(markerV1ToV2, markerOpUpdate, resource, "committee-uid")); err != nil {
+		if _, err := h.store.Get(t.Context(), pendingMarkerKey(markerV1ToV2, markerOpUpdate, resource, "00000000-0000-4000-8000-0000000000c1")); err != nil {
 			t.Errorf("missing %s marker: %v", resource, err)
 		}
 	}
@@ -447,7 +447,7 @@ func TestProcessMemberCommitteeRestoresAfterFailure(t *testing.T) {
 	if !v2.enableVoting {
 		t.Error("enable_voting must be restored after a failure")
 	}
-	hold, _, _ := getCommitteeSettingsHold(t.Context(), "committee-uid")
+	hold, _, _ := getCommitteeSettingsHold(t.Context(), "00000000-0000-4000-8000-0000000000c1")
 	if hold == nil || hold.State != holdStateRestored {
 		t.Errorf("hold = %+v", hold)
 	}
@@ -464,7 +464,7 @@ func TestProcessMemberCommitteeRestoreFailureKeepsHold(t *testing.T) {
 	if !errors.Is(err, errCommitteeRestoreFailed) {
 		t.Fatalf("err = %v, want restore failure", err)
 	}
-	hold, _, _ := getCommitteeSettingsHold(t.Context(), "committee-uid")
+	hold, _, _ := getCommitteeSettingsHold(t.Context(), "00000000-0000-4000-8000-0000000000c1")
 	if hold == nil || hold.State != holdStateRelaxed {
 		t.Errorf("an unconfirmed restore must keep the hold active: %+v", hold)
 	}
@@ -504,7 +504,7 @@ func TestProcessMemberCommitteeSettleTimeout(t *testing.T) {
 		return "", nil
 	}
 	lookupCommitteeMemberMappingFn = func(context.Context, string) bool { return false }
-	committee := &memberCommittee{uid: "committee-uid", members: []memberRow{
+	committee := &memberCommittee{uid: "00000000-0000-4000-8000-0000000000c1", members: []memberRow{
 		{sfid: "m1", key: "platform-community__c.m1", cause: memberCauseNotBlocked},
 		{sfid: "m2", key: "platform-community__c.m2", cause: memberCauseNotBlocked},
 	}}
@@ -520,20 +520,20 @@ func TestProcessMemberCommitteeSettleTimeout(t *testing.T) {
 func TestCreateCommitteeSettingsHold(t *testing.T) {
 	h := setupMemberBackfillTest(t)
 	seedSettingsHold(t, h.store, committeeSettingsHold{State: holdStateRelaxed, OriginalEnableVoting: true})
-	if _, err := createCommitteeSettingsHold(t.Context(), &committeeSettingsHold{CommitteeUID: "committee-uid", State: holdStateCaptured}); err == nil {
+	if _, err := createCommitteeSettingsHold(t.Context(), &committeeSettingsHold{CommitteeUID: "00000000-0000-4000-8000-0000000000c1", State: holdStateCaptured}); err == nil {
 		t.Fatal("an unrestored hold must never be overwritten")
 	}
-	hold, _, _ := getCommitteeSettingsHold(t.Context(), "committee-uid")
+	hold, _, _ := getCommitteeSettingsHold(t.Context(), "00000000-0000-4000-8000-0000000000c1")
 	if !hold.OriginalEnableVoting {
 		t.Error("the original hold was changed")
 	}
 
 	restoredAt := time.Now()
 	seedSettingsHold(t, h.store, committeeSettingsHold{State: holdStateRestored, RestoredAt: &restoredAt})
-	if _, err := createCommitteeSettingsHold(t.Context(), &committeeSettingsHold{CommitteeUID: "committee-uid", State: holdStateCaptured}); err != nil {
+	if _, err := createCommitteeSettingsHold(t.Context(), &committeeSettingsHold{CommitteeUID: "00000000-0000-4000-8000-0000000000c1", State: holdStateCaptured}); err != nil {
 		t.Fatalf("a restored hold should be replaced: %v", err)
 	}
-	if hold, _, _ := getCommitteeSettingsHold(t.Context(), "committee-uid"); hold.State != holdStateCaptured {
+	if hold, _, _ := getCommitteeSettingsHold(t.Context(), "00000000-0000-4000-8000-0000000000c1"); hold.State != holdStateCaptured {
 		t.Errorf("hold = %+v", hold)
 	}
 }
@@ -545,7 +545,7 @@ func TestBackfillCommitteeMembersResumesAndVerifies(t *testing.T) {
 	v2.install(t)
 	original := true
 	seedSettingsHold(t, h.store, committeeSettingsHold{
-		CommitteeSFID: "committee-sfid", State: holdStateRelaxed,
+		CommitteeSFID: "a0a000000000002AAA", State: holdStateRelaxed,
 		OriginalEnableVoting: true, OriginalBusinessEmailRequired: true,
 		OriginalV1EnableVoting: &original, OriginalV1BusinessEmailRequired: &original,
 		RelaxedFields: []string{holdFieldEnableVoting, holdFieldBusinessEmailRequired},
@@ -575,7 +575,7 @@ func TestBackfillCommitteeMembersResumesAndVerifies(t *testing.T) {
 		return map[string]any{"enable_voting__c": false, "business_email_required__c": true}, true, nil
 	}
 	res = backfillCommitteeMembersResult{}
-	verifyCommitteeSettingsHolds(t.Context(), []string{"committee-uid"}, &res)
+	verifyCommitteeSettingsHolds(t.Context(), []string{"00000000-0000-4000-8000-0000000000c1"}, &res)
 	if res.verifyMismatches != 1 {
 		t.Errorf("verify mismatches = %d, want 1", res.verifyMismatches)
 	}
@@ -593,14 +593,14 @@ func TestBackfillCommitteeMembersReadsMappingsFromStore(t *testing.T) {
 			t.Errorf("unexpected KV scan %s %s", stream, subject)
 		}
 		return map[string][]byte{
-			committeeMemberObjectSubjectPrefix + "m1": memberObject(t, "m1", "committee-sfid", "k1", ""),
-			committeeMemberObjectSubjectPrefix + "m2": memberObject(t, "m2", "committee-sfid", "k2", ""),
+			committeeMemberObjectSubjectPrefix + "m1": memberObject(t, "m1", "a0a000000000002AAA", "k1", ""),
+			committeeMemberObjectSubjectPrefix + "m2": memberObject(t, "m2", "a0a000000000002AAA", "k2", ""),
 			committeeMemberObjectSubjectPrefix + "m3": memberObject(t, "m3", "dead-sfid", "k3", ""),
 		}, nil
 	}
-	h.seed(t, "committee.sfid.committee-sfid", "committee-uid")
+	h.seed(t, "committee.sfid.a0a000000000002AAA", "00000000-0000-4000-8000-0000000000c1")
 	h.seed(t, "committee.sfid.dead-sfid", tombstoneMarker)
-	h.seed(t, committeeMemberSFIDMappingPrefix+"m2", "committee-uid:member-uid")
+	h.seed(t, committeeMemberSFIDMappingPrefix+"m2", "00000000-0000-4000-8000-0000000000c1:00000000-0000-4000-8000-0000000000e1")
 
 	res, err := backfillCommitteeMembers(t.Context(), backfillCommitteeMembersOptions{dryRun: true, emitRate: 1, settleTimeout: time.Second})
 	if err != nil {
@@ -637,7 +637,7 @@ func TestReEmitCommitteeMemberV1Object(t *testing.T) {
 	v1KV = kv
 	ctx := t.Context()
 	for _, sfid := range []string{"m1", "m2", "m3", "m4", "m5"} {
-		committee := "committee-sfid"
+		committee := "a0a000000000002AAA"
 		if sfid == "m4" {
 			committee = "other-sfid"
 		}
@@ -645,9 +645,9 @@ func TestReEmitCommitteeMemberV1Object(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	h.seed(t, "committee.sfid.committee-sfid", "committee-uid")
+	h.seed(t, "committee.sfid.a0a000000000002AAA", "00000000-0000-4000-8000-0000000000c1")
 	h.seed(t, "committee.sfid.other-sfid", "other-uid")
-	h.seed(t, committeeMemberSFIDMappingPrefix+"m2", "committee-uid:member-uid")
+	h.seed(t, committeeMemberSFIDMappingPrefix+"m2", "00000000-0000-4000-8000-0000000000c1:00000000-0000-4000-8000-0000000000e1")
 	h.seed(t, committeeMemberSFIDMappingPrefix+"m3", tombstoneMarker)
 
 	for key, want := range map[string]string{
@@ -657,7 +657,7 @@ func TestReEmitCommitteeMemberV1Object(t *testing.T) {
 		"platform-community__c.m4":      "committee_changed",
 		"platform-community__c.missing": "missing",
 	} {
-		got, err := reEmitCommitteeMemberV1Object(ctx, key, "committee-uid")
+		got, err := reEmitCommitteeMemberV1Object(ctx, key, "00000000-0000-4000-8000-0000000000c1")
 		if err != nil || got != want {
 			t.Errorf("%s: reason = %q, err = %v; want %q", key, got, err, want)
 		}
@@ -675,7 +675,7 @@ func TestProcessMemberCommitteeSkipsOrgLookupErrors(t *testing.T) {
 		t.Error("a member whose org lookup failed transiently must not be re-emitted")
 		return "", nil
 	}
-	committee := &memberCommittee{uid: "committee-uid", members: []memberRow{{sfid: "m1", key: "platform-community__c.m1", cause: memberCauseOrgLookupError}}}
+	committee := &memberCommittee{uid: "00000000-0000-4000-8000-0000000000c1", members: []memberRow{{sfid: "m1", key: "platform-community__c.m1", cause: memberCauseOrgLookupError}}}
 	res := backfillCommitteeMembersResult{causes: map[string]int{}}
 	relaxed, err := processMemberCommittee(t.Context(), committee, backfillCommitteeMembersOptions{relaxSettings: true, settleTimeout: time.Second}, rate.NewLimiter(rate.Inf, 1), &res)
 	if err != nil || relaxed || v2.baseWrites != 0 || res.committeesProcessed != 0 {
@@ -704,7 +704,7 @@ func TestProcessMemberCommitteeRestoreTimeout(t *testing.T) {
 	if !errors.Is(err, errCommitteeRestoreFailed) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want a restore failure from the timeout", err)
 	}
-	if hold, _, _ := getCommitteeSettingsHold(t.Context(), "committee-uid"); hold == nil || hold.State != holdStateRelaxed {
+	if hold, _, _ := getCommitteeSettingsHold(t.Context(), "00000000-0000-4000-8000-0000000000c1"); hold == nil || hold.State != holdStateRelaxed {
 		t.Errorf("a timed-out restore must keep the hold active: %+v", hold)
 	}
 }
@@ -717,7 +717,7 @@ func TestBackfillCommitteeMembersResumesCapturedHold(t *testing.T) {
 	v2.install(t)
 	original := true
 	seedSettingsHold(t, h.store, committeeSettingsHold{
-		CommitteeSFID: "committee-sfid", State: holdStateCaptured, OriginalEnableVoting: true,
+		CommitteeSFID: "a0a000000000002AAA", State: holdStateCaptured, OriginalEnableVoting: true,
 		OriginalV1EnableVoting: &original, OriginalV1BusinessEmailRequired: &original, RelaxedFields: []string{holdFieldEnableVoting},
 	})
 	scanSubjectDataFn = func(context.Context, jetstream.JetStream, string, string, time.Duration) (map[string][]byte, error) {
@@ -728,7 +728,7 @@ func TestBackfillCommitteeMembersResumesCapturedHold(t *testing.T) {
 	if err != nil || res.holdsResumed != 1 || v2.baseWrites != 1 || !v2.enableVoting {
 		t.Fatalf("res = %+v, err = %v, v2 = %+v", res, err, v2)
 	}
-	if hold, _, _ := getCommitteeSettingsHold(t.Context(), "committee-uid"); hold.State != holdStateRestored {
+	if hold, _, _ := getCommitteeSettingsHold(t.Context(), "00000000-0000-4000-8000-0000000000c1"); hold.State != holdStateRestored {
 		t.Errorf("hold = %+v", hold)
 	}
 }
@@ -831,12 +831,12 @@ func lockJSON(t *testing.T, lock memberBackfillLock) string {
 }
 
 // memberRunObjects stubs the v1-objects scan with one member that has no org,
-// on a committee mapped to committee-uid.
+// on a committee mapped to 00000000-0000-4000-8000-0000000000c1.
 func memberRunObjects(t *testing.T, h *syncTestHarness) {
 	t.Helper()
-	h.seed(t, "committee.sfid.committee-sfid", "committee-uid")
+	h.seed(t, "committee.sfid.a0a000000000002AAA", "00000000-0000-4000-8000-0000000000c1")
 	scanSubjectDataFn = func(context.Context, jetstream.JetStream, string, string, time.Duration) (map[string][]byte, error) {
-		return map[string][]byte{committeeMemberObjectSubjectPrefix + "m1": memberObject(t, "m1", "committee-sfid", "k1", "")}, nil
+		return map[string][]byte{committeeMemberObjectSubjectPrefix + "m1": memberObject(t, "m1", "a0a000000000002AAA", "k1", "")}, nil
 	}
 }
 
@@ -868,7 +868,7 @@ func TestBackfillCommitteeMembersLostLeaseStillRestores(t *testing.T) {
 	if !v2.enableVoting {
 		t.Error("enable_voting must be restored after the lease is lost")
 	}
-	if hold, _, _ := getCommitteeSettingsHold(t.Context(), "committee-uid"); hold == nil || hold.State != holdStateRestored {
+	if hold, _, _ := getCommitteeSettingsHold(t.Context(), "00000000-0000-4000-8000-0000000000c1"); hold == nil || hold.State != holdStateRestored {
 		t.Errorf("hold = %+v", hold)
 	}
 	if entry, _ := h.store.Get(t.Context(), memberBackfillLockKey); !strings.Contains(string(entry.Value), "other-run") {
@@ -970,7 +970,7 @@ func TestBackfillCommitteeMembersResumeSurvivesCancellation(t *testing.T) {
 		return installed(writeCtx, p)
 	}
 	seedSettingsHold(t, h.store, committeeSettingsHold{
-		CommitteeSFID: "committee-sfid", State: holdStateRelaxed, OriginalEnableVoting: true, RelaxedFields: []string{holdFieldEnableVoting},
+		CommitteeSFID: "a0a000000000002AAA", State: holdStateRelaxed, OriginalEnableVoting: true, RelaxedFields: []string{holdFieldEnableVoting},
 	})
 	reEmitCommitteeMemberV1ObjectFn = func(context.Context, string, string) (string, error) {
 		t.Error("no committee may be started after cancellation")
@@ -1045,7 +1045,7 @@ func TestBackfillCommitteeMembersClassifiesAfterResume(t *testing.T) {
 	v2.install(t)
 	original := true
 	seedSettingsHold(t, h.store, committeeSettingsHold{
-		CommitteeSFID: "committee-sfid", State: holdStateRelaxed, OriginalEnableVoting: true,
+		CommitteeSFID: "a0a000000000002AAA", State: holdStateRelaxed, OriginalEnableVoting: true,
 		OriginalV1EnableVoting: &original, OriginalV1BusinessEmailRequired: &original, RelaxedFields: []string{holdFieldEnableVoting},
 	})
 	emitted := 0
@@ -1077,7 +1077,7 @@ func TestBackfillCommitteeMembersVerifiesResumedHoldBeforeRelaxingAgain(t *testi
 	v2.install(t)
 	original := true
 	seedSettingsHold(t, h.store, committeeSettingsHold{
-		CommitteeSFID: "committee-sfid", State: holdStateRelaxed, OriginalEnableVoting: true,
+		CommitteeSFID: "a0a000000000002AAA", State: holdStateRelaxed, OriginalEnableVoting: true,
 		OriginalV1EnableVoting: &original, OriginalV1BusinessEmailRequired: &original, RelaxedFields: []string{holdFieldEnableVoting},
 	})
 	fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) {
@@ -1092,7 +1092,7 @@ func TestBackfillCommitteeMembersVerifiesResumedHoldBeforeRelaxingAgain(t *testi
 	if res.holdsResumed != 1 || res.committeesRelaxed != 1 || res.verifyMismatches != 1 || res.verified != 2 {
 		t.Errorf("res = %+v", res)
 	}
-	hold, _, _ := getCommitteeSettingsHold(t.Context(), "committee-uid")
+	hold, _, _ := getCommitteeSettingsHold(t.Context(), "00000000-0000-4000-8000-0000000000c1")
 	if hold.OriginalV1EnableVoting == nil || *hold.OriginalV1EnableVoting {
 		t.Errorf("the run should have replaced the hold with the current v1 value: %+v", hold)
 	}
@@ -1127,10 +1127,10 @@ func TestRestoreInvalidatesOutstandingRelaxWrite(t *testing.T) {
 		return apply(p)
 	}
 	seedSettingsHold(t, h.store, committeeSettingsHold{State: holdStateCaptured, OriginalEnableVoting: true, RelaxedFields: []string{holdFieldEnableVoting}})
-	if err := writeCommitteeSetting(t.Context(), "committee-uid", holdFieldEnableVoting, false, false, nil); err == nil {
+	if err := writeCommitteeSetting(t.Context(), "00000000-0000-4000-8000-0000000000c1", holdFieldEnableVoting, false, false, nil); err == nil {
 		t.Fatal("the relax write should have timed out")
 	}
-	if err := restoreCommitteeSettings(t.Context(), "committee-uid", ""); err != nil {
+	if err := restoreCommitteeSettings(t.Context(), "00000000-0000-4000-8000-0000000000c1", ""); err != nil {
 		t.Fatal(err)
 	}
 	if revision != 1 {
@@ -1197,7 +1197,7 @@ func TestMemberMapperRetriesOrgLookupErrorsWhileHeld(t *testing.T) {
 			})
 			v1Data := map[string]any{"account__c": "001000000000001AAA"}
 			_, createErr := mapV1DataToCommitteeMemberCreatePayload(t.Context(), "cmt-uid", v1Data)
-			_, updateErr := mapV1DataToCommitteeMemberUpdatePayload(t.Context(), "cmt-uid", "member-uid", v1Data)
+			_, updateErr := mapV1DataToCommitteeMemberUpdatePayload(t.Context(), "cmt-uid", "00000000-0000-4000-8000-0000000000e1", v1Data)
 			for name, err := range map[string]error{"create": createErr, "update": updateErr} {
 				if isTransientStoreErr(err) != tt.wantRetry {
 					t.Errorf("%s: err = %v, want retry %v", name, err, tt.wantRetry)
@@ -1233,7 +1233,7 @@ func TestProcessMemberCommitteeRestoresOnlyItsOwnHold(t *testing.T) {
 			if _, err := processMemberCommittee(t.Context(), blockedCommittee(), opts, rate.NewLimiter(rate.Inf, 1), &res); err != nil {
 				t.Fatal(err)
 			}
-			hold, _, _ := getCommitteeSettingsHold(t.Context(), "committee-uid")
+			hold, _, _ := getCommitteeSettingsHold(t.Context(), "00000000-0000-4000-8000-0000000000c1")
 			if replaced {
 				if hold.Owner != "run-b" || hold.State != holdStateRelaxed || v2.enableVoting {
 					t.Errorf("a stale run must not restore the newer run's hold: hold = %+v, v2 = %+v", hold, v2)
@@ -1297,14 +1297,14 @@ func TestRestoreStopsWhenHoldReplacedMidRestore(t *testing.T) {
 				RelaxedFields: []string{holdFieldEnableVoting, holdFieldBusinessEmailRequired},
 			})
 			tt.hook(t, h, v2)
-			err := restoreCommitteeSettings(t.Context(), "committee-uid", "run-a")
+			err := restoreCommitteeSettings(t.Context(), "00000000-0000-4000-8000-0000000000c1", "run-a")
 			if !errors.Is(err, errHoldOwnedByAnotherRun) {
 				t.Fatalf("err = %v, want errHoldOwnedByAnotherRun", err)
 			}
 			if v2.enableVoting || v2.businessEmailRequired {
 				t.Errorf("run B's relaxed settings were turned back on: %+v", v2)
 			}
-			hold, _, _ := getCommitteeSettingsHold(t.Context(), "committee-uid")
+			hold, _, _ := getCommitteeSettingsHold(t.Context(), "00000000-0000-4000-8000-0000000000c1")
 			if hold.Owner != "run-b" || hold.State != holdStateRelaxed {
 				t.Errorf("run B's hold must be left alone: %+v", hold)
 			}
@@ -1366,7 +1366,7 @@ func TestRelaxCommitteeSettingAfterStall(t *testing.T) {
 				tt.during(t, h, v)
 				return false, nil // A's stale write now fails its ETag check
 			}
-			err := relaxCommitteeSetting(t.Context(), "committee-uid", holdFieldEnableVoting, true, "run-a")
+			err := relaxCommitteeSetting(t.Context(), "00000000-0000-4000-8000-0000000000c1", holdFieldEnableVoting, true, "run-a")
 			if (err != nil) != tt.wantErr || (err != nil && !errors.Is(err, errHoldNoLongerActive)) {
 				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
 			}
