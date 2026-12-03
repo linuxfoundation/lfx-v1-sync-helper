@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	noopCommitteeUID      = "committee-uid"
+	noopCommitteeUID      = "00000000-0000-4000-8000-0000000000c1" // seedSettingsHold's default committee
 	noopCommitteeProject  = "a0A000000000001AAA"
 	noopCommitteeRecordID = "a0B000000000009AAA"
 )
@@ -452,4 +452,125 @@ func TestSyncCommitteeUpdateToV1NoopMappedValues(t *testing.T) {
 	data["category"] = "Technical Advisory Committee"
 	runNoopCommitteeUpdate(t, data)
 	assertNoopRequests(t, h, false)
+}
+
+// TestSyncCommitteeUpdateToV1PatchesRevertAfterV1Change verifies that a v1
+// change processed after a confirmed v2→v1 PATCH invalidates its hash: after
+// v2→v1 B and v1→v2 C, a v2 rename back to B inside the freshness window is
+// sent, even though its body hashes the same as the confirmed B.
+func TestSyncCommitteeUpdateToV1PatchesRevertAfterV1Change(t *testing.T) {
+	h := setupSyncTest(t, http.StatusOK, `{}`)
+	seedNoopCommitteeRecord(t, h, noopCommitteeRecord()) // v1 at A
+
+	toB := noopCommitteeEventData()
+	toB["name"] = "Committee B"
+	runNoopCommitteeUpdate(t, toB)
+	before, err := h.store.Get(t.Context(), v1CommitteeWriteKey(noopCommitteeUID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tsPart, hash, _ := strings.Cut(string(before.Value), ":")
+	if hash == "" {
+		t.Fatalf("PATCH to B not confirmed: %q", before.Value)
+	}
+
+	// A v1 user renames to C and the v1→v2 handler processes it.
+	record := noopCommitteeRecord()
+	record["mailing_list__c"] = "Committee C"
+	seedNoopCommitteeRecord(t, h, record)
+	if err := invalidateV1CommitteeWriteConfirmation(t.Context(), noopCommitteeUID); err != nil {
+		t.Fatal(err)
+	}
+	after, err := h.store.Get(t.Context(), v1CommitteeWriteKey(noopCommitteeUID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after.Value) != tsPart {
+		t.Fatalf("invalidated record = %q; want the timestamp %q kept without a hash", after.Value, tsPart)
+	}
+
+	runNoopCommitteeUpdate(t, toB) // v2 renames back to B
+	if requests := h.recordedRequests(); len(requests) != 2 {
+		t.Fatalf("requests = %d; want the rename back to B PATCHed", len(requests))
+	}
+}
+
+// TestInvalidateV1WriteConfirmation covers the records invalidation leaves
+// alone and the in-flight confirmation it defeats.
+func TestInvalidateV1WriteConfirmation(t *testing.T) {
+	key := v1CommitteeWriteKey(noopCommitteeUID)
+	stale := strconv.FormatInt(time.Now().Add(-v1CommitteeWriteFreshness-time.Minute).Unix(), 10) + ":hash"
+	for _, value := range []string{stale, "not-a-timestamp:hash"} {
+		t.Run("leaves "+value, func(t *testing.T) {
+			h := setupSyncTest(t, http.StatusOK, `{}`)
+			h.seed(t, key, value)
+			if err := invalidateV1CommitteeWriteConfirmation(t.Context(), noopCommitteeUID); err != nil {
+				t.Fatal(err)
+			}
+			entry, err := h.store.Get(t.Context(), key)
+			if err != nil || string(entry.Value) != value {
+				t.Errorf("record = %q, %v; want %q unchanged", entry.Value, err, value)
+			}
+		})
+	}
+	t.Run("absent record", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		if err := invalidateV1CommitteeWriteConfirmation(t.Context(), noopCommitteeUID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.store.Get(t.Context(), key); !errors.Is(err, ErrKeyNotFound) {
+			t.Errorf("record created for an absent key: %v", err)
+		}
+	})
+	t.Run("in-flight confirmation fails", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		rec, err := recordV1CommitteeWrite(t.Context(), noopCommitteeUID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := invalidateV1CommitteeWriteConfirmation(t.Context(), noopCommitteeUID); err != nil {
+			t.Fatal(err)
+		}
+		confirmV1CommitteeWrite(t.Context(), logger, noopCommitteeUID, rec, "hash")
+		entry, err := h.store.Get(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(entry.Value), ":") {
+			t.Errorf("confirmation landed after invalidation: %q", entry.Value)
+		}
+	})
+	t.Run("revision mismatch once then success", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		ts := strconv.FormatInt(time.Now().Unix(), 10)
+		h.seed(t, key, ts+":hash")
+		h.store.nextUpdateErr = ErrRevisionMismatch
+		if err := invalidateV1CommitteeWriteConfirmation(t.Context(), noopCommitteeUID); err != nil {
+			t.Fatal(err)
+		}
+		entry, err := h.store.Get(t.Context(), key)
+		if err != nil || string(entry.Value) != ts {
+			t.Errorf("record = %q, %v; want %q", entry.Value, err, ts)
+		}
+	})
+	t.Run("revision mismatch exhausted", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		h.seed(t, key, strconv.FormatInt(time.Now().Unix(), 10)+":hash")
+		mappingStore = alwaysMismatchStore{h.store}
+		h.store.updateCalls = 0
+		err := invalidateV1CommitteeWriteConfirmation(t.Context(), noopCommitteeUID)
+		if !errors.Is(err, ErrRevisionMismatch) {
+			t.Errorf("err = %v; want one wrapping ErrRevisionMismatch", err)
+		}
+		if h.store.updateCalls != invalidateV1WriteConfirmationAttempts {
+			t.Errorf("Update calls = %d; want %d", h.store.updateCalls, invalidateV1WriteConfirmationAttempts)
+		}
+	})
+	t.Run("read error", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		h.store.nextGetErr = errors.New("store unavailable")
+		if err := invalidateV1CommitteeWriteConfirmation(t.Context(), noopCommitteeUID); err == nil {
+			t.Error("want an error so the v1 event is redelivered")
+		}
+	})
 }

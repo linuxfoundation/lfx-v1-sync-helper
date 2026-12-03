@@ -208,6 +208,13 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 		// syncing its pending human rename. Only the original message's editor
 		// (checked above) identifies an echo; normal base comparison below
 		// determines whether this original v1 delivery's base work is complete.
+
+		// v1 changed after any v2→v1 PATCH this service confirmed, so that
+		// PATCH's body no longer proves what v1 holds (lfx-self-serve-ops#2154).
+		if err := invalidateV1CommitteeWriteConfirmation(ctx, existingUID); err != nil {
+			logger.With(errKey, err, "sfid", sfid).ErrorContext(ctx, "failed to invalidate confirmed v1 committee write; redelivering")
+			return true
+		}
 	}
 
 	var uid string

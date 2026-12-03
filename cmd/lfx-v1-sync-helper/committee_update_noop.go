@@ -91,8 +91,9 @@ func v1CommitteeRecordMatches(record map[string]any, projectSFID, committeeSFID 
 // v1CommitteeWriteKey is the v1-mappings key recording when this service last
 // sent a v1 base PATCH for a v2 committee. It is the v2_to_v1.update
 // pending-marker key for the committee, which nothing else writes or
-// consumes; it is overwritten by the next PATCH and only read by the no-op
-// check. Stored in the shared mapping store so every replica sees it.
+// consumes; it is overwritten by the next PATCH, stripped of its hash by
+// invalidateV1CommitteeWriteConfirmation, and only read by the no-op check.
+// Stored in the shared mapping store so every replica sees it.
 func v1CommitteeWriteKey(committeeUID string) string {
 	return pendingMarkerKey(markerV2ToV1, markerOpUpdate, markerResourceCommittee, committeeUID)
 }
@@ -114,6 +115,17 @@ func recordV1CommitteeWrite(ctx context.Context, committeeUID string) (v1WriteRe
 // with payloadHash (see confirmV1Write).
 func confirmV1CommitteeWrite(ctx context.Context, log *slog.Logger, committeeUID string, rec v1WriteRecord, payloadHash string) {
 	confirmV1Write(ctx, log, v1CommitteeWriteKey(committeeUID), rec, payloadHash)
+}
+
+// invalidateV1CommitteeWriteConfirmation drops the confirmed payload hash of a
+// recent committee write (see invalidateV1WriteConfirmation). The v1→v2
+// committee handler calls it for every v1-originated change, so after
+// v2→v1 B, v1→v2 C, a v2 rename back to B is not skipped as "already sent".
+func invalidateV1CommitteeWriteConfirmation(ctx context.Context, committeeUID string) error {
+	if err := invalidateV1WriteConfirmation(ctx, v1CommitteeWriteKey(committeeUID), v1CommitteeWriteFreshness); err != nil {
+		return fmt.Errorf("invalidate v1 committee write confirmation for %s: %w", committeeUID, err)
+	}
+	return nil
 }
 
 // recentV1CommitteeWrite reports whether a v1 PATCH for the committee was sent

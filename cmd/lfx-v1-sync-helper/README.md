@@ -388,7 +388,12 @@ same against `platform-community__c` (lfx-self-serve-ops#2100), where
   written, the event is retried instead of PATCHed. For committees, a PATCH that
   succeeds also records a hash of its body, so an identical committee event
   inside the 5 minutes (for example the next member of a bulk import) is still
-  skipped.
+  skipped. Any v1-originated change to the committee drops that hash (keeping the
+  timestamp), so after v2 B, v1 C, a v2 rename back to B is sent. This is
+  conservative: any v1 committee event in the window (including a redelivery or
+  a Meltano re-emit) drops the hash, costing at most one extra PATCH, and v1
+  events interleaved with a bulk import lose the import's skip until the next
+  confirmed PATCH.
 
 #### Committee member role and term dates
 
