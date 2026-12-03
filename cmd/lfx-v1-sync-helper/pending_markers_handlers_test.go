@@ -995,34 +995,62 @@ func TestCommitteeMemberUpdateDispatcher_TombstonedMappingSkipsSync(t *testing.T
 	}
 }
 
+// alwaysMismatchStore fails every Update with ErrRevisionMismatch, as if
+// another writer changed the key between each read and write.
+type alwaysMismatchStore struct{ *fakeMappingStore }
+
+func (s alwaysMismatchStore) Update(ctx context.Context, key string, value []byte, rev uint64) (uint64, error) {
+	_, _ = s.fakeMappingStore.Update(ctx, key, value, ^uint64(0)) // counts the call; never matches
+	return 0, ErrRevisionMismatch
+}
+
 // TestHandleCommitteeUpdate_InvalidatesConfirmedV1Write verifies that a
 // v1-originated committee change drops the confirmed hash of a recent v2→v1
-// PATCH (keeping its timestamp), while the WAL echo of this service's own
-// write leaves it in place (lfx-self-serve-ops#2154).
+// PATCH (keeping its timestamp), and that every path that is not such a
+// change leaves it in place (lfx-self-serve-ops#2154).
 func TestHandleCommitteeUpdate_InvalidatesConfirmedV1Write(t *testing.T) {
 	const (
 		committeeSFID = "c000000000CCC"
 		projectSFID   = "p000000000AAA"
 		uid           = "00000000-0000-4000-8000-0000000000c7"
+		v1User        = "0050M000009AbcDEQ"
 	)
 	tests := []struct {
 		name       string
 		modifiedBy string
-		wantHash   bool
+		mapping    string // committee.sfid value; "" = no mapping (create path)
+		v1Exists   bool
+		mismatch   int  // Update calls failing with ErrRevisionMismatch; -1 = all
+		wantHash   bool // hash left in place
+		wantRetry  bool
+		anyRetry   bool // past invalidation; the stubbed base read decides
 	}{
-		{name: "v1 user change", modifiedBy: "0050M000009AbcDEQ"},
-		{name: "own echo", modifiedBy: "test-client-id@clients", wantHash: true},
+		{name: "v1 user change", modifiedBy: v1User, mapping: uid, v1Exists: true, anyRetry: true},
+		{name: "revision mismatch once then success", modifiedBy: v1User, mapping: uid, v1Exists: true, mismatch: 1, anyRetry: true},
+		{name: "revision mismatch exhausted redelivers", modifiedBy: v1User, mapping: uid, v1Exists: true, mismatch: -1, wantHash: true, wantRetry: true},
+		{name: "own echo", modifiedBy: "test-client-id@clients", mapping: uid, v1Exists: true, wantHash: true},
+		{name: "tombstoned mapping", modifiedBy: v1User, mapping: tombstoneMarker, v1Exists: true, wantHash: true},
+		{name: "record deleted in v1", modifiedBy: v1User, mapping: uid, wantHash: true},
+		{name: "create path", modifiedBy: v1User, v1Exists: true, wantHash: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fake := setupHandlerMarkerTest(t)
 			ctx := context.Background()
-			if _, err := fake.Put(ctx, "committee.sfid."+committeeSFID, []byte(uid)); err != nil {
-				t.Fatal(err)
+			if tt.mapping != "" {
+				if _, err := fake.Put(ctx, "committee.sfid."+committeeSFID, []byte(tt.mapping)); err != nil {
+					t.Fatal(err)
+				}
 			}
 			ts := strconv.FormatInt(time.Now().Unix(), 10)
 			if _, err := fake.Put(ctx, v1CommitteeWriteKey(uid), []byte(ts+":hash")); err != nil {
 				t.Fatal(err)
+			}
+			switch tt.mismatch {
+			case -1:
+				mappingStore = alwaysMismatchStore{fake}
+			case 1:
+				fake.nextUpdateErr = ErrRevisionMismatch
 			}
 			fetchCommitteeBase = func(context.Context, string) (*committeeservice.CommitteeBaseWithReadonlyAttributes, string, error) {
 				return nil, "", errors.New("stop after invalidation")
@@ -1032,11 +1060,18 @@ func TestHandleCommitteeUpdate_InvalidatesConfirmedV1Write(t *testing.T) {
 				"project_name__c": projectSFID, "lastmodifiedbyid": tt.modifiedBy,
 			}
 			fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) {
+				if !tt.v1Exists {
+					return nil, false, nil
+				}
 				return v1Data, true, nil
 			}
 
-			handleCommitteeUpdate(ctx, "platform-collaboration__c."+committeeSFID, v1Data)
+			fake.updateCalls = 0
+			retry := handleCommitteeUpdate(ctx, "platform-collaboration__c."+committeeSFID, v1Data)
 
+			if !tt.anyRetry && retry != tt.wantRetry {
+				t.Errorf("retry = %v; want %v", retry, tt.wantRetry)
+			}
 			entry, err := fake.Get(ctx, v1CommitteeWriteKey(uid))
 			if err != nil {
 				t.Fatal(err)
@@ -1047,6 +1082,9 @@ func TestHandleCommitteeUpdate_InvalidatesConfirmedV1Write(t *testing.T) {
 			}
 			if string(entry.Value) != want {
 				t.Errorf("write record = %q; want %q", entry.Value, want)
+			}
+			if tt.mismatch == -1 && fake.updateCalls != invalidateV1WriteConfirmationAttempts {
+				t.Errorf("Update calls = %d; want %d", fake.updateCalls, invalidateV1WriteConfirmationAttempts)
 			}
 		})
 	}

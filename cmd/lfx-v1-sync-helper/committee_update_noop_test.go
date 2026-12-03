@@ -540,6 +540,32 @@ func TestInvalidateV1WriteConfirmation(t *testing.T) {
 			t.Errorf("confirmation landed after invalidation: %q", entry.Value)
 		}
 	})
+	t.Run("revision mismatch once then success", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		ts := strconv.FormatInt(time.Now().Unix(), 10)
+		h.seed(t, key, ts+":hash")
+		h.store.nextUpdateErr = ErrRevisionMismatch
+		if err := invalidateV1CommitteeWriteConfirmation(t.Context(), noopCommitteeUID); err != nil {
+			t.Fatal(err)
+		}
+		entry, err := h.store.Get(t.Context(), key)
+		if err != nil || string(entry.Value) != ts {
+			t.Errorf("record = %q, %v; want %q", entry.Value, err, ts)
+		}
+	})
+	t.Run("revision mismatch exhausted", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		h.seed(t, key, strconv.FormatInt(time.Now().Unix(), 10)+":hash")
+		mappingStore = alwaysMismatchStore{h.store}
+		h.store.updateCalls = 0
+		err := invalidateV1CommitteeWriteConfirmation(t.Context(), noopCommitteeUID)
+		if !errors.Is(err, ErrRevisionMismatch) {
+			t.Errorf("err = %v; want one wrapping ErrRevisionMismatch", err)
+		}
+		if h.store.updateCalls != invalidateV1WriteConfirmationAttempts {
+			t.Errorf("Update calls = %d; want %d", h.store.updateCalls, invalidateV1WriteConfirmationAttempts)
+		}
+	})
 	t.Run("read error", func(t *testing.T) {
 		h := setupSyncTest(t, http.StatusOK, `{}`)
 		h.store.nextGetErr = errors.New("store unavailable")
