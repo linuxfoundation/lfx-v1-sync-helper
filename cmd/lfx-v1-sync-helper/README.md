@@ -352,6 +352,31 @@ accepts `MembersCanViewSocialListening`, then this service (the create-recovery
 snapshot query reads the new column). An older v1 API that ignores the field is
 harmless; v1 simply keeps NULL/false until it is deployed.
 
+#### Skipping v1 PATCHes that change nothing
+
+Committee-service re-indexes a committee on every member create and delete, so
+`lfx.committee.updated` arrives once per member change, usually with nothing new
+for v1. Before a committee base PATCH, the helper reads the committee's
+`platform-collaboration__c` record from `v1-objects` and skips the PATCH when it
+would leave every column as is (lfx-self-serve-ops#2154). Member updates do the
+same against `platform-community__c` (lfx-self-serve-ops#2100), where
+`appointed_by` `None` equals an empty v1 value, like `role`.
+
+- Each compared field has its own empty-value rule. The table is in `AGENTS.md`
+  ("Committee no-op PATCH skip"). For example, `ChatChannel` and `CommitteeID`
+  `NONE` equal a NULL or empty v1 value, a NULL boolean equals false, and a NULL
+  `join_mode` against a v2 value still PATCHes.
+- Any read problem PATCHes as before: a missing, deleted or undecodable record, a
+  KV error, a record for another project or committee, or a missing column.
+- Each PATCH first records a timestamp under
+  `pending.v2_to_v1.update.committee.<uid>` (or `.committee_member.<uid>`). The
+  check is bypassed for 5 minutes after that, so a quick A→B→A edit is not
+  compared against a replica that still shows A. If the timestamp cannot be
+  written, the event is retried instead of PATCHed. For committees, a PATCH that
+  succeeds also records a hash of its body, so an identical committee event
+  inside the 5 minutes (for example the next member of a bulk import) is still
+  skipped.
+
 #### Committee member role and term dates
 
 Member create and update events (including coordinated bulk adds, which publish
