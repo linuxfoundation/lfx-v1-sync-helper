@@ -82,9 +82,10 @@ type memberDeleteCandidate struct {
 	contactSFID   string
 	email         string
 	lastModified  string
-	// sharedContact reports that another live row on the same committee with
-	// the same contact has a live forward mapping. v1 DELETE matches on the
-	// contact, so it would remove that mapped member too.
+	// sharedContact reports that another live row has the same project,
+	// committee and contact, mapped or not (including another candidate). v1
+	// DELETE matches on exactly those three columns, so it would remove that
+	// row too; such rows need a manual decision.
 	sharedContact bool
 }
 
@@ -155,7 +156,7 @@ func repairCommitteeMemberDeletes(ctx context.Context, opts repairMemberDeletesO
 		}
 		if c.sharedContact {
 			logger.With("record_sfid", recordSFID, "contact_sfid", c.contactSFID, "committee_sfid", c.committeeSFID).
-				ErrorContext(ctx, "repair: another mapped member on this committee has the same contact; v1 DELETE by contact would remove it too, not deleting")
+				ErrorContext(ctx, "repair: another live row on this committee has the same contact; v1 DELETE by contact would remove it too, not deleting")
 			res.skippedSharedContact++
 			continue
 		}
@@ -184,7 +185,6 @@ func findMemberDeleteCandidates(ctx context.Context, res *repairMemberDeletesRes
 
 	type row struct {
 		memberDeleteCandidate
-		forwardLive       bool
 		forwardTombstoned bool
 	}
 	var rows []row
@@ -193,9 +193,10 @@ func findMemberDeleteCandidates(ctx context.Context, res *repairMemberDeletesRes
 		recordSFID := strings.TrimPrefix(subject, repairMemberObjectsSubjectPx)
 		data, err := decodeV1CommitteeRow(raw)
 		if err != nil {
+			// Not an error by itself: a listed record that is undecodable is
+			// not a candidate, which fails the run as skipped_not_candidate.
 			logger.With(errKey, err, "record_sfid", recordSFID).WarnContext(ctx, "repair: v1 committee member record undecodable, skipping")
 			res.undecodable++
-			res.errors++
 			continue
 		}
 		if v1RowIsSoftDeleted(data) {
@@ -213,25 +214,23 @@ func findMemberDeleteCandidates(ctx context.Context, res *repairMemberDeletesRes
 		}}
 		if value, ok := forward[repairMemberForwardPrefix+recordSFID]; ok {
 			r.forwardTombstoned = isTombstonedMapping(value)
-			r.forwardLive = !r.forwardTombstoned
 		}
 		rows = append(rows, r)
 	}
 
-	contactKey := func(c memberDeleteCandidate) string {
-		committee, contact := c.committeeSFID, c.contactSFID
-		if n, err := sfid.Normalize18(committee); err == nil {
-			committee = n
+	norm := func(id string) string {
+		if n, err := sfid.Normalize18(id); err == nil {
+			return n
 		}
-		if n, err := sfid.Normalize18(contact); err == nil {
-			contact = n
-		}
-		return committee + ":" + contact
+		return id
 	}
-	mappedContacts := map[string]bool{}
+	contactKey := func(c memberDeleteCandidate) string {
+		return norm(c.projectSFID) + ":" + norm(c.committeeSFID) + ":" + norm(c.contactSFID)
+	}
+	rowsPerContact := map[string]int{}
 	for _, r := range rows {
-		if r.forwardLive && r.contactSFID != "" {
-			mappedContacts[contactKey(r.memberDeleteCandidate)] = true
+		if r.contactSFID != "" {
+			rowsPerContact[contactKey(r.memberDeleteCandidate)]++
 		}
 	}
 	var candidates []memberDeleteCandidate
@@ -240,7 +239,7 @@ func findMemberDeleteCandidates(ctx context.Context, res *repairMemberDeletesRes
 			continue
 		}
 		c := r.memberDeleteCandidate
-		c.sharedContact = c.contactSFID != "" && mappedContacts[contactKey(c)]
+		c.sharedContact = c.contactSFID != "" && rowsPerContact[contactKey(c)] > 1
 		candidates = append(candidates, c)
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].recordSFID < candidates[j].recordSFID })
@@ -254,15 +253,20 @@ func findMemberDeleteCandidates(ctx context.Context, res *repairMemberDeletesRes
 // is no longer live in v1-objects.
 func repairMemberDelete(ctx context.Context, c memberDeleteCandidate, res *repairMemberDeletesResult) {
 	log := logger.With("record_sfid", c.recordSFID)
-	record, found, err := getV1ObjectData(ctx, v1CommitteeMemberObjectKeyPrefix+c.recordSFID)
+	record, state, err := readV1ObjectState(ctx, v1CommitteeMemberObjectKeyPrefix+c.recordSFID)
 	if err != nil {
 		log.With(errKey, err).ErrorContext(ctx, "repair: failed to re-read v1 committee member record")
 		res.errors++
 		return
 	}
-	if !found {
+	switch state {
+	case v1ObjectDeleted:
 		log.InfoContext(ctx, "repair: v1 committee member record is already deleted")
 		res.alreadyAbsent++
+		return
+	case v1ObjectMissing:
+		log.ErrorContext(ctx, "repair: v1 committee member record disappeared from v1-objects since the scan, not deleting")
+		res.skippedNotCandidate++
 		return
 	}
 	forwardKey := repairMemberForwardPrefix + c.recordSFID

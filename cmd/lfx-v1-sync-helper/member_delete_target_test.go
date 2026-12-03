@@ -70,6 +70,19 @@ func (s *sequencedKV) Get(ctx context.Context, key string) (jetstream.KeyValueEn
 	return s.fakeKV.Get(ctx, key)
 }
 
+// deletedKeyKV reports key as deleted in the bucket (jetstream.ErrKeyDeleted).
+type deletedKeyKV struct {
+	*fakeKV
+	key string
+}
+
+func (d deletedKeyKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
+	if key == d.key {
+		return nil, jetstream.ErrKeyDeleted
+	}
+	return d.fakeKV.Get(ctx, key)
+}
+
 func dispatchMemberDelete(t *testing.T) error {
 	t.Helper()
 	return processCommitteeMemberIndexingEvent(t.Context(), "lfx.committee_member.deleted",
@@ -85,6 +98,8 @@ type memberDeleteCase struct {
 	wantPath string // "" = no HTTP request
 	wantErr  error  // nil = success; errAny = any non-manual error
 	tombed   bool
+	// reverseOnly limits the tombstone assertion to the reverse mapping.
+	reverseOnly bool
 }
 
 var errAny = errors.New("any error")
@@ -142,12 +157,32 @@ func TestCommitteeMemberDeleteResolvesContactSFID(t *testing.T) {
 			tombed: true,
 		},
 		{
-			name: "missing record skips DELETE and tombstones", status: http.StatusNoContent,
+			name: "record missing from v1-objects fails closed", status: http.StatusNoContent,
 			reverse: deleteTestRecord, forward: deleteTestRecord,
 			setup: func(_ *testing.T, h *syncTestHarness) {
 				delete(h.v1.data, v1CommitteeMemberObjectKeyPrefix+deleteTestRecord)
 			},
+			wantErr: errCommitteeCreateManual,
+		},
+		{
+			name: "KV-deleted record skips DELETE and tombstones", status: http.StatusNoContent,
+			reverse: deleteTestRecord, forward: deleteTestRecord,
+			setup: func(_ *testing.T, h *syncTestHarness) {
+				v1KV = deletedKeyKV{fakeKV: h.v1, key: v1CommitteeMemberObjectKeyPrefix + deleteTestRecord}
+			},
 			tombed: true,
+		},
+		{
+			name: "stale companion on another committee falls back to the reverse contact", status: http.StatusNoContent,
+			reverse: deleteTestContact, forward: deleteTestContact,
+			setup: func(t *testing.T, h *syncTestHarness) {
+				h.seed(t, committeeMemberRecordSFIDKey(deleteTestMember), deleteTestRecord)
+				h.v1.data[v1CommitteeMemberObjectKeyPrefix+deleteTestRecord] = deleteTestRecordJSON(t, map[string]any{"collaboration_name__c": "other-committee", "contact_name__c": deleteTestContact2})
+			},
+			wantPath: deleteTestPath + deleteTestContact,
+			// The forward key here is keyed on the contact, so it is only
+			// tombstoned through the companion's record key; check the reverse.
+			tombed: true, reverseOnly: true,
 		},
 		{
 			name: "record on another committee fails closed", status: http.StatusNoContent,
@@ -232,7 +267,9 @@ func TestCommitteeMemberDeleteResolvesContactSFID(t *testing.T) {
 			}
 
 			if tc.tombed {
-				h.assertMapping(t, forwardKey, tombstoneMarker)
+				if !tc.reverseOnly {
+					h.assertMapping(t, forwardKey, tombstoneMarker)
+				}
 				h.assertMapping(t, reverseKey, tombstoneMarker)
 			} else {
 				h.assertMapping(t, forwardKey, deleteTestForward)

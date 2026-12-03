@@ -14,6 +14,10 @@ const (
 	repairRecordMapped  = "22222222-0000-4000-8000-000000000002" // live row, live forward
 	repairRecordShared  = "33333333-0000-4000-8000-000000000003" // tombstoned forward, contact shared with a mapped row
 	repairRecordDeleted = "44444444-0000-4000-8000-000000000004" // soft-deleted row, tombstoned forward
+	repairRecordPair1   = "66666666-0000-4000-8000-000000000006" // tombstoned forward, contact shared with an unmapped row
+	repairRecordPair2   = "77777777-0000-4000-8000-000000000007" // unmapped row, same contact as pair1
+	repairRecordBad     = "88888888-0000-4000-8000-000000000008" // undecodable row
+	repairContactPair   = "003000000000008AAA"
 	repairContactShared = "003000000000009AAA"
 )
 
@@ -28,6 +32,7 @@ func setupRepairTest(t *testing.T, status int) *syncTestHarness {
 		repairMemberForwardPrefix + repairRecordMapped:  "committee-uid:other-member",
 		repairMemberForwardPrefix + repairRecordShared:  tombstoneMarker,
 		repairMemberForwardPrefix + repairRecordDeleted: tombstoneMarker,
+		repairMemberForwardPrefix + repairRecordPair1:   tombstoneMarker,
 	})
 	mappingStore = store
 	h.store = store.fakeMappingStore
@@ -37,6 +42,9 @@ func setupRepairTest(t *testing.T, status int) *syncTestHarness {
 		repairRecordMapped:  deleteTestRecordJSON(t, map[string]any{"sfid": repairRecordMapped, "contact_name__c": repairContactShared}),
 		repairRecordShared:  deleteTestRecordJSON(t, map[string]any{"sfid": repairRecordShared, "contact_name__c": repairContactShared}),
 		repairRecordDeleted: deleteTestRecordJSON(t, map[string]any{"sfid": repairRecordDeleted, "_sdc_deleted_at": "2026-12-01T00:00:00Z"}),
+		repairRecordPair1:   deleteTestRecordJSON(t, map[string]any{"sfid": repairRecordPair1, "contact_name__c": repairContactPair}),
+		repairRecordPair2:   deleteTestRecordJSON(t, map[string]any{"sfid": repairRecordPair2, "contact_name__c": repairContactPair}),
+		repairRecordBad:     []byte("not json or msgpack \xc1"),
 	}
 	scanned := map[string][]byte{}
 	for record, raw := range rows {
@@ -53,8 +61,8 @@ func TestRepairCommitteeMemberDeletesDryRunListsCandidatesOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.scanned != 4 || res.softDeleted != 1 || res.candidates != 2 || res.deleted != 0 || res.failed() {
-		t.Errorf("result = %+v; want scanned 4, soft_deleted 1, candidates 2, nothing deleted", res)
+	if res.scanned != 7 || res.softDeleted != 1 || res.undecodable != 1 || res.candidates != 3 || res.deleted != 0 || res.failed() {
+		t.Errorf("result = %+v; want scanned 7, soft_deleted 1, undecodable 1, candidates 3, nothing deleted, not failed", res)
 	}
 	if len(h.recordedRequests()) != 0 {
 		t.Error("dry run sent an HTTP request")
@@ -74,11 +82,11 @@ func TestRepairCommitteeMemberDeletesFindsCandidates(t *testing.T) {
 		records = append(records, c.recordSFID)
 		shared[c.recordSFID] = c.sharedContact
 	}
-	if want := []string{repairRecordOrphan, repairRecordShared}; !reflect.DeepEqual(records, want) {
+	if want := []string{repairRecordOrphan, repairRecordShared, repairRecordPair1}; !reflect.DeepEqual(records, want) {
 		t.Errorf("candidates = %v, want %v", records, want)
 	}
-	if shared[repairRecordOrphan] || !shared[repairRecordShared] {
-		t.Errorf("shared_contact = %v; want only %s", shared, repairRecordShared)
+	if shared[repairRecordOrphan] || !shared[repairRecordShared] || !shared[repairRecordPair1] {
+		t.Errorf("shared_contact = %v; want %s (mapped sibling) and %s (unmapped sibling) only", shared, repairRecordShared, repairRecordPair1)
 	}
 }
 
@@ -116,7 +124,9 @@ func TestRepairCommitteeMemberDeletesRefusesUnsafeRecords(t *testing.T) {
 		{"mapped record", repairRecordMapped, func(r repairMemberDeletesResult) bool { return r.skippedNotCandidate == 1 }},
 		{"soft-deleted record", repairRecordDeleted, func(r repairMemberDeletesResult) bool { return r.skippedNotCandidate == 1 }},
 		{"unknown record", "55555555-0000-4000-8000-000000000005", func(r repairMemberDeletesResult) bool { return r.skippedNotCandidate == 1 }},
-		{"shared contact", repairRecordShared, func(r repairMemberDeletesResult) bool { return r.skippedSharedContact == 1 }},
+		{"shared contact with a mapped row", repairRecordShared, func(r repairMemberDeletesResult) bool { return r.skippedSharedContact == 1 }},
+		{"shared contact with an unmapped row", repairRecordPair1, func(r repairMemberDeletesResult) bool { return r.skippedSharedContact == 1 }},
+		{"undecodable record", repairRecordBad, func(r repairMemberDeletesResult) bool { return r.skippedNotCandidate == 1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := setupRepairTest(t, http.StatusNoContent)

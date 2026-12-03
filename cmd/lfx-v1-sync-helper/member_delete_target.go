@@ -30,7 +30,7 @@ type memberDeleteTarget struct {
 	// and belongs to the mapped project and committee; ContactSFID is its
 	// contact_name__c. A 404 is then re-checked against the record.
 	RecordLive bool
-	// AlreadyAbsent reports that the record is missing or soft-deleted in
+	// AlreadyAbsent reports that the record is explicitly deleted in
 	// v1-objects and no contact SFID is known: the row is gone and there is
 	// nothing to DELETE.
 	AlreadyAbsent bool
@@ -48,10 +48,14 @@ type memberDeleteTarget struct {
 //   - With a record SFID, the v1-objects record is read. A live record must
 //     belong to the mapped project and committee and carry a valid contact
 //     SFID, which is used (it is what v1 matches now, even if the reverse
-//     mapping holds an older contact). A missing or soft-deleted record means
-//     the row is gone: AlreadyAbsent, unless the reverse mapping holds a
-//     contact SFID, which is then DELETEd as before (v1 is authoritative; the
-//     replica may lag).
+//     mapping holds an older contact). When the record does not match and the
+//     reverse mapping holds a contact SFID (e.g. a stale companion), that
+//     contact is used as before.
+//   - A record that is not live, with a contact SFID in the reverse mapping,
+//     DELETEs by that contact as before (v1 is authoritative; the replica may
+//     lag). Without one, only an explicitly deleted record (KV delete,
+//     tombstone, _sdc_deleted_at, isdeleted) is AlreadyAbsent; a key the
+//     replica never held fails closed for manual reconciliation.
 //   - Without a record SFID the reverse mapping's contact SFID is used.
 //
 // The record SFID is never returned as the contact SFID. Store and v1-objects
@@ -76,21 +80,34 @@ func resolveCommitteeMemberDeleteTarget(ctx context.Context, memberUID, projectS
 		return target, nil
 	}
 
-	record, found, err := getV1ObjectData(ctx, v1CommitteeMemberObjectKeyPrefix+target.RecordSFID)
+	record, state, err := readV1ObjectState(ctx, v1CommitteeMemberObjectKeyPrefix+target.RecordSFID)
 	if err != nil {
 		return memberDeleteTarget{}, fmt.Errorf("read v1 committee member record %s: %w", target.RecordSFID, err)
 	}
-	if !found {
-		if contactSFID == "" {
-			target.AlreadyAbsent, target.ContactSource = true, "record_absent"
+	if state != v1ObjectLive {
+		if contactSFID != "" {
+			target.ContactSFID, target.ContactSource = contactSFID, "reverse_mapping"
 			return target, nil
 		}
-		target.ContactSFID, target.ContactSource = contactSFID, "reverse_mapping"
-		return target, nil
+		if state == v1ObjectDeleted {
+			target.AlreadyAbsent, target.ContactSource = true, "record_deleted"
+			return target, nil
+		}
+		// A key the replica never held proves nothing about the v1 row:
+		// tombstoning here would hide a live row again.
+		return memberDeleteTarget{}, fmt.Errorf("%w: v1 committee member record %s is missing from v1-objects and no contact SFID is mapped", errCommitteeCreateManual, target.RecordSFID)
 	}
 
 	recordContact, err := v1MemberRecordDeleteContact(record, projectSFID, committeeSFID)
 	if err != nil {
+		if contactSFID != "" {
+			// The record (e.g. a stale companion) does not address this
+			// membership; the contact-form reverse mapping still does.
+			logger.With(errKey, err, "member_uid", memberUID, "record_sfid", target.RecordSFID, "contact_sfid", contactSFID).
+				WarnContext(ctx, "v1 committee member record does not match the mapping, deleting by the reverse mapping's contact")
+			target.ContactSFID, target.ContactSource = contactSFID, "reverse_mapping"
+			return target, nil
+		}
 		return memberDeleteTarget{}, fmt.Errorf("%w: v1 committee member record %s: %w", errCommitteeCreateManual, target.RecordSFID, err)
 	}
 	if contactSFID != "" && !sfidsEqual(contactSFID, recordContact) {

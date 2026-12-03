@@ -1057,24 +1057,54 @@ func parseWebsiteURL(website string) string {
 // This abstraction should be used for all v1-objects bucket reads to ensure consistent
 // dual-format handling across the codebase.
 func getV1ObjectData(ctx context.Context, key string) (map[string]any, bool, error) {
+	data, state, err := readV1ObjectState(ctx, key)
+	if err != nil {
+		return nil, false, err
+	}
+	if state != v1ObjectLive {
+		return nil, false, nil
+	}
+	return data, true, nil
+}
+
+// v1ObjectState distinguishes why a v1-objects read found no live record.
+type v1ObjectState int
+
+const (
+	// v1ObjectLive is a decoded record that is not deleted.
+	v1ObjectLive v1ObjectState = iota
+	// v1ObjectDeleted is a record the replica explicitly marks deleted: a
+	// KV delete, the tombstone sentinel, a WAL _sdc_deleted_at or isdeleted.
+	v1ObjectDeleted
+	// v1ObjectMissing is a key the bucket has never held (or no longer
+	// holds): no evidence either way about the source row.
+	v1ObjectMissing
+)
+
+// readV1ObjectState is getV1ObjectData with the "not live" cases kept apart,
+// for callers that must only act on explicit evidence that a row was deleted.
+func readV1ObjectState(ctx context.Context, key string) (map[string]any, v1ObjectState, error) {
 	entry, err := v1KV.Get(ctx, key)
 	if err != nil {
-		if err == jetstream.ErrKeyNotFound || err == jetstream.ErrKeyDeleted {
-			return nil, false, nil
+		switch {
+		case errors.Is(err, jetstream.ErrKeyDeleted):
+			return nil, v1ObjectDeleted, nil
+		case errors.Is(err, jetstream.ErrKeyNotFound):
+			return nil, v1ObjectMissing, nil
 		}
-		return nil, false, fmt.Errorf("failed to get data from v1-objects KV bucket: %w", err)
+		return nil, v1ObjectMissing, fmt.Errorf("failed to get data from v1-objects KV bucket: %w", err)
 	}
 
 	// Check if this is a tombstone marker.
 	if isTombstonedMapping(entry.Value()) {
-		return nil, false, nil
+		return nil, v1ObjectDeleted, nil
 	}
 
 	var data map[string]any
 	if err := json.Unmarshal(entry.Value(), &data); err != nil {
 		// Try msgpack if JSON fails.
 		if msgpackErr := msgpack.Unmarshal(entry.Value(), &data); msgpackErr != nil {
-			return nil, false, fmt.Errorf("failed to unmarshal data (json: %w, msgpack: %w)", err, msgpackErr)
+			return nil, v1ObjectMissing, fmt.Errorf("failed to unmarshal data (json: %w, msgpack: %w)", err, msgpackErr)
 		}
 	}
 
@@ -1084,7 +1114,7 @@ func getV1ObjectData(ctx context.Context, key string) (map[string]any, bool, err
 	// check the SFDC-semantic isdeleted flag.
 	if deletedAt, ok := data["_sdc_deleted_at"]; ok {
 		if s, okStr := deletedAt.(string); (okStr && strings.TrimSpace(s) != "") || (!okStr && deletedAt != nil) {
-			return nil, false, nil
+			return nil, v1ObjectDeleted, nil
 		}
 	}
 
@@ -1093,8 +1123,8 @@ func getV1ObjectData(ctx context.Context, key string) (map[string]any, bool, err
 	// salesforce_b2b schema, and perhaps not even there), but we check for
 	// exhaustiveness so the caller never sees a logically deleted record.
 	if isDeleted, ok := data["isdeleted"].(bool); ok && isDeleted {
-		return nil, false, nil
+		return nil, v1ObjectDeleted, nil
 	}
 
-	return data, true, nil
+	return data, v1ObjectLive, nil
 }

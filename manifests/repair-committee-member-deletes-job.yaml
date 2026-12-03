@@ -17,10 +17,11 @@
 #
 # A live run deletes only the record SFIDs passed in --records, by the
 # record's contact SFID, after re-reading the record and the forward mapping.
-# It refuses a record that is not a candidate, has changed, or whose contact
-# has another mapped row on the same committee (v1 DELETE by contact would
-# remove that member too). A 404 counts as already absent only when the
-# record is no longer live. The job exits 1 on any error or refused record.
+# It refuses a record that is not a candidate, has changed, or shares its
+# project, committee and contact with any other live row, mapped or not (v1
+# DELETE by contact would remove that row too). A 404 counts as already absent
+# only when the record is no longer live. The job exits 1 on any error or
+# refused record. Run one instance at a time: there is no lease.
 #
 # One-shot: applied manually via kubectl — NOT managed by ArgoCD.
 #
