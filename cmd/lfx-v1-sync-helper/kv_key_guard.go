@@ -333,9 +333,15 @@ var v1ReferenceFields = map[string][]v1RefField{
 	},
 	"platform-community__c": {
 		{"sfid", refRecordID}, {"project_name__c", refSFID}, {"collaboration_name__c", refRecordID},
-		{"contact_name__c", refSFID}, {"account__c", refSFID},
+		{"contact_name__c", refSFID},
 	},
 }
+
+// account__c (the member's organization) is deliberately absent: it never
+// becomes a KV key (lookupV1Org reads the v1 database), and v1 holds a mix of
+// account id formats that need not match the b2b_org id v2 settles on. A
+// malformed value only fails the org lookup, which leaves the organization
+// empty; it must not drop the member.
 
 // isValidV1Ref reports whether s is exactly an id of the given kind, with no
 // surrounding whitespace.

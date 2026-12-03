@@ -415,7 +415,6 @@ func TestInvalidV1ReferenceField(t *testing.T) {
 		{"platform-community__c", "project_name__c"},
 		{"platform-community__c", "collaboration_name__c"},
 		{"platform-community__c", "contact_name__c"},
-		{"platform-community__c", "account__c"},
 	} {
 		kinds := map[string]v1RefKind{}
 		for _, f := range v1ReferenceFields[tt.prefix] {
@@ -582,6 +581,63 @@ func TestHandleKVPutAcceptsUUIDCommitteeAndMemberRecords(t *testing.T) {
 		handleKVPut(t.Context(), &fakeKVEntry{key: tt.key, value: value})
 		if !store.got(tt.wantGet) {
 			t.Errorf("%s: handler not reached, mapping gets = %v", tt.key, store.gets)
+		}
+	}
+}
+
+// memberOrgIDFormats are the organization id formats a committee member can
+// carry. v2 settles on the 18-char b2b_org id, while a v1 account__c may be a
+// 15- or 18-char "0A1..." / "001..." id or a legacy "lf..." id, so the two
+// sides can differ for the same member.
+var memberOrgIDFormats = []struct{ name, id string }{
+	{"v2 b2b_org id", "0014100001NrJWnAAN"},
+	{"15-char account id", "0014100001NrJWn"},
+	{"0A1 account id", "0A1000000000001AAA"},
+	{"lf 18-char id", "lf0000000000000001"},
+	{"lf legacy id", "lf-account-0001"},
+	{"uuid", "123e4567-e89b-12d3-a456-426614174009"},
+}
+
+// A member's organization id never becomes a KV key, so no format of it may
+// make the key guard drop the member.
+func TestHandleKVPutAcceptsAnyMemberOrgIDFormat(t *testing.T) {
+	const (
+		project   = "a0a000000000001AAA"
+		contact   = "0030000000000AAAAA"
+		committee = "123e4567-e89b-12d3-a456-426614174003"
+		member    = "123e4567-e89b-12d3-a456-426614174005"
+	)
+	for _, tt := range memberOrgIDFormats {
+		t.Run(tt.name, func(t *testing.T) {
+			data := map[string]any{"sfid": member, "project_name__c": project, "collaboration_name__c": committee,
+				"contact_name__c": contact, "account__c": tt.id, "contactemail__c": "member@example.org"}
+			if got := invalidV1ReferenceField("platform-community__c", data); got != "" {
+				t.Fatalf("account__c=%q: record rejected on %q", tt.id, got)
+			}
+			store := setupKeyRecordingStore(t)
+			value, err := json.Marshal(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			handleKVPut(t.Context(), &fakeKVEntry{key: "platform-community__c." + member, value: value})
+			if !store.got("committee.sfid." + committee) {
+				t.Errorf("handler not reached, mapping gets = %v", store.gets)
+			}
+		})
+	}
+}
+
+// The v2 -> v1 member event check covers only the uids that become keys; an
+// organization id in any format, differing from v1's, must not skip it.
+func TestRejectIndexingEventIDsIgnoresMemberOrgID(t *testing.T) {
+	event := indexingEvent{ObjectID: "123e4567-e89b-12d3-a456-426614174005"}
+	for _, tt := range memberOrgIDFormats {
+		data := map[string]any{
+			"committee_uid": "123e4567-e89b-12d3-a456-426614174003",
+			"organization":  map[string]any{"id": tt.id, "name": "Example Org"},
+		}
+		if rejectIndexingEventIDs(t.Context(), "lfx.committee_member.updated", event, data, "committee_uid") {
+			t.Errorf("%s: member event with organization.id %q rejected", tt.name, tt.id)
 		}
 	}
 }
