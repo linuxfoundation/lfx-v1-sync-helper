@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/linuxfoundation/lfx-v1-sync-helper/internal/sfid"
 	"golang.org/x/time/rate"
@@ -80,7 +81,6 @@ type memberDeleteCandidate struct {
 	projectSFID   string
 	committeeSFID string
 	contactSFID   string
-	email         string
 	lastModified  string
 	// sharedContact reports that another live row has the same project,
 	// committee and contact, mapped or not (including another candidate). v1
@@ -130,7 +130,7 @@ func repairCommitteeMemberDeletes(ctx context.Context, opts repairMemberDeletesO
 	}
 	for _, c := range candidates {
 		logger.With("record_sfid", c.recordSFID, "project_sfid", c.projectSFID, "committee_sfid", c.committeeSFID,
-			"contact_sfid", c.contactSFID, "contact_email", c.email, "lastmodifieddate", c.lastModified,
+			"contact_sfid", c.contactSFID, "lastmodifieddate", c.lastModified,
 			"shared_contact", c.sharedContact, "listed", listed[c.recordSFID]).
 			InfoContext(ctx, "repair: live v1 committee member with a tombstoned forward mapping")
 	}
@@ -163,10 +163,18 @@ func repairCommitteeMemberDeletes(ctx context.Context, opts repairMemberDeletesO
 		if err := limiter.Wait(ctx); err != nil {
 			return res, err
 		}
-		repairMemberDelete(ctx, c, &res)
+		itemCtx, cancel := context.WithTimeout(ctx, repairMemberTimeout)
+		repairMemberDelete(itemCtx, c, &res)
+		cancel()
 	}
 	return res, nil
 }
+
+// repairMemberTimeout bounds one record's re-reads, marker writes and DELETE,
+// so a hung upstream call (v1HTTPClient has no client timeout) cannot stall
+// the remaining records or the run's exit status. A var so tests can shorten
+// it.
+var repairMemberTimeout = 2 * time.Minute
 
 // findMemberDeleteCandidates scans v1-objects and the forward mappings.
 func findMemberDeleteCandidates(ctx context.Context, res *repairMemberDeletesResult) ([]memberDeleteCandidate, error) {
@@ -209,7 +217,6 @@ func findMemberDeleteCandidates(ctx context.Context, res *repairMemberDeletesRes
 			projectSFID:   str("project_name__c"),
 			committeeSFID: str("collaboration_name__c"),
 			contactSFID:   str("contact_name__c"),
-			email:         str("contactemail__c"),
 			lastModified:  str("lastmodifieddate"),
 		}}
 		if value, ok := forward[repairMemberForwardPrefix+recordSFID]; ok {
@@ -289,8 +296,12 @@ func repairMemberDelete(ctx context.Context, c memberDeleteCandidate, res *repai
 		res.skippedInvalid++
 		return
 	}
-	if !sfidsEqual(contactSFID, c.contactSFID) || !sfidsEqual(committeeSFID, c.committeeSFID) {
-		log.With("contact_sfid", contactSFID, "scanned_contact_sfid", c.contactSFID).
+	// The shared-contact classification was computed for the scanned
+	// project, committee and contact; a change to any of them invalidates it.
+	if !sfidsEqual(contactSFID, c.contactSFID) || !sfidsEqual(committeeSFID, c.committeeSFID) || !sfidsEqual(projectSFID, c.projectSFID) {
+		log.With("project_sfid", projectSFID, "scanned_project_sfid", c.projectSFID,
+			"committee_sfid", committeeSFID, "scanned_committee_sfid", c.committeeSFID,
+			"contact_sfid", contactSFID, "scanned_contact_sfid", c.contactSFID).
 			ErrorContext(ctx, "repair: v1 committee member record changed since the scan, not deleting")
 		res.skippedNotCandidate++
 		return
@@ -311,6 +322,13 @@ func repairMemberDelete(ctx context.Context, c memberDeleteCandidate, res *repai
 			res.alreadyAbsent++
 			return
 		}
+	}
+	if err != nil && ctx.Err() != nil {
+		// The per-record timeout expired: the DELETE may have been applied.
+		// Keep the marker so its WAL echo is still suppressed.
+		log.With(errKey, err).ErrorContext(ctx, "repair: v1 committee member delete timed out, outcome unknown; check the record in v1")
+		res.errors++
+		return
 	}
 	if err != nil {
 		deletePendingMarker(ctx, markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, c.recordSFID)

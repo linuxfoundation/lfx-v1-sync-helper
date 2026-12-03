@@ -4,9 +4,11 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"reflect"
 	"testing"
+	"time"
 )
 
 const (
@@ -158,6 +160,54 @@ func TestRepairCommitteeMemberDeletes404OnLiveRecordIsAnError(t *testing.T) {
 	}
 	if consumePendingMarker(t.Context(), markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, repairRecordOrphan) {
 		t.Error("failed repair delete left a WAL echo marker")
+	}
+}
+
+func TestRepairCommitteeMemberDeletesRefusesChangedProject(t *testing.T) {
+	h := setupRepairTest(t, http.StatusNoContent)
+	// The row moved to another project after the scan, so the scan-time
+	// shared-contact classification no longer applies.
+	h.v1.data[v1CommitteeMemberObjectKeyPrefix+repairRecordOrphan] = deleteTestRecordJSON(t,
+		map[string]any{"sfid": repairRecordOrphan, "project_name__c": "other-project-sfid"})
+	res, err := repairCommitteeMemberDeletes(t.Context(), repairMemberDeletesOpts{emitRate: 100, records: []string{repairRecordOrphan}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.skippedNotCandidate != 1 || res.deleted != 0 || !res.failed() {
+		t.Errorf("result = %+v; want 1 skipped_not_candidate", res)
+	}
+	if len(h.recordedRequests()) != 0 {
+		t.Error("changed project sent an HTTP request")
+	}
+}
+
+// blockingTransport never answers; it returns when the request context ends.
+type blockingTransport struct{}
+
+func (blockingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
+func TestRepairCommitteeMemberDeletesTimeoutIsPerRecord(t *testing.T) {
+	setupRepairTest(t, http.StatusNoContent)
+	origTimeout := repairMemberTimeout
+	t.Cleanup(func() { repairMemberTimeout = origTimeout })
+	repairMemberTimeout = 20 * time.Millisecond
+	v1HTTPClient = &http.Client{Transport: blockingTransport{}}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	res, err := repairCommitteeMemberDeletes(ctx, repairMemberDeletesOpts{emitRate: 100, records: []string{repairRecordOrphan}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.errors != 1 || res.deleted != 0 || !res.failed() {
+		t.Errorf("result = %+v; want 1 error", res)
+	}
+	// The DELETE outcome is unknown, so the echo marker is kept.
+	if !consumePendingMarker(t.Context(), markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, repairRecordOrphan) {
+		t.Error("timed-out repair delete removed its WAL echo marker")
 	}
 }
 
