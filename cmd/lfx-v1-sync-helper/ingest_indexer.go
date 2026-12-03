@@ -505,6 +505,16 @@ func syncCommitteeUpdateToV1(ctx context.Context, committeeUID, projectSFID, com
 		return err
 	}
 	payload.CommitteeID = parentSFID
+	// Member creates/deletes re-index the committee (total_members), so most
+	// of these events change nothing v1 stores (lfx-self-serve-ops#2154).
+	if v1CommitteePatchIsNoop(ctx, log, committeeUID, projectSFID, committeeSFID, payload) {
+		log.DebugContext(ctx, "v1 committee already matches the update, skipping no-op PATCH")
+		return nil
+	}
+	if err := recordV1CommitteeWrite(ctx, committeeUID); err != nil {
+		log.With(errKey, err).ErrorContext(ctx, "failed to record v1 committee write, retrying instead of sending an untracked PATCH")
+		return err // transient: trigger redeliver
+	}
 	if err := updateV1Committee(ctx, projectSFID, committeeSFID, payload); err != nil {
 		log.With(errKey, err).ErrorContext(ctx, "failed to update committee in v1")
 		return err // transient: trigger redeliver

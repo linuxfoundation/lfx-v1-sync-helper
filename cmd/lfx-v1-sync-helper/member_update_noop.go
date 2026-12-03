@@ -104,8 +104,7 @@ func recordV1CommitteeMemberWrite(ctx context.Context, memberUID string) error {
 	if memberUID == "" {
 		return nil
 	}
-	value := strconv.FormatInt(time.Now().Unix(), 10)
-	if _, err := mappingStore.Put(ctx, v1CommitteeMemberWriteKey(memberUID), []byte(value)); err != nil {
+	if err := recordV1Write(ctx, v1CommitteeMemberWriteKey(memberUID)); err != nil {
 		return fmt.Errorf("record v1 committee member write for %s: %w", memberUID, err)
 	}
 	return nil
@@ -119,21 +118,36 @@ func recentV1CommitteeMemberWrite(ctx context.Context, log *slog.Logger, memberU
 	if memberUID == "" {
 		return false
 	}
-	entry, err := mappingStore.Get(ctx, v1CommitteeMemberWriteKey(memberUID))
+	return recentV1Write(ctx, log, v1CommitteeMemberWriteKey(memberUID), v1MemberWriteFreshness)
+}
+
+// recordV1Write stores the current unix time at key in the shared mapping
+// store. It records a v2→v1 PATCH attempt for a no-op check's replica-lag
+// guard, so it must run before the request.
+func recordV1Write(ctx context.Context, key string) error {
+	value := strconv.FormatInt(time.Now().Unix(), 10)
+	_, err := mappingStore.Put(ctx, key, []byte(value))
+	return err
+}
+
+// recentV1Write reports whether the timestamp at key is within freshness. An
+// unreadable or unparseable record counts as recent (fail closed: PATCH).
+func recentV1Write(ctx context.Context, log *slog.Logger, key string, freshness time.Duration) bool {
+	entry, err := mappingStore.Get(ctx, key)
 	if errors.Is(err, ErrKeyNotFound) {
 		return false
 	}
 	if err != nil {
-		log.With(errKey, err).WarnContext(ctx, "failed to read last v1 committee member write, sending PATCH without no-op check")
+		log.With(errKey, err).WarnContext(ctx, "failed to read last v1 write, sending PATCH without no-op check")
 		return true
 	}
 	ts, err := strconv.ParseInt(strings.TrimSpace(string(entry.Value)), 10, 64)
 	if err != nil {
-		log.With(errKey, err).WarnContext(ctx, "unparseable last v1 committee member write, sending PATCH without no-op check")
+		log.With(errKey, err).WarnContext(ctx, "unparseable last v1 write, sending PATCH without no-op check")
 		return true
 	}
-	if age := time.Since(time.Unix(ts, 0)); age <= v1MemberWriteFreshness {
-		log.With("last_write_age", age.String()).DebugContext(ctx, "recent v1 committee member write may not be replicated yet, sending PATCH without no-op check")
+	if age := time.Since(time.Unix(ts, 0)); age <= freshness {
+		log.With("last_write_age", age.String()).DebugContext(ctx, "recent v1 write may not be replicated yet, sending PATCH without no-op check")
 		return true
 	}
 	return false
@@ -216,7 +230,10 @@ func committeeMemberPatchDiffs(p projectServiceCommitteeMemberUpdate, record map
 	check("RoleStartDate", p.RoleStartDate != nil, date(p.RoleStartDate, "start_date__c"))
 	check("RoleEndDate", p.RoleEndDate != nil, date(p.RoleEndDate, "end_date__c"))
 	check("Status", p.Status != "", str("status__c", p.Status, exact))
-	check("AppointedBy", p.AppointedBy != "", str("appointed_by__c", p.AppointedBy, exact))
+	// v1→v2 maps an empty appointed_by__c to "None" (mapAppointedByToValidValue)
+	// and v2→v1 sends it back, so "None" equals a v1 null or "" like Role. A
+	// non-empty v1 value against "None" is a real change and still PATCHes.
+	check("AppointedBy", p.AppointedBy != "", str("appointed_by__c", p.AppointedBy, noneEqual))
 	check("VotingStatus", p.VotingStatus != "", str("voting_status__c", p.VotingStatus, func(want, got string) bool {
 		return votingStatusesEqual(want, got, votingUnset)
 	}))
@@ -302,7 +319,12 @@ func votingStatusesEqual(want, got string, votingUnset bool) bool {
 }
 
 // rolesEqual treats v1NoRole ("None") and an empty role as the same "no role".
-func rolesEqual(want, got string) bool {
+func rolesEqual(want, got string) bool { return noneEqual(want, got) }
+
+// noneEqual compares two values exactly, except that "None" (v1NoRole,
+// case-insensitive) and "" both mean "no value". Used for Role and
+// AppointedBy, whose v1→v2 mappers turn an empty v1 value into "None".
+func noneEqual(want, got string) bool {
 	norm := func(s string) string {
 		if strings.EqualFold(s, v1NoRole) {
 			return ""
