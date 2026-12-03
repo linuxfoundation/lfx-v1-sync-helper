@@ -61,7 +61,7 @@ func TestMemberCreateReplayReconcilesCurrentFields(t *testing.T) {
 				t.Fatal("expected mapping failure after POST")
 			}
 			edited = true
-			if err := lifecycleEvent(t, "committee_member", "updated", "member-uid", map[string]any{"voting": map[string]any{"status": "Observer"}}); err != nil {
+			if err := lifecycleEvent(t, "committee_member", "updated", "00000000-0000-4000-8000-0000000000e1", map[string]any{"voting": map[string]any{"status": "Observer"}}); err != nil {
 				t.Fatal(err)
 			}
 			if err := createLifecycleMember(t); err != nil {
@@ -88,7 +88,7 @@ func TestMemberCreateReplayReconcilesCurrentFields(t *testing.T) {
 					}
 				}
 			}
-			h.assertMapping(t, "committee_member.uid.member-uid", "project-sfid:committee-sfid:contact-sfid")
+			h.assertMapping(t, "committee_member.uid.00000000-0000-4000-8000-0000000000e1", "a0a000000000001AAA:a0a000000000002AAA:contact-sfid")
 		})
 	}
 }
@@ -154,11 +154,11 @@ func TestMemberReconcilePreservesDeletionAndOwnership(t *testing.T) {
 			v1HTTPClient.Transport = &memberReconcileTransport{base: &lifecycleTransport{base: v1HTTPClient.Transport}, afterPatch: func() {
 				switch change {
 				case "deleted":
-					if err := recordCreateDeletion(t.Context(), "committee_member", "member-uid"); err != nil {
+					if err := recordCreateDeletion(t.Context(), "committee_member", "00000000-0000-4000-8000-0000000000e1"); err != nil {
 						t.Error(err)
 					}
 				case "new owner":
-					h.seed(t, "committee_member.sfid.record-sfid", "committee-uid:another-owner")
+					h.seed(t, "committee_member.sfid.record-sfid", "00000000-0000-4000-8000-0000000000c1:another-owner")
 				case "new edit":
 					edited = true
 				}
@@ -169,12 +169,12 @@ func TestMemberReconcilePreservesDeletionAndOwnership(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				h.assertMapping(t, "committee_member.uid.member-uid", tombstoneMarker)
+				h.assertMapping(t, "committee_member.uid.00000000-0000-4000-8000-0000000000e1", tombstoneMarker)
 			case "new owner":
 				if !errors.Is(err, errCommitteeCreateManual) {
 					t.Fatalf("owner change = %v", err)
 				}
-				h.assertMapping(t, "committee_member.sfid.record-sfid", "committee-uid:another-owner")
+				h.assertMapping(t, "committee_member.sfid.record-sfid", "00000000-0000-4000-8000-0000000000c1:another-owner")
 			case "new edit":
 				if !errors.Is(err, errCommitteeCreatePending) {
 					t.Fatalf("edit during PATCH = %v", err)

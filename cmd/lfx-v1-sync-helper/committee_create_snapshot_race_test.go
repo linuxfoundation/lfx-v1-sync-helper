@@ -18,7 +18,7 @@ type committeeResultWriteFailureStore struct {
 }
 
 func (s *committeeResultWriteFailureStore) Update(ctx context.Context, key string, value []byte, revision uint64) (uint64, error) {
-	if !s.failed && key == committeeCreateAttemptKey("committee-uid") && strings.Contains(string(value), `"v1_id"`) {
+	if !s.failed && key == committeeCreateAttemptKey("00000000-0000-4000-8000-0000000000c1") && strings.Contains(string(value), `"v1_id"`) {
 		s.failed = true
 		return 0, errors.New("synthetic result persistence failure after peer POST")
 	}
@@ -27,26 +27,26 @@ func (s *committeeResultWriteFailureStore) Update(ctx context.Context, key strin
 
 func seedPreparedCommitteeDelivery(t *testing.T, h *syncTestHarness, state *committeeCreateState) ([]byte, committeeCreateAttempt) {
 	t.Helper()
-	h.seed(t, "project.uid.project-uid", "project-sfid")
+	h.seed(t, "project.uid.00000000-0000-4000-8000-0000000000a1", "a0a000000000001AAA")
 	attempt := committeeCreateAttempt{
-		Version: 3, Phase: "prepared", ScopeKey: committeeScopeKey("project-sfid", state.NormalizedName),
-		OperationID: "11111111-2222-4333-8444-555555555555", ProjectSFID: "project-sfid", StartedAt: state.Now,
+		Version: 3, Phase: "prepared", ScopeKey: committeeScopeKey("a0a000000000001AAA", state.NormalizedName),
+		OperationID: "11111111-2222-4333-8444-555555555555", ProjectSFID: "a0a000000000001AAA", StartedAt: state.Now,
 		Fingerprint: committeeCreateFingerprint(recoveryTestPayload()), CreatorHash: committeeCreateHash([]byte("synthetic-sync-client@clients")),
 	}
 	encoded, _ := json.Marshal(attempt)
-	h.seed(t, committeeCreateAttemptKey("committee-uid"), string(encoded))
-	if err := claimCommitteeCreateScope(t.Context(), "committee-uid", &attempt); err != nil {
+	h.seed(t, committeeCreateAttemptKey("00000000-0000-4000-8000-0000000000c1"), string(encoded))
+	if err := claimCommitteeCreateScope(t.Context(), "00000000-0000-4000-8000-0000000000c1", &attempt); err != nil {
 		t.Fatal(err)
 	}
-	body, _ := json.Marshal(indexingEventBody{Data: map[string]any{"project_uid": "project-uid", "name": "Synthetic Committee", "category": "Other"}})
-	event, _ := json.Marshal(indexingEvent{ObjectID: "committee-uid", Action: "created", Body: body})
+	body, _ := json.Marshal(indexingEventBody{Data: map[string]any{"project_uid": "00000000-0000-4000-8000-0000000000a1", "name": "Synthetic Committee", "category": "Other"}})
+	event, _ := json.Marshal(indexingEvent{ObjectID: "00000000-0000-4000-8000-0000000000c1", Action: "created", Body: body})
 	return event, attempt
 }
 
 func TestCommitteeDispatchSnapshotRaceKeepsRecoveryPending(t *testing.T) {
 	for _, failure := range []string{"result", "forward mapping", "reverse mapping"} {
 		t.Run(failure, func(t *testing.T) {
-			h := setupSyncTest(t, 201, `{"ID":"committee-sfid"}`)
+			h := setupSyncTest(t, 201, `{"ID":"a0a000000000002AAA"}`)
 			state := recoveryTestState(t)
 			start := state.Now
 			event, _ := seedPreparedCommitteeDelivery(t, h, state)
@@ -54,9 +54,9 @@ func TestCommitteeDispatchSnapshotRaceKeepsRecoveryPending(t *testing.T) {
 			case "result":
 				mappingStore = &committeeResultWriteFailureStore{MappingStore: h.store}
 			case "forward mapping":
-				mappingStore = &failingCommitteeClaimStore{MappingStore: h.store, key: "committee.sfid.committee-sfid"}
+				mappingStore = &failingCommitteeClaimStore{MappingStore: h.store, key: "committee.sfid.a0a000000000002AAA"}
 			case "reverse mapping":
-				mappingStore = &failingCommitteeClaimStore{MappingStore: h.store, key: "committee.uid.committee-uid"}
+				mappingStore = &failingCommitteeClaimStore{MappingStore: h.store, key: "committee.uid.00000000-0000-4000-8000-0000000000c1"}
 			}
 			handler := newCommitteeEventsIngestHandler(processCommitteeIndexingEvent, processCommitteeMemberIndexingEvent, processCommitteeSettingsIndexingEvent)
 			read, reads := readCommitteeCreateState, 0
@@ -89,8 +89,8 @@ func TestCommitteeDispatchSnapshotRaceKeepsRecoveryPending(t *testing.T) {
 			if retry.ackCalls != 1 || retry.nakCalls != 0 {
 				t.Fatalf("recovery delivery = %+v", retry)
 			}
-			h.assertMapping(t, "committee.uid.committee-uid", "project-sfid:committee-sfid")
-			h.assertMapping(t, "committee.sfid.committee-sfid", "committee-uid")
+			h.assertMapping(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
+			h.assertMapping(t, "committee.sfid.a0a000000000002AAA", "00000000-0000-4000-8000-0000000000c1")
 			if len(h.recordedRequests()) != 1 {
 				t.Fatal("recovery repeated POST")
 			}
@@ -113,7 +113,7 @@ func TestCommitteeDispatchSnapshotRecheckDoesNotHideConflicts(t *testing.T) {
 					case "different operation":
 						attempt.OperationID = "22222222-2222-4333-8444-555555555555"
 						data, _ := json.Marshal(attempt)
-						h.seed(t, committeeCreateAttemptKey("committee-uid"), string(data))
+						h.seed(t, committeeCreateAttemptKey("00000000-0000-4000-8000-0000000000c1"), string(data))
 					case "read unavailable":
 						h.store.nextGetErr = errors.New("synthetic attempt reread outage")
 					}

@@ -155,6 +155,10 @@ func processCommitteeSettingsIndexingEvent(ctx context.Context, subject string, 
 	if event.ObjectID == "" || (event.Action != "created" && event.Action != "updated") {
 		return nil // Deletion of a committee/settings must not issue a v1 PATCH.
 	}
+	// The object id becomes a KV key; reject a malformed one (lfx-self-serve-ops#1933).
+	if rejectIndexingEventIDs(ctx, subject, event, nil) {
+		return nil
+	}
 	var body indexingEventBody
 	if err := json.Unmarshal(event.Body, &body); err != nil {
 		return nil

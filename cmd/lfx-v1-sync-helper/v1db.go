@@ -279,6 +279,50 @@ func dbGetAlternateEmailsForUser(ctx context.Context, userSfid string) ([]altern
 	return rows, nil
 }
 
+// dbGetMeetingEmailForUser returns the e-mail address a v1 user chose for
+// meeting invitations: the address of the user's newest e-mail preference of
+// type meeting. Returns ("", nil) when the user has no such preference or the
+// stored address is NULL or blank.
+//
+// The statement copies the query behind the v1 user service's
+// GET /users/{id}/preferences/emails (preference/repository.go,
+// GetUserEmailPreferences, in linuxfoundation/user-service), which the
+// Individual Dashboard and the v2 meeting service read. So it deliberately has
+// no liveness filter on the e-mail row (activeEmailFilter is not applied): the
+// reply is what that endpoint returns, and the address may be inactive. A user
+// can hold several rows of type meeting; the newest wins, as there, with
+// uep.id as the tie-break. projectid and is_default are ignored.
+func dbGetMeetingEmailForUser(ctx context.Context, userSfid string) (string, error) {
+	var address sql.NullString
+	qCtx, cancel := withQueryTimeout(ctx)
+	defer cancel()
+	err := v1DB.NewRaw(`
+SELECT ae.alternate_email_address__c
+FROM platform.user_email_preference AS uep
+JOIN salesforce.alternate_email__c AS ae ON ae.sfid = uep.emailid
+WHERE uep.userid = ? AND LOWER(uep.type) = 'meeting'
+ORDER BY uep.createddate DESC, uep.id DESC
+LIMIT 1`, userSfid).Scan(qCtx, &address)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return "", fmt.Errorf("failed to query user_email_preference: %w", err)
+	}
+	return meetingEmailFromColumn(address), nil
+}
+
+// meetingEmailFromColumn is the pure shaping behind dbGetMeetingEmailForUser,
+// extracted so it can be unit tested without a database: a NULL or blank
+// address is "", anything else is returned with surrounding white space
+// removed and nothing else changed (no lower-casing).
+func meetingEmailFromColumn(address sql.NullString) string {
+	if !address.Valid {
+		return ""
+	}
+	return strings.TrimSpace(address.String)
+}
+
 // dbGetSkillsForUser returns the names of every skill a v1 user has, ordered
 // alphabetically by name. v1's own query (GetUserSkills, user-service) has no
 // ORDER BY, which would otherwise make the resulting Auth0 write nondeterministic

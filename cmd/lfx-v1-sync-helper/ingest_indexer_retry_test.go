@@ -63,23 +63,23 @@ func TestCommitteeMappingLookupRetries(t *testing.T) {
 						action, status, response = "deleted", http.StatusNoContent, ""
 					}
 					h := setupSyncTest(t, status, response)
-					uid, key, value := "committee-uid", "project.uid.project-uid", "project-sfid"
-					data := map[string]any{"project_uid": "project-uid", "name": "Committee", "description": "Updated"}
+					uid, key, value := "00000000-0000-4000-8000-0000000000c1", "project.uid.00000000-0000-4000-8000-0000000000a1", "a0a000000000001AAA"
+					data := map[string]any{"project_uid": "00000000-0000-4000-8000-0000000000a1", "name": "Committee", "description": "Updated"}
 					proc := processCommitteeIndexingEvent
 					if resource == "committee_member" {
-						uid, key, value = "member-uid", "committee.uid.committee-uid", "project-sfid:committee-sfid"
-						data = map[string]any{"committee_uid": "committee-uid", "email": "member@example.invalid", "job_title": "Updated"}
+						uid, key, value = "00000000-0000-4000-8000-0000000000e1", "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA"
+						data = map[string]any{"committee_uid": "00000000-0000-4000-8000-0000000000c1", "email": "member@example.invalid", "job_title": "Updated"}
 						proc = processCommitteeMemberIndexingEvent
 						if lookup == "create parent" {
 							// Stop at the existing reverse-mapping guard after resolving
 							// the late parent, without needing a live user database.
-							h.seed(t, "committee_member.uid."+uid, "project-sfid:committee-sfid:"+contactSFID)
+							h.seed(t, "committee_member.uid."+uid, "a0a000000000001AAA:a0a000000000002AAA:"+contactSFID)
 						}
 					}
 					h.seed(t, key, value)
 					if lookup != "create parent" {
 						key = resource + ".uid." + uid
-						value = "project-sfid:committee-sfid"
+						value = "a0a000000000001AAA:a0a000000000002AAA"
 						if resource == "committee_member" {
 							value += ":" + contactSFID
 							h.seed(t, committeeMemberRecordSFIDKey(uid), "record-sfid")
@@ -126,13 +126,13 @@ func TestResolveCommitteeMemberRecordSFIDRetries(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := setupSyncTest(t, http.StatusNoContent, "")
-			key := committeeMemberRecordSFIDKey("member-uid")
+			key := committeeMemberRecordSFIDKey("00000000-0000-4000-8000-0000000000e1")
 			if tc.value != "" {
 				h.seed(t, key, tc.value)
 			}
 			script := &scriptedMappingGet{MappingStore: h.store, key: key, errs: tc.errs}
 			mappingStore = script
-			if got := resolveCommitteeMemberRecordSFID(t.Context(), "member-uid"); got != tc.want {
+			if got := resolveCommitteeMemberRecordSFID(t.Context(), "00000000-0000-4000-8000-0000000000e1"); got != tc.want {
 				t.Errorf("record SFID = %q, want %q", got, tc.want)
 			}
 			if script.calls != tc.calls {
@@ -146,16 +146,16 @@ func TestCommitteeMemberDeleteRetriesForwardOwnershipLookup(t *testing.T) {
 	const contactSFID = "003000000000001AAA"
 	h := setupSyncTest(t, http.StatusNoContent, "")
 	key := "committee_member.sfid." + contactSFID
-	h.seed(t, key, "committee-uid:member-uid")
-	h.seed(t, "committee_member.uid.member-uid", "project-sfid:committee-sfid:"+contactSFID)
+	h.seed(t, key, "00000000-0000-4000-8000-0000000000c1:00000000-0000-4000-8000-0000000000e1")
+	h.seed(t, "committee_member.uid.00000000-0000-4000-8000-0000000000e1", "a0a000000000001AAA:a0a000000000002AAA:"+contactSFID)
 	script := &scriptedMappingGet{MappingStore: h.store, key: key, errs: []error{ErrKeyNotFound}}
 	mappingStore = script
-	if err := syncCommitteeMemberDeleteToV1(t.Context(), "member-uid", "project-sfid", "committee-sfid", contactSFID, ""); err != nil {
+	if err := syncCommitteeMemberDeleteToV1(t.Context(), "00000000-0000-4000-8000-0000000000e1", "a0a000000000001AAA", "a0a000000000002AAA", memberV1Target{ContactSFID: contactSFID}); err != nil {
 		t.Fatal(err)
 	}
 	h.assertMapping(t, key, tombstoneMarker)
-	h.assertMapping(t, "committee_member.uid.member-uid", tombstoneMarker)
-	assertSyncRequest(t, h, http.MethodDelete, "/project-service/v2/projects/project-sfid/committees/committee-sfid/members/"+contactSFID, nil)
+	h.assertMapping(t, "committee_member.uid.00000000-0000-4000-8000-0000000000e1", tombstoneMarker)
+	assertSyncRequest(t, h, http.MethodDelete, "/project-service/v2/projects/a0a000000000001AAA/committees/a0a000000000002AAA/members/"+contactSFID, nil)
 }
 
 func TestCommitteeMappingLookupExhaustion(t *testing.T) {
@@ -164,17 +164,17 @@ func TestCommitteeMappingLookupExhaustion(t *testing.T) {
 			for _, failure := range []error{ErrKeyNotFound, errors.New("store unavailable")} {
 				t.Run(resource+"/"+action+"/"+failure.Error(), func(t *testing.T) {
 					h := setupSyncTest(t, http.StatusOK, `{}`)
-					uid := "object-uid"
+					uid := "00000000-0000-4000-8000-000000000008"
 					key := resource + ".uid." + uid
-					data := map[string]any{"name": "Committee", "project_uid": "parent-uid", "committee_uid": "parent-uid"}
+					data := map[string]any{"name": "Committee", "project_uid": "00000000-0000-4000-8000-0000000000c2", "committee_uid": "00000000-0000-4000-8000-0000000000c2"}
 					proc := processCommitteeIndexingEvent
 					if resource == "committee_member" {
 						proc = processCommitteeMemberIndexingEvent
 					}
 					if action == "created" {
-						key = "project.uid.parent-uid"
+						key = "project.uid.00000000-0000-4000-8000-0000000000c2"
 						if resource == "committee_member" {
-							key = "committee.uid.parent-uid"
+							key = "committee.uid.00000000-0000-4000-8000-0000000000c2"
 						}
 					}
 					errs := make([]error, mappingGetMaxAttempts)
@@ -207,9 +207,9 @@ func TestCommitteeMemberDeleteForwardLookupExhaustionStillCleansReverse(t *testi
 	const contactSFID = "003000000000001AAA"
 	h := setupSyncTest(t, http.StatusNoContent, "")
 	forwardKey := "committee_member.sfid." + contactSFID
-	reverseKey := "committee_member.uid.member-uid"
-	h.seed(t, forwardKey, "committee-uid:member-uid")
-	h.seed(t, reverseKey, "project-sfid:committee-sfid:"+contactSFID)
+	reverseKey := "committee_member.uid.00000000-0000-4000-8000-0000000000e1"
+	h.seed(t, forwardKey, "00000000-0000-4000-8000-0000000000c1:00000000-0000-4000-8000-0000000000e1")
+	h.seed(t, reverseKey, "a0a000000000001AAA:a0a000000000002AAA:"+contactSFID)
 	failure := errors.New("store unavailable")
 	errs := make([]error, mappingGetMaxAttempts)
 	for i := range errs {
@@ -217,13 +217,13 @@ func TestCommitteeMemberDeleteForwardLookupExhaustionStillCleansReverse(t *testi
 	}
 	script := &scriptedMappingGet{MappingStore: h.store, key: forwardKey, errs: errs}
 	mappingStore = script
-	if err := syncCommitteeMemberDeleteToV1(t.Context(), "member-uid", "project-sfid", "committee-sfid", contactSFID, ""); err != nil {
+	if err := syncCommitteeMemberDeleteToV1(t.Context(), "00000000-0000-4000-8000-0000000000e1", "a0a000000000001AAA", "a0a000000000002AAA", memberV1Target{ContactSFID: contactSFID}); err != nil {
 		t.Fatal(err)
 	}
 	if script.calls != mappingGetMaxAttempts {
 		t.Errorf("Get calls = %d, want %d", script.calls, mappingGetMaxAttempts)
 	}
-	assertSyncRequest(t, h, http.MethodDelete, "/project-service/v2/projects/project-sfid/committees/committee-sfid/members/"+contactSFID, nil)
-	h.assertMapping(t, forwardKey, "committee-uid:member-uid")
+	assertSyncRequest(t, h, http.MethodDelete, "/project-service/v2/projects/a0a000000000001AAA/committees/a0a000000000002AAA/members/"+contactSFID, nil)
+	h.assertMapping(t, forwardKey, "00000000-0000-4000-8000-0000000000c1:00000000-0000-4000-8000-0000000000e1")
 	h.assertMapping(t, reverseKey, tombstoneMarker)
 }

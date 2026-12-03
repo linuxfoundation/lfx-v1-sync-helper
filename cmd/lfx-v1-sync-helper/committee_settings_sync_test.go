@@ -91,7 +91,7 @@ func TestCommitteeSettingsFromV1(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := setupSyncTest(t, 200, `{}`)
-			tt.data["sfid"] = "committee-sfid"
+			tt.data["sfid"] = "a0a000000000002AAA"
 			fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) {
 				return tt.data, true, nil
 			}
@@ -115,7 +115,7 @@ func TestCommitteeSettingsFromV1(t *testing.T) {
 					return
 				}
 				puts++
-				if r.Method != http.MethodPut || r.URL.Path != "/committees/committee-uid/settings" || r.Header.Get("If-Match") != "42" {
+				if r.Method != http.MethodPut || r.URL.Path != "/committees/00000000-0000-4000-8000-0000000000c1/settings" || r.Header.Get("If-Match") != "42" {
 					t.Errorf("unexpected settings write: %s %s If-Match=%q", r.Method, r.URL.Path, r.Header.Get("If-Match"))
 				}
 				var body map[string]any
@@ -144,7 +144,7 @@ func TestCommitteeSettingsFromV1(t *testing.T) {
 				}
 				_ = json.NewEncoder(w).Encode(settingsResponse(!tt.current))
 			})
-			err := updateCommitteeSettingsFromV1(t.Context(), "committee-uid", tt.data, "test-principal")
+			err := updateCommitteeSettingsFromV1(t.Context(), "00000000-0000-4000-8000-0000000000c1", tt.data, "test-principal")
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -160,7 +160,7 @@ func TestCommitteeSettingsFromV1(t *testing.T) {
 			if !hasRequired && !hasSocial && gets != 0 {
 				t.Error("absent or malformed v1 flags should not fetch settings")
 			}
-			key := pendingMarkerKey(markerV1ToV2, markerOpUpdate, markerResourceCommitteeSettings, "committee-uid")
+			key := pendingMarkerKey(markerV1ToV2, markerOpUpdate, markerResourceCommitteeSettings, "00000000-0000-4000-8000-0000000000c1")
 			_, markerErr := h.store.Get(t.Context(), key)
 			if (markerErr == nil) != (tt.wantPut && !tt.wantErr) {
 				t.Errorf("unexpected pending marker state: %v", markerErr)
@@ -173,7 +173,7 @@ func dispatchSettings(t *testing.T, action string, data map[string]any) *fakeMsg
 	t.Helper()
 	msg := &fakeMsg{
 		subject: "lfx.committee_settings." + action,
-		data:    committeeRetryEvent(t, "committee_settings", action, "committee-uid", data),
+		data:    committeeRetryEvent(t, "committee_settings", action, "00000000-0000-4000-8000-0000000000c1", data),
 	}
 	committeeEventsIngestHandler(msg)
 	if msg.ackCalls+msg.nakCalls != 1 {
@@ -187,7 +187,7 @@ func TestCommitteeSettingsToV1(t *testing.T) {
 		for _, required := range []bool{false, true} {
 			t.Run(action+"/"+map[bool]string{false: "false", true: "true"}[required], func(t *testing.T) {
 				h := setupSyncTest(t, 200, `{}`)
-				h.seed(t, "committee.uid.committee-uid", "project-sfid:committee-sfid")
+				h.seed(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
 				fetchCommitteeSettings = func(context.Context, string) (*committeeservice.CommitteeSettingsWithReadonlyAttributes, string, error) {
 					return &committeeservice.CommitteeSettingsWithReadonlyAttributes{BusinessEmailRequired: required, MembersCanViewSocialListening: !required}, "42", nil
 				}
@@ -197,7 +197,7 @@ func TestCommitteeSettingsToV1(t *testing.T) {
 				if !msg.acked {
 					t.Fatal("expected ACK")
 				}
-				assertSyncRequest(t, h, http.MethodPatch, "/project-service/v2/projects/project-sfid/committees/committee-sfid", map[string]any{"BusinessEmailRequired": required, "MembersCanViewSocialListening": !required})
+				assertSyncRequest(t, h, http.MethodPatch, "/project-service/v2/projects/a0a000000000001AAA/committees/a0a000000000002AAA", map[string]any{"BusinessEmailRequired": required, "MembersCanViewSocialListening": !required})
 			})
 		}
 	}
@@ -217,14 +217,14 @@ func TestCommitteeSettingsToV1SkipsAndRetries(t *testing.T) {
 		{name: "missing mapping retries", mapping: "", wantNAK: true},
 		{name: "tombstone", mapping: tombstoneMarker},
 		{name: "malformed mapping", mapping: "bad"},
-		{name: "settings unavailable", mapping: "project-sfid:committee-sfid", fetchErr: errors.New("unavailable"), wantNAK: true},
-		{name: "settings deleted", mapping: "project-sfid:committee-sfid", fetchErr: &committeeservice.NotFoundError{Message: "deleted"}},
-		{name: "v1 API failure", mapping: "project-sfid:committee-sfid", status: 503, wantNAK: true},
-		{name: "echo", mapping: "project-sfid:committee-sfid", echo: true},
-		{name: "deleted event", action: "deleted", mapping: "project-sfid:committee-sfid"},
-		{name: "absent flag", data: map[string]any{}, mapping: "project-sfid:committee-sfid"},
-		{name: "null flag", data: map[string]any{"business_email_required": nil}, mapping: "project-sfid:committee-sfid"},
-		{name: "malformed flag", data: map[string]any{"business_email_required": "true"}, mapping: "project-sfid:committee-sfid"},
+		{name: "settings unavailable", mapping: "a0a000000000001AAA:a0a000000000002AAA", fetchErr: errors.New("unavailable"), wantNAK: true},
+		{name: "settings deleted", mapping: "a0a000000000001AAA:a0a000000000002AAA", fetchErr: &committeeservice.NotFoundError{Message: "deleted"}},
+		{name: "v1 API failure", mapping: "a0a000000000001AAA:a0a000000000002AAA", status: 503, wantNAK: true},
+		{name: "echo", mapping: "a0a000000000001AAA:a0a000000000002AAA", echo: true},
+		{name: "deleted event", action: "deleted", mapping: "a0a000000000001AAA:a0a000000000002AAA"},
+		{name: "absent flag", data: map[string]any{}, mapping: "a0a000000000001AAA:a0a000000000002AAA"},
+		{name: "null flag", data: map[string]any{"business_email_required": nil}, mapping: "a0a000000000001AAA:a0a000000000002AAA"},
+		{name: "malformed flag", data: map[string]any{"business_email_required": "true"}, mapping: "a0a000000000001AAA:a0a000000000002AAA"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			status := tt.status
@@ -232,16 +232,16 @@ func TestCommitteeSettingsToV1SkipsAndRetries(t *testing.T) {
 				status = 200
 			}
 			h := setupSyncTest(t, status, `{}`)
-			stubSettingsBase(t, "project-uid", nil)
-			h.seed(t, "project.uid.project-uid", "project-sfid")
+			stubSettingsBase(t, "00000000-0000-4000-8000-0000000000a1", nil)
+			h.seed(t, "project.uid.00000000-0000-4000-8000-0000000000a1", "a0a000000000001AAA")
 			if tt.mapping != "" {
-				h.seed(t, "committee.uid.committee-uid", tt.mapping)
+				h.seed(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", tt.mapping)
 			}
 			fetchCommitteeSettings = func(context.Context, string) (*committeeservice.CommitteeSettingsWithReadonlyAttributes, string, error) {
 				return &committeeservice.CommitteeSettingsWithReadonlyAttributes{}, "42", tt.fetchErr
 			}
 			if tt.echo {
-				writePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommitteeSettings, "committee-uid")
+				writePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommitteeSettings, "00000000-0000-4000-8000-0000000000c1")
 			}
 			action, data := tt.action, tt.data
 			if action == "" {
@@ -261,7 +261,7 @@ func TestCommitteeSettingsToV1SkipsAndRetries(t *testing.T) {
 			if len(h.recordedRequests()) != wantRequests {
 				t.Errorf("unexpected v1 requests: %+v", h.recordedRequests())
 			}
-			if tt.echo && consumePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommitteeSettings, "committee-uid") {
+			if tt.echo && consumePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommitteeSettings, "00000000-0000-4000-8000-0000000000c1") {
 				t.Error("settings echo did not consume its marker")
 			}
 		})
@@ -270,14 +270,14 @@ func TestCommitteeSettingsToV1SkipsAndRetries(t *testing.T) {
 
 func TestCommitteeSettingsMappingRaceRecovers(t *testing.T) {
 	h := setupSyncTest(t, 200, `{}`)
-	stubSettingsBase(t, "project-uid", nil)
-	h.seed(t, "project.uid.project-uid", "project-sfid")
+	stubSettingsBase(t, "00000000-0000-4000-8000-0000000000a1", nil)
+	h.seed(t, "project.uid.00000000-0000-4000-8000-0000000000a1", "a0a000000000001AAA")
 	data := map[string]any{"business_email_required": true}
 	msg := dispatchSettings(t, "created", data)
 	if !msg.nacked || msg.nakDelay != 70*time.Second {
 		t.Fatal("unmapped settings create must retry after allowing the base create to finish")
 	}
-	h.seed(t, "committee.uid.committee-uid", "project-sfid:committee-sfid")
+	h.seed(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
 	if !dispatchSettings(t, "created", data).acked {
 		t.Fatal("settings create should recover after mapping appears")
 	}
@@ -295,13 +295,13 @@ type settingsCreateMappingRaceStore struct {
 }
 
 func (s *settingsCreateMappingRaceStore) Get(ctx context.Context, key string) (MappingEntry, error) {
-	if key == pendingMarkerKey(markerV1ToV2, markerOpCreate, markerResourceCommitteeSettings, "committee-uid") {
+	if key == pendingMarkerKey(markerV1ToV2, markerOpCreate, markerResourceCommitteeSettings, "00000000-0000-4000-8000-0000000000c1") {
 		s.markerSeen = true
 	}
-	if key == "committee.uid.committee-uid" && s.markerSeen && !s.created {
+	if key == "committee.uid.00000000-0000-4000-8000-0000000000c1" && s.markerSeen && !s.created {
 		s.created = true
-		writePendingMarker(ctx, markerV1ToV2, markerOpCreate, markerResourceCommitteeSettings, "committee-uid")
-		if _, err := s.Put(ctx, key, []byte("project-sfid:committee-sfid")); err != nil {
+		writePendingMarker(ctx, markerV1ToV2, markerOpCreate, markerResourceCommitteeSettings, "00000000-0000-4000-8000-0000000000c1")
+		if _, err := s.Put(ctx, key, []byte("a0a000000000001AAA:a0a000000000002AAA")); err != nil {
 			return MappingEntry{}, err
 		}
 	}
@@ -322,7 +322,7 @@ func TestCommitteeSettingsCreateEchoMappingAppearsDuringLookup(t *testing.T) {
 	if !s.created || len(h.recordedRequests()) != 0 {
 		t.Fatalf("create echo must be suppressed after mapping appears; created=%v requests=%v", s.created, h.recordedRequests())
 	}
-	markerKey := pendingMarkerKey(markerV1ToV2, markerOpCreate, markerResourceCommitteeSettings, "committee-uid")
+	markerKey := pendingMarkerKey(markerV1ToV2, markerOpCreate, markerResourceCommitteeSettings, "00000000-0000-4000-8000-0000000000c1")
 	if _, err := h.store.Get(t.Context(), markerKey); !errors.Is(err, ErrKeyNotFound) {
 		t.Errorf("in-flight create echo left its marker: %v", err)
 	}
@@ -339,13 +339,13 @@ func TestCommitteeCreateReadsSettingsToV1(t *testing.T) {
 		{name: "settings unavailable", fetchErr: errors.New("unavailable")},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			h := setupSyncTest(t, 201, `{"ID":"committee-sfid"}`)
-			h.seed(t, "project.uid.project-uid", "project-sfid")
+			h := setupSyncTest(t, 201, `{"ID":"a0a000000000002AAA"}`)
+			h.seed(t, "project.uid.00000000-0000-4000-8000-0000000000a1", "a0a000000000001AAA")
 			fetchCommitteeSettings = func(context.Context, string) (*committeeservice.CommitteeSettingsWithReadonlyAttributes, string, error) {
 				return &committeeservice.CommitteeSettingsWithReadonlyAttributes{BusinessEmailRequired: tt.required, MembersCanViewSocialListening: !tt.required}, "42", tt.fetchErr
 			}
-			msg := &fakeMsg{subject: "lfx.committee.created", data: committeeRetryEvent(t, "committee", "created", "committee-uid", map[string]any{
-				"name": "Committee", "project_uid": "project-uid", "category": "Other",
+			msg := &fakeMsg{subject: "lfx.committee.created", data: committeeRetryEvent(t, "committee", "created", "00000000-0000-4000-8000-0000000000c1", map[string]any{
+				"name": "Committee", "project_uid": "00000000-0000-4000-8000-0000000000a1", "category": "Other",
 			})}
 			committeeEventsIngestHandler(msg)
 			if tt.fetchErr != nil {
@@ -357,10 +357,10 @@ func TestCommitteeCreateReadsSettingsToV1(t *testing.T) {
 			if !msg.acked {
 				t.Fatal("create should ACK")
 			}
-			assertSyncRequest(t, h, http.MethodPost, "/project-service/v2/projects/project-sfid/committees", map[string]any{
+			assertSyncRequest(t, h, http.MethodPost, "/project-service/v2/projects/a0a000000000001AAA/committees", map[string]any{
 				"Name": "Committee", "Category": "Other", "BusinessEmailRequired": tt.required, "MembersCanViewSocialListening": !tt.required,
 			})
-			h.assertMapping(t, "committee.uid.committee-uid", "project-sfid:committee-sfid")
+			h.assertMapping(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
 		})
 	}
 }
@@ -370,14 +370,14 @@ func TestCommitteeCreateReadsSettingsToV1(t *testing.T) {
 // separate base marker. The v2-to-v1 WAL echo is skipped by service identity.
 func TestCommitteeSettingsWALUpdateAndEcho(t *testing.T) {
 	h := setupSyncTest(t, 200, `{}`)
-	h.seed(t, "committee.sfid.committee-sfid", "committee-uid")
-	h.seed(t, "committee.uid.committee-uid", "project-sfid:committee-sfid")
-	h.seed(t, "project.sfid.project-sfid", "project-uid")
+	h.seed(t, "committee.sfid.a0a000000000002AAA", "00000000-0000-4000-8000-0000000000c1")
+	h.seed(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
+	h.seed(t, "project.sfid.a0a000000000001AAA", "00000000-0000-4000-8000-0000000000a1")
 	origFetchBase := fetchCommitteeBase
 	t.Cleanup(func() { fetchCommitteeBase = origFetchBase })
 	fetchCommitteeBase = func(context.Context, string) (*committeeservice.CommitteeBaseWithReadonlyAttributes, string, error) {
 		return &committeeservice.CommitteeBaseWithReadonlyAttributes{
-			UID: sptr("committee-uid"), Name: sptr("Committee"), ProjectUID: sptr("project-uid"), Category: sptr("Other"),
+			UID: sptr("00000000-0000-4000-8000-0000000000c1"), Name: sptr("Committee"), ProjectUID: sptr("00000000-0000-4000-8000-0000000000a1"), Category: sptr("Other"),
 		}, "base-etag", nil
 	}
 	puts := 0
@@ -397,7 +397,7 @@ func TestCommitteeSettingsWALUpdateAndEcho(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(settingsResponse(true))
 	})
 	v1Data := map[string]any{
-		"sfid": "committee-sfid", "project_name__c": "project-sfid", "mailing_list__c": "Committee", "type__c": "Other",
+		"sfid": "a0a000000000002AAA", "project_name__c": "a0a000000000001AAA", "mailing_list__c": "Committee", "type__c": "Other",
 		"business_email_required__c": true,
 	}
 	fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) {
@@ -407,11 +407,11 @@ func TestCommitteeSettingsWALUpdateAndEcho(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry := &fakeKVEntry{key: "platform-collaboration__c.committee-sfid", value: value}
+	entry := &fakeKVEntry{key: "platform-collaboration__c.a0a000000000002AAA", value: value}
 	if !handleKVPut(t.Context(), entry) {
 		t.Fatal("settings conflict must NACK WAL for retry")
 	}
-	if consumePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommitteeSettings, "committee-uid") {
+	if consumePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommitteeSettings, "00000000-0000-4000-8000-0000000000c1") {
 		t.Fatal("failed settings write left a stale marker")
 	}
 	if handleKVPut(t.Context(), entry) {
@@ -423,14 +423,14 @@ func TestCommitteeSettingsWALUpdateAndEcho(t *testing.T) {
 	if len(h.recordedRequests()) != 0 {
 		t.Fatal("v1-originated update should not write back to v1")
 	}
-	writePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommittee, "committee-uid")
+	writePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommittee, "00000000-0000-4000-8000-0000000000c1")
 	if !dispatchSettings(t, "updated", map[string]any{"business_email_required": true}).acked {
 		t.Fatal("settings echo should ACK")
 	}
 	if len(h.recordedRequests()) != 0 {
 		t.Fatal("settings echo caused a v1 PATCH")
 	}
-	if !consumePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommittee, "committee-uid") {
+	if !consumePendingMarker(t.Context(), markerV1ToV2, markerOpUpdate, markerResourceCommittee, "00000000-0000-4000-8000-0000000000c1") {
 		t.Error("settings echo consumed the base marker")
 	}
 	cfg.Auth0ClientID = "test-client"
@@ -447,22 +447,22 @@ func TestCommitteeSettingsWALUpdateAndEcho(t *testing.T) {
 
 func TestCommitteeSettingsV1CreateEcho(t *testing.T) {
 	h := setupSyncTest(t, 200, `{}`)
-	h.seed(t, "project.sfid.project-sfid", "project-uid")
+	h.seed(t, "project.sfid.a0a000000000001AAA", "00000000-0000-4000-8000-0000000000a1")
 	setupSettingsClient(t, func(http.ResponseWriter, *http.Request) { t.Error("v1 create echo must not call settings API") })
 	committeeClient.CreateCommitteeEndpoint = func(_ context.Context, input any) (any, error) {
 		payload := input.(*committeeservice.CreateCommitteePayload)
 		if !payload.BusinessEmailRequired || !payload.MembersCanViewSocialListening {
 			t.Error("v1 create must copy the settings flags")
 		}
-		return &committeeservice.CommitteeFullWithReadonlyAttributes{UID: sptr("committee-uid"), BusinessEmailRequired: true}, nil
+		return &committeeservice.CommitteeFullWithReadonlyAttributes{UID: sptr("00000000-0000-4000-8000-0000000000c1"), BusinessEmailRequired: true}, nil
 	}
-	if handleCommitteeUpdate(t.Context(), "platform-collaboration__c.committee-sfid", map[string]any{
-		"sfid": "committee-sfid", "project_name__c": "project-sfid", "mailing_list__c": "Committee", "type__c": "Other",
+	if handleCommitteeUpdate(t.Context(), "platform-collaboration__c.a0a000000000002AAA", map[string]any{
+		"sfid": "a0a000000000002AAA", "project_name__c": "a0a000000000001AAA", "mailing_list__c": "Committee", "type__c": "Other",
 		"business_email_required__c": true, "members_can_view_social_listening__c": true,
 	}) {
 		t.Fatal("v1 create should ACK")
 	}
-	h.assertMapping(t, "committee.uid.committee-uid", "project-sfid:committee-sfid")
+	h.assertMapping(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
 	if !dispatchSettings(t, "created", map[string]any{"business_email_required": true}).acked {
 		t.Fatal("v1 create settings echo should ACK")
 	}
@@ -473,13 +473,13 @@ func TestCommitteeSettingsV1CreateEcho(t *testing.T) {
 
 func TestCommitteeSettingsUpdateDoesNotConsumeCreateMarker(t *testing.T) {
 	h := setupSyncTest(t, 200, `{}`)
-	h.seed(t, "committee.uid.committee-uid", "project-sfid:committee-sfid")
-	writePendingMarker(t.Context(), markerV1ToV2, markerOpCreate, markerResourceCommitteeSettings, "committee-uid")
+	h.seed(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
+	writePendingMarker(t.Context(), markerV1ToV2, markerOpCreate, markerResourceCommitteeSettings, "00000000-0000-4000-8000-0000000000c1")
 	if !dispatchSettings(t, "updated", map[string]any{"business_email_required": false}).acked {
 		t.Fatal("genuine settings edit should ACK")
 	}
-	assertSyncRequest(t, h, http.MethodPatch, "/project-service/v2/projects/project-sfid/committees/committee-sfid", map[string]any{"BusinessEmailRequired": false, "MembersCanViewSocialListening": false})
-	key := pendingMarkerKey(markerV1ToV2, markerOpCreate, markerResourceCommitteeSettings, "committee-uid")
+	assertSyncRequest(t, h, http.MethodPatch, "/project-service/v2/projects/a0a000000000001AAA/committees/a0a000000000002AAA", map[string]any{"BusinessEmailRequired": false, "MembersCanViewSocialListening": false})
+	key := pendingMarkerKey(markerV1ToV2, markerOpCreate, markerResourceCommitteeSettings, "00000000-0000-4000-8000-0000000000c1")
 	if _, err := h.store.Get(t.Context(), key); err != nil {
 		t.Fatal("settings update consumed the create marker")
 	}

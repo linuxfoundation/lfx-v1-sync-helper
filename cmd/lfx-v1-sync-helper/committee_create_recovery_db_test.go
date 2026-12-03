@@ -55,7 +55,7 @@ func TestDBReadCommitteeCreateState(t *testing.T) {
 					t.Error("query must have a bounded deadline")
 				}
 				for _, fragment := range []string{
-					"project_name__c = 'project-sfid'", "LOWER(mailing_list__c) = LOWER('Synthetic Committee')",
+					"project_name__c = 'a0a000000000001AAA'", "LOWER(mailing_list__c) = LOWER('Synthetic Committee')",
 					"LIMIT 2", "statement_timestamp()", "NOT pg_is_in_recovery()", "c.createdbyid", "c.lastmodifieddate",
 					"LOWER('Synthetic Committee') AS normalized_name",
 					"SELECT COUNT(*) FROM platform.community__c m WHERE m.collaboration_name__c = c.sfid",
@@ -76,7 +76,7 @@ func TestDBReadCommitteeCreateState(t *testing.T) {
 			original := v1DB
 			v1DB = bun.NewDB(sql.OpenDB(connector), pgdialect.New())
 			t.Cleanup(func() { _ = v1DB.Close(); v1DB = original })
-			state, err := dbReadCommitteeCreateState(t.Context(), "project-sfid", "Synthetic Committee")
+			state, err := dbReadCommitteeCreateState(t.Context(), "a0a000000000001AAA", "Synthetic Committee")
 			if name == "unavailable" || name == "corrupt" {
 				if err == nil {
 					t.Fatal("expected snapshot failure")
@@ -128,7 +128,7 @@ func TestDBReadMemberCleanupState(t *testing.T) {
 				}
 				return
 			}
-			member := memberCleanupRow{ID: "record-sfid", CommitteeID: "committee-sfid", ContactID: "contact-sfid"}
+			member := memberCleanupRow{ID: "record-sfid", CommitteeID: "a0a000000000002AAA", ContactID: "contact-sfid"}
 			if name == "replaced" {
 				member.ID = "replacement-record"
 			}
@@ -148,7 +148,7 @@ func TestDBReadMemberCleanupState(t *testing.T) {
 					t.Error("member snapshot must be bounded")
 				}
 				for _, fragment := range []string{
-					"sfid = 'record-sfid' OR", "collaboration_name__c = 'committee-sfid'", "contact_name__c = 'contact-sfid'",
+					"sfid = 'record-sfid' OR", "collaboration_name__c = 'a0a000000000002AAA'", "contact_name__c = 'contact-sfid'",
 					"NOT COALESCE(isdeleted, false)", "LIMIT 3", "NOT pg_is_in_recovery()", "FROM (SELECT 1) anchor LEFT JOIN memberships",
 				} {
 					if !strings.Contains(query, fragment) {
@@ -162,7 +162,7 @@ func TestDBReadMemberCleanupState(t *testing.T) {
 			}}
 			db = bun.NewDB(sql.OpenDB(connector), pgdialect.New())
 			v1DB = db
-			state, err := dbReadMemberCleanupState(t.Context(), &memberCreateResult{RecordID: "record-sfid", CommitteeSFID: "committee-sfid", MemberID: "contact-sfid"})
+			state, err := dbReadMemberCleanupState(t.Context(), &memberCreateResult{RecordID: "record-sfid", CommitteeSFID: "a0a000000000002AAA", MemberID: "contact-sfid"})
 			if name == "corrupt" || name == "unavailable" || name == "no snapshot" {
 				if err == nil {
 					t.Fatal("expected snapshot failure")

@@ -116,6 +116,19 @@ func TestSyncCommitteeMemberUpdateToV1SkipsNoopPatch(t *testing.T) {
 			record: func(r map[string]any) { r["account__c"] = testMemberOrgSFID[:15] },
 		},
 		{
+			// organization-service ids ("lf" + 16 random chars) have no
+			// Salesforce checksum; v1 and v2 both hold the id as minted.
+			name:   "organization-service lf org id equal on both sides",
+			record: func(r map[string]any) { r["account__c"] = testLFOrgID },
+			event:  func(d map[string]any) { d["organization"].(map[string]any)["id"] = testLFOrgID },
+		},
+		{
+			name:      "organization-service lf org id differs",
+			record:    func(r map[string]any) { r["account__c"] = "lfZyXwVuTsRqPoNmLk" },
+			event:     func(d map[string]any) { d["organization"].(map[string]any)["id"] = testLFOrgID },
+			wantPatch: true,
+		},
+		{
 			name:   "legacy voting_start_date__c column",
 			record: func(r map[string]any) { delete(r, "votind_start_date__c"); r["voting_start_date__c"] = "2026-02-01" },
 		},
@@ -292,9 +305,10 @@ func TestSyncCommitteeMemberUpdateToV1NoopFallback(t *testing.T) {
 	t.Run("record SFID from legacy reverse mapping", func(t *testing.T) {
 		h := setupSyncTest(t, http.StatusOK, `{}`)
 		seedNoopMemberRecord(t, h, noopMemberRecord())
-		// Legacy reverse mappings carry the record SFID, which is also the
-		// PATCH path id.
-		if err := syncCommitteeMemberUpdateToV1(t.Context(), noopMemberUID, noopProjectSFID, noopCommitteeSFID, noopRecordSFID, noopRecordSFID, noopMemberEventData(t)); err != nil {
+		// Legacy reverse mappings carry the record SFID; the dispatcher
+		// resolves the contact SFID for the PATCH path id
+		// (lfx-self-serve-ops#2153) and passes the record SFID along.
+		if err := syncCommitteeMemberUpdateToV1(t.Context(), noopMemberUID, noopProjectSFID, noopCommitteeSFID, noopContactSFID, noopRecordSFID, noopMemberEventData(t)); err != nil {
 			t.Fatalf("syncCommitteeMemberUpdateToV1: %v", err)
 		}
 		assertNoopRequests(t, h, false)
@@ -329,6 +343,52 @@ func TestCommitteeMemberPatchDiffs(t *testing.T) {
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Errorf("diffs = %v; want %v", got, want)
 	}
+}
+
+// TestCommitteeMemberPatchDiffsAppointedBy checks that AppointedBy uses the
+// same None/empty rule as Role (lfx-self-serve-ops#2154): v1→v2 maps an
+// empty appointed_by__c to "None", which must not PATCH back over a v1 null
+// or "", while a real change to or from "None" still PATCHes.
+func TestCommitteeMemberPatchDiffsAppointedBy(t *testing.T) {
+	tests := []struct {
+		name     string
+		want     string
+		v1       any
+		wantDiff bool
+	}{
+		{name: "None vs NULL", want: "None", v1: nil},
+		{name: "None vs empty", want: "None", v1: ""},
+		{name: "none (case) vs empty", want: "none", v1: ""},
+		{name: "None vs None", want: "None", v1: "None"},
+		{name: "None vs a value", want: "None", v1: "Vote of Governing Board", wantDiff: true},
+		{name: "value vs empty", want: "Community", v1: "", wantDiff: true},
+		{name: "value vs NULL", want: "Community", v1: nil, wantDiff: true},
+		{name: "value vs None", want: "Community", v1: "None", wantDiff: true},
+		{name: "value equal", want: "Community", v1: "Community"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			diffs := committeeMemberPatchDiffs(projectServiceCommitteeMemberUpdate{AppointedBy: tt.want}, map[string]any{"appointed_by__c": tt.v1}, false)
+			if got := len(diffs) > 0; got != tt.wantDiff {
+				t.Errorf("diffs = %v; want diff %v", diffs, tt.wantDiff)
+			}
+		})
+	}
+}
+
+// TestSyncCommitteeMemberUpdateToV1NoopAppointedByNone verifies the
+// imported-member case end to end: v2 appointed_by "None" with a v1 null
+// sends no PATCH.
+func TestSyncCommitteeMemberUpdateToV1NoopAppointedByNone(t *testing.T) {
+	h := setupSyncTest(t, http.StatusOK, `{}`)
+	h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+	record := noopMemberRecord()
+	record["appointed_by__c"] = nil
+	seedNoopMemberRecord(t, h, record)
+	data := noopMemberEventData(t)
+	data["appointed_by"] = "None"
+	runNoopMemberUpdate(t, h, data)
+	assertNoopRequests(t, h, false)
 }
 
 // TestSyncCommitteeMemberUpdateToV1NoopAfterRecentWrite verifies the no-op

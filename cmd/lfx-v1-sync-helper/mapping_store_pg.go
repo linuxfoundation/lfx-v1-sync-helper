@@ -106,6 +106,11 @@ func (s *pgMappingStore) withTimeout(ctx context.Context) (context.Context, cont
 // re-materialised as Value=[]byte(tombstoneMarker) so
 // isTombstonedMapping keeps working.
 func (s *pgMappingStore) Get(ctx context.Context, key string) (MappingEntry, error) {
+	// Same key bounds as the KV backend, so a rollback to kv mode never
+	// meets a row it cannot address (lfx-self-serve-ops#1933).
+	if err := validateMappingKey(key); err != nil {
+		return MappingEntry{}, err
+	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
 	q := `SELECT mapping_value, tombstoned, version FROM ` + s.table + ` WHERE mapping_key = $1`
@@ -203,6 +208,11 @@ func prefixUpperBound(prefix string) (string, bool) {
 // recreated key. This matches NATS KV semantics (revisions are
 // JetStream stream sequences, not per-key counters).
 func (s *pgMappingStore) Put(ctx context.Context, key string, value []byte) (uint64, error) {
+	// Same key bounds as the KV backend, so a rollback to kv mode never
+	// meets a row it cannot address (lfx-self-serve-ops#1933).
+	if err := validateMappingKey(key); err != nil {
+		return 0, err
+	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
 	storedVal, tombstoned := encodeValueForPG(value)
@@ -231,6 +241,11 @@ func (s *pgMappingStore) Put(ctx context.Context, key string, value []byte) (uin
 // path draws the new version from the shared sequence so revisions
 // advance monotonically across delete/recreate cycles.
 func (s *pgMappingStore) Update(ctx context.Context, key string, value []byte, expectedRevision uint64) (uint64, error) {
+	// Same key bounds as the KV backend, so a rollback to kv mode never
+	// meets a row it cannot address (lfx-self-serve-ops#1933).
+	if err := validateMappingKey(key); err != nil {
+		return 0, err
+	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
 	storedVal, tombstoned := encodeValueForPG(value)
@@ -262,6 +277,11 @@ func (s *pgMappingStore) Update(ctx context.Context, key string, value []byte, e
 // exceeds every previous revision for this key, defending against a
 // stale-revision CAS after a delete-recreate cycle.
 func (s *pgMappingStore) Create(ctx context.Context, key string, value []byte) (uint64, error) {
+	// Same key bounds as the KV backend, so a rollback to kv mode never
+	// meets a row it cannot address (lfx-self-serve-ops#1933).
+	if err := validateMappingKey(key); err != nil {
+		return 0, err
+	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
 	storedVal, tombstoned := encodeValueForPG(value)
@@ -285,6 +305,11 @@ func (s *pgMappingStore) Create(ctx context.Context, key string, value []byte) (
 // Delete removes the row entirely. Idempotent — deleting a
 // non-existent key returns nil, matching the KV adapter.
 func (s *pgMappingStore) Delete(ctx context.Context, key string) error {
+	// Same key bounds as the KV backend, so a rollback to kv mode never
+	// meets a row it cannot address (lfx-self-serve-ops#1933).
+	if err := validateMappingKey(key); err != nil {
+		return err
+	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
 	q := `DELETE FROM ` + s.table + ` WHERE mapping_key = $1`

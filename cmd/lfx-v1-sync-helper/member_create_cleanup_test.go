@@ -30,16 +30,16 @@ func (s *memberCleanupFaultStore) Update(ctx context.Context, key string, value 
 
 func seedReplacementMember(t *testing.T, h *syncTestHarness) {
 	t.Helper()
-	h.seed(t, "committee_member.sfid.replacement-record", "committee-uid:replacement-uid")
-	h.seed(t, "committee_member.uid.replacement-uid", "project-sfid:committee-sfid:contact-sfid")
-	h.seed(t, committeeMemberRecordSFIDKey("replacement-uid"), "replacement-record")
+	h.seed(t, "committee_member.sfid.replacement-record", "00000000-0000-4000-8000-0000000000c1:00000000-0000-4000-8000-000000000006")
+	h.seed(t, "committee_member.uid.00000000-0000-4000-8000-000000000006", "a0a000000000001AAA:a0a000000000002AAA:contact-sfid")
+	h.seed(t, committeeMemberRecordSFIDKey("00000000-0000-4000-8000-000000000006"), "replacement-record")
 }
 
 func assertReplacementMember(t *testing.T, h *syncTestHarness) {
 	t.Helper()
-	h.assertMapping(t, "committee_member.sfid.replacement-record", "committee-uid:replacement-uid")
-	h.assertMapping(t, "committee_member.uid.replacement-uid", "project-sfid:committee-sfid:contact-sfid")
-	h.assertMapping(t, committeeMemberRecordSFIDKey("replacement-uid"), "replacement-record")
+	h.assertMapping(t, "committee_member.sfid.replacement-record", "00000000-0000-4000-8000-0000000000c1:00000000-0000-4000-8000-000000000006")
+	h.assertMapping(t, "committee_member.uid.00000000-0000-4000-8000-000000000006", "a0a000000000001AAA:a0a000000000002AAA:contact-sfid")
+	h.assertMapping(t, committeeMemberRecordSFIDKey("00000000-0000-4000-8000-000000000006"), "replacement-record")
 }
 
 func TestMemberCleanupReplayPreservesReplacement(t *testing.T) {
@@ -52,13 +52,13 @@ func TestMemberCleanupReplayPreservesReplacement(t *testing.T) {
 			}
 			switch window {
 			case "partial tombstones":
-				mappingStore = &memberCleanupFaultStore{MappingStore: h.store, key: committeeMemberRecordSFIDKey("member-uid"), value: tombstoneMarker}
+				mappingStore = &memberCleanupFaultStore{MappingStore: h.store, key: committeeMemberRecordSFIDKey("00000000-0000-4000-8000-0000000000e1"), value: tombstoneMarker}
 			case "completion write fails":
-				mappingStore = &memberCleanupFaultStore{MappingStore: h.store, key: memberCleanupKey("member-uid"), value: `"complete"`}
+				mappingStore = &memberCleanupFaultStore{MappingStore: h.store, key: memberCleanupKey("00000000-0000-4000-8000-0000000000e1"), value: `"complete"`}
 			case "confirmed result write fails":
-				mappingStore = &memberCleanupFaultStore{MappingStore: h.store, key: memberCleanupKey("member-uid"), value: `"deleted"`}
+				mappingStore = &memberCleanupFaultStore{MappingStore: h.store, key: memberCleanupKey("00000000-0000-4000-8000-0000000000e1"), value: `"deleted"`}
 			}
-			err := lifecycleEvent(t, "committee_member", "deleted", "member-uid", nil)
+			err := lifecycleEvent(t, "committee_member", "deleted", "00000000-0000-4000-8000-0000000000e1", nil)
 			if window == "complete" || window == "legacy complete" {
 				if err != nil {
 					t.Fatal(err)
@@ -67,13 +67,13 @@ func TestMemberCleanupReplayPreservesReplacement(t *testing.T) {
 				t.Fatal("persistence failure must not report success")
 			}
 			if window == "legacy complete" {
-				if err := h.store.Delete(t.Context(), memberCleanupKey("member-uid")); err != nil {
+				if err := h.store.Delete(t.Context(), memberCleanupKey("00000000-0000-4000-8000-0000000000e1")); err != nil {
 					t.Fatal(err)
 				}
 			}
 			seedReplacementMember(t, h)
 			before := len(h.recordedRequests())
-			err = lifecycleEvent(t, "committee_member", "deleted", "member-uid", nil)
+			err = lifecycleEvent(t, "committee_member", "deleted", "00000000-0000-4000-8000-0000000000e1", nil)
 			if window == "confirmed result write fails" {
 				if !errors.Is(err, errCommitteeCreatePending) {
 					t.Fatalf("uncertain persistence = %v", err)
@@ -86,8 +86,8 @@ func TestMemberCleanupReplayPreservesReplacement(t *testing.T) {
 			}
 			assertReplacementMember(t, h)
 			if window != "confirmed result write fails" {
-				h.assertMapping(t, "committee_member.uid.member-uid", tombstoneMarker)
-				h.assertMapping(t, committeeMemberRecordSFIDKey("member-uid"), tombstoneMarker)
+				h.assertMapping(t, "committee_member.uid.00000000-0000-4000-8000-0000000000e1", tombstoneMarker)
+				h.assertMapping(t, committeeMemberRecordSFIDKey("00000000-0000-4000-8000-0000000000e1"), tombstoneMarker)
 			}
 		})
 	}
@@ -110,12 +110,12 @@ func TestMemberCleanupLostResponseNeverRepeatsDelete(t *testing.T) {
 	if err := createLifecycleMember(t); err != nil {
 		t.Fatal(err)
 	}
-	if err := lifecycleEvent(t, "committee_member", "deleted", "member-uid", nil); !errors.Is(err, errCommitteeCreatePending) {
+	if err := lifecycleEvent(t, "committee_member", "deleted", "00000000-0000-4000-8000-0000000000e1", nil); !errors.Is(err, errCommitteeCreatePending) {
 		t.Fatal(err)
 	}
 	seedReplacementMember(t, h)
 	for i := 0; i < 3; i++ {
-		if err := lifecycleEvent(t, "committee_member", "deleted", "member-uid", nil); !errors.Is(err, errCommitteeCreatePending) {
+		if err := lifecycleEvent(t, "committee_member", "deleted", "00000000-0000-4000-8000-0000000000e1", nil); !errors.Is(err, errCommitteeCreatePending) {
 			t.Fatal(err)
 		}
 	}
@@ -145,18 +145,18 @@ func TestMemberCleanupConcurrentDeliveryHasOneDeleteOwner(t *testing.T) {
 	v1HTTPClient.Transport = concurrentMemberCleanupTransport{
 		base: &lifecycleTransport{base: v1HTTPClient.Transport},
 		duringDelete: func() {
-			if err := lifecycleEvent(t, "committee_member", "deleted", "member-uid", nil); !errors.Is(err, errCommitteeCreatePending) {
+			if err := lifecycleEvent(t, "committee_member", "deleted", "00000000-0000-4000-8000-0000000000e1", nil); !errors.Is(err, errCommitteeCreatePending) {
 				t.Errorf("concurrent cleanup = %v, want pending", err)
 			}
 		},
 	}
-	if err := lifecycleEvent(t, "committee_member", "deleted", "member-uid", nil); err != nil {
+	if err := lifecycleEvent(t, "committee_member", "deleted", "00000000-0000-4000-8000-0000000000e1", nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.recordedRequests()) != 2 {
 		t.Fatal("concurrent cleanup repeated DELETE")
 	}
-	h.assertMapping(t, "committee_member.uid.member-uid", tombstoneMarker)
+	h.assertMapping(t, "committee_member.uid.00000000-0000-4000-8000-0000000000e1", tombstoneMarker)
 }
 
 func TestMemberCleanupDispatchRequiresDurableFence(t *testing.T) {
@@ -165,21 +165,21 @@ func TestMemberCleanupDispatchRequiresDurableFence(t *testing.T) {
 	if err := createLifecycleMember(t); err != nil {
 		t.Fatal(err)
 	}
-	if err := recordCreateDeletion(t.Context(), "committee_member", "member-uid"); err != nil {
+	if err := recordCreateDeletion(t.Context(), "committee_member", "00000000-0000-4000-8000-0000000000e1"); err != nil {
 		t.Fatal(err)
 	}
-	result, _, err := readMemberCreateResult(t.Context(), "member-uid")
+	result, _, err := readMemberCreateResult(t.Context(), "00000000-0000-4000-8000-0000000000e1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	h.store.nextCreateErr = errors.New("synthetic dispatch fence write failure")
-	if err := cleanupRecordedMemberCreate(t.Context(), "member-uid", result); err == nil {
+	if err := cleanupRecordedMemberCreate(t.Context(), "00000000-0000-4000-8000-0000000000e1", result); err == nil {
 		t.Fatal("dispatch persistence failure must retry")
 	}
 	if len(h.recordedRequests()) != 1 {
 		t.Fatal("DELETE was sent without a dispatch fence")
 	}
-	if err := cleanupRecordedMemberCreate(t.Context(), "member-uid", result); err != nil {
+	if err := cleanupRecordedMemberCreate(t.Context(), "00000000-0000-4000-8000-0000000000e1", result); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.recordedRequests()) != 2 {
@@ -195,7 +195,7 @@ type memberCleanupOwnershipRaceStore struct {
 func (s *memberCleanupOwnershipRaceStore) Update(ctx context.Context, key string, value []byte, revision uint64) (uint64, error) {
 	if !s.raced && key == "committee_member.sfid.record-sfid" && string(value) == tombstoneMarker {
 		s.raced = true
-		if _, err := s.Put(ctx, key, []byte("committee-uid:another-owner")); err != nil {
+		if _, err := s.Put(ctx, key, []byte("00000000-0000-4000-8000-0000000000c1:another-owner")); err != nil {
 			return 0, err
 		}
 	}
@@ -209,13 +209,13 @@ func TestMemberCleanupTombstoneCASPreservesConcurrentOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	mappingStore = &memberCleanupOwnershipRaceStore{MappingStore: h.store}
-	if err := lifecycleEvent(t, "committee_member", "deleted", "member-uid", nil); !errors.Is(err, ErrRevisionMismatch) {
+	if err := lifecycleEvent(t, "committee_member", "deleted", "00000000-0000-4000-8000-0000000000e1", nil); !errors.Is(err, ErrRevisionMismatch) {
 		t.Fatalf("CAS race = %v", err)
 	}
-	if err := lifecycleEvent(t, "committee_member", "deleted", "member-uid", nil); !errors.Is(err, errCommitteeCreateManual) {
+	if err := lifecycleEvent(t, "committee_member", "deleted", "00000000-0000-4000-8000-0000000000e1", nil); !errors.Is(err, errCommitteeCreateManual) {
 		t.Fatalf("conflicting retry = %v", err)
 	}
-	h.assertMapping(t, "committee_member.sfid.record-sfid", "committee-uid:another-owner")
+	h.assertMapping(t, "committee_member.sfid.record-sfid", "00000000-0000-4000-8000-0000000000c1:another-owner")
 	if len(h.recordedRequests()) != 2 {
 		t.Fatal("ownership conflict caused a second DELETE")
 	}
@@ -228,7 +228,7 @@ func TestMemberCleanupLegacyPartialFailsClosed(t *testing.T) {
 	}
 	h.seed(t, "committee_member.sfid.record-sfid", tombstoneMarker)
 	seedReplacementMember(t, h)
-	if err := lifecycleEvent(t, "committee_member", "deleted", "member-uid", nil); !errors.Is(err, errCommitteeCreateManual) {
+	if err := lifecycleEvent(t, "committee_member", "deleted", "00000000-0000-4000-8000-0000000000e1", nil); !errors.Is(err, errCommitteeCreateManual) {
 		t.Fatalf("legacy partial cleanup = %v", err)
 	}
 	if len(h.recordedRequests()) != 1 {
@@ -245,7 +245,7 @@ func TestMemberCleanupPrimaryOwnership(t *testing.T) {
 			if err := createLifecycleMember(t); err != nil {
 				t.Fatal(err)
 			}
-			state := memberCleanupState{Primary: true, Rows: []memberCleanupRow{{ID: "record-sfid", CommitteeID: "committee-sfid", ContactID: "contact-sfid"}}}
+			state := memberCleanupState{Primary: true, Rows: []memberCleanupRow{{ID: "record-sfid", CommitteeID: "a0a000000000002AAA", ContactID: "contact-sfid"}}}
 			switch name {
 			case "absent":
 				state.Rows = nil
@@ -254,19 +254,19 @@ func TestMemberCleanupPrimaryOwnership(t *testing.T) {
 			case "deleted original":
 				state.Rows[0].Deleted = true
 			case "duplicates":
-				state.Rows = append(state.Rows, memberCleanupRow{ID: "duplicate", CommitteeID: "committee-sfid", ContactID: "contact-sfid"})
+				state.Rows = append(state.Rows, memberCleanupRow{ID: "duplicate", CommitteeID: "a0a000000000002AAA", ContactID: "contact-sfid"})
 			case "wrong contact":
 				state.Rows[0].ContactID = "someone-else"
 			case "replica":
 				state.Primary = false
 			case "no record ID":
-				result, _, err := readMemberCreateResult(t.Context(), "member-uid")
+				result, _, err := readMemberCreateResult(t.Context(), "00000000-0000-4000-8000-0000000000e1")
 				if err != nil {
 					t.Fatal(err)
 				}
 				result.RecordID = ""
 				encoded, _ := json.Marshal(result)
-				h.seed(t, memberCreateResultKey("member-uid"), string(encoded))
+				h.seed(t, memberCreateResultKey("00000000-0000-4000-8000-0000000000e1"), string(encoded))
 			case "corrupt snapshot":
 				state.Rows[0].ID = ""
 			}
@@ -276,7 +276,7 @@ func TestMemberCleanupPrimaryOwnership(t *testing.T) {
 				}
 				return state, nil
 			}
-			err := lifecycleEvent(t, "committee_member", "deleted", "member-uid", nil)
+			err := lifecycleEvent(t, "committee_member", "deleted", "00000000-0000-4000-8000-0000000000e1", nil)
 			success := name == "original" || name == "absent" || name == "replaced" || name == "deleted original"
 			if (err == nil) != success {
 				t.Fatalf("cleanup = %v", err)
@@ -295,7 +295,7 @@ func TestMemberCleanupPrimaryOwnership(t *testing.T) {
 type parentAttemptReadErrorStore struct{ MappingStore }
 
 func (s parentAttemptReadErrorStore) Get(ctx context.Context, key string) (MappingEntry, error) {
-	if key == committeeCreateAttemptKey("parent-uid") {
+	if key == committeeCreateAttemptKey("00000000-0000-4000-8000-0000000000c2") {
 		return MappingEntry{}, errors.New("synthetic parent attempt read outage")
 	}
 	return s.MappingStore.Get(ctx, key)
@@ -305,28 +305,28 @@ func TestChildCommitteeWaitsForParentRecovery(t *testing.T) {
 	for _, parent := range []string{"pending", "untracked", "corrupt", "tombstoned", "deleted", "wrong project", "transient"} {
 		t.Run(parent, func(t *testing.T) {
 			h := setupSyncTest(t, 201, `{"ID":"child-sfid"}`)
-			h.seed(t, "project.uid.project-uid", "project-sfid")
+			h.seed(t, "project.uid.00000000-0000-4000-8000-0000000000a1", "a0a000000000001AAA")
 			switch parent {
 			case "pending", "wrong project":
-				attempt := committeeCreateAttempt{Version: 1, OperationID: "11111111-2222-4333-8444-555555555555", ProjectSFID: "project-sfid", Fingerprint: committeeCreateFingerprint(recoveryTestPayload()), CreatorHash: committeeCreateHash([]byte("synthetic-sync-client@clients")), StartedAt: time.Now()}
+				attempt := committeeCreateAttempt{Version: 1, OperationID: "11111111-2222-4333-8444-555555555555", ProjectSFID: "a0a000000000001AAA", Fingerprint: committeeCreateFingerprint(recoveryTestPayload()), CreatorHash: committeeCreateHash([]byte("synthetic-sync-client@clients")), StartedAt: time.Now()}
 				if parent == "wrong project" {
 					attempt.ProjectSFID = "other-project"
 				}
 				encoded, _ := json.Marshal(attempt)
-				h.seed(t, committeeCreateAttemptKey("parent-uid"), string(encoded))
+				h.seed(t, committeeCreateAttemptKey("00000000-0000-4000-8000-0000000000c2"), string(encoded))
 			case "corrupt":
-				h.seed(t, committeeCreateAttemptKey("parent-uid"), `{}`)
+				h.seed(t, committeeCreateAttemptKey("00000000-0000-4000-8000-0000000000c2"), `{}`)
 			case "tombstoned":
-				h.seed(t, "committee.uid.parent-uid", tombstoneMarker)
+				h.seed(t, "committee.uid.00000000-0000-4000-8000-0000000000c2", tombstoneMarker)
 			case "deleted":
-				if err := recordCreateDeletion(t.Context(), "committee", "parent-uid"); err != nil {
+				if err := recordCreateDeletion(t.Context(), "committee", "00000000-0000-4000-8000-0000000000c2"); err != nil {
 					t.Fatal(err)
 				}
 			case "transient":
 				mappingStore = parentAttemptReadErrorStore{MappingStore: h.store}
 			}
-			data := map[string]any{"name": "Child Committee", "project_uid": "project-uid", "parent_uid": "parent-uid"}
-			err := syncCommitteeCreateToV1(t.Context(), "child-uid", "project-sfid", data)
+			data := map[string]any{"name": "Child Committee", "project_uid": "00000000-0000-4000-8000-0000000000a1", "parent_uid": "00000000-0000-4000-8000-0000000000c2"}
+			err := syncCommitteeCreateToV1(t.Context(), "00000000-0000-4000-8000-0000000000c4", "a0a000000000001AAA", data)
 			if parent == "pending" && !errors.Is(err, errCommitteeCreatePending) {
 				t.Fatal(err)
 			}
@@ -349,13 +349,13 @@ func TestChildCommitteeWaitsForParentRecovery(t *testing.T) {
 				return
 			}
 			body, _ := json.Marshal(indexingEventBody{Data: data})
-			event, _ := json.Marshal(indexingEvent{ObjectID: "child-uid", Action: "created", Body: body})
+			event, _ := json.Marshal(indexingEvent{ObjectID: "00000000-0000-4000-8000-0000000000c4", Action: "created", Body: body})
 			msg := &fakeMsg{subject: "lfx.committee.created", data: event}
 			newCommitteeEventsIngestHandler(processCommitteeIndexingEvent, processCommitteeMemberIndexingEvent, processCommitteeSettingsIndexingEvent)(msg)
 			if msg.nakCalls != 1 || msg.nakDelay != committeeEventsMappingRetryDelay {
 				t.Fatalf("retry = %+v", msg)
 			}
-			h.seed(t, "committee.uid.parent-uid", "project-sfid:parent-sfid")
+			h.seed(t, "committee.uid.00000000-0000-4000-8000-0000000000c2", "a0a000000000001AAA:parent-sfid")
 			msg = &fakeMsg{subject: "lfx.committee.created", data: event, deliveries: 2}
 			newCommitteeEventsIngestHandler(processCommitteeIndexingEvent, processCommitteeMemberIndexingEvent, processCommitteeSettingsIndexingEvent)(msg)
 			if msg.ackCalls != 1 || len(h.recordedRequests()) != 1 {

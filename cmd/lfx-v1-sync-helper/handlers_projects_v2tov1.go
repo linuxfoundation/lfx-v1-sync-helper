@@ -525,6 +525,11 @@ func handleProjectSettingsUpdated(msg *nats.Msg) {
 		logger.With(errKey, err).ErrorContext(ctx, "failed to unmarshal project_settings.updated event")
 		return
 	}
+	// The project UID becomes a KV key; reject a malformed one (lfx-self-serve-ops#1933).
+	if !isUUID(event.ProjectUID) {
+		logger.With("project_uid_length", len(event.ProjectUID)).WarnContext(ctx, "project_settings.updated project_uid is not a UUID, skipping")
+		return
+	}
 
 	log := logger.With("project_uid", event.ProjectUID, "actor", event.Actor.Username)
 

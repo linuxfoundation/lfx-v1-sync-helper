@@ -74,13 +74,13 @@ func TestMemberToUpdatePayload_PreservesAllMutableFields(t *testing.T) {
 		},
 	}
 
-	p := memberToUpdatePayload(m, "committee-uid", "member-uid", etag)
+	p := memberToUpdatePayload(m, "00000000-0000-4000-8000-0000000000c1", "00000000-0000-4000-8000-0000000000e1", etag)
 
-	if p.UID != "committee-uid" {
-		t.Errorf("UID: got %q, want %q", p.UID, "committee-uid")
+	if p.UID != "00000000-0000-4000-8000-0000000000c1" {
+		t.Errorf("UID: got %q, want %q", p.UID, "00000000-0000-4000-8000-0000000000c1")
 	}
-	if p.MemberUID != "member-uid" {
-		t.Errorf("MemberUID: got %q, want %q", p.MemberUID, "member-uid")
+	if p.MemberUID != "00000000-0000-4000-8000-0000000000e1" {
+		t.Errorf("MemberUID: got %q, want %q", p.MemberUID, "00000000-0000-4000-8000-0000000000e1")
 	}
 	if p.IfMatch == nil || *p.IfMatch != etag {
 		t.Errorf("IfMatch: got %v, want %q", p.IfMatch, etag)
@@ -312,7 +312,7 @@ func TestResolveContactSFIDForMember(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := resolveContactSFIDForMember(ctx, "member-uid-1", prefix, tc.kvGet, tc.v1ObjectLookup)
+			got, err := resolveContactSFIDForMember(ctx, "00000000-0000-4000-8000-0000000000e4", prefix, tc.kvGet, tc.v1ObjectLookup)
 			if tc.wantErr {
 				if err == nil {
 					t.Error("expected an error, got nil")
