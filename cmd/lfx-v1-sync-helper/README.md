@@ -198,6 +198,44 @@ requires tombstoning the old owner's mappings, not deleting the current contact.
 Duplicate or changed ownership, a missing original record ID, and legacy partial
 cleanup without a confirmed result fail closed for manual review.
 
+**Member delete path id (lfx-self-serve-ops#2153):** without a recorded create
+result, a v2 member delete reads the reverse mapping
+`committee_member.uid.<uid>`. v1 matches the DELETE path id against
+`contact_name__c`, so it must be the contact SFID. When the record SFID is known
+(the legacy reverse form whose third field is the record UUID, or the
+`committee_member.record_sfid.<uid>` companion), the `platform-community__c`
+record is read from `v1-objects` and its `contact_name__c` is sent. The record
+must belong to the mapped project and committee and carry a valid contact SFID.
+When a contact-form reverse mapping holds a different contact, the record's
+`committee_member.sfid.<record>` forward mapping must name this member before
+the record's contact is used: another member's mapping falls back to the
+reverse mapping's contact, and a missing one fails closed for manual
+reconciliation, so a stale companion cannot delete another member's row.
+If the record belongs to another project or committee, or has no valid contact
+SFID, a contact SFID in the reverse mapping is used as before (the mismatched
+record SFID is then not used for the echo marker or the forward tombstone,
+since it may belong to another member);
+otherwise the event is ERROR-logged and ACKed for manual reconciliation, with no
+DELETE and no tombstones. With no contact SFID in the reverse mapping, only an
+explicitly deleted record (tombstone value, `_sdc_deleted_at`, `isdeleted`) means the
+v1 row is gone and the mappings are tombstoned without a DELETE; a key missing
+from `v1-objects` (including a native KV delete, which reads as not found) fails
+closed for manual reconciliation. The record SFID is
+never sent as the path id. A v1 404 is accepted as "already deleted" only when
+the re-read record is explicitly deleted; a 404 while the record is still live keeps every
+mapping and retries after a delay, and a record key that went missing is
+ERROR-logged and ACKed for manual reconciliation. If that persists past the consumer's
+delivery limit, the event is ERROR-logged as exhausted and the member stays
+mapped (v2 deleted, v1 live): reconcile it by hand, since the repair job below
+only finds rows with tombstoned mappings. A contact-form reverse mapping with no
+readable record keeps the old behavior. v2 member updates resolve the PATCH
+path id the same way for a legacy record-SFID reverse mapping (v1's PATCH also
+looks the member up by contact and 404s on a record SFID); an explicitly
+deleted record skips the update, and a missing or mismatched one is
+ERROR-logged and ACKed.
+Rows already left live by the old path are listed and repaired by
+`--repair-committee-member-deletes` (below).
+
 An insert-only cleanup record binds the resolved IDs by fingerprint and fences
 dispatch. A confirmed DELETE is CAS-recorded **before** mapping tombstones; retries
 then only finish owner-checked CAS tombstones and record completion. A failed or
@@ -497,6 +535,8 @@ Every one-shot that reads or writes v1-mappings uses the same backend as the dep
 **`--backfill-projects`** — re-emits v1 `salesforce-project__c` rows with no live `project.sfid.*` v1-mappings entry (LFXV2-3220 removed the project allowlist; projects created before 17 Aug 2026 and never modified since were never synced) by re-PUTting the existing `v1-objects` value and letting the running deployment's KV consumer create them. Because that consumer unconditionally ACKs project messages and hard-errors on a missing parent mapping, candidates are re-emitted parent-before-child, level by level (`orderCandidatesByDepth`), rate-limited (`--emit-rate`, default 2.0/s) with a settle-poll between levels. Refuses to start a live run that mixes Formation-staged and non-Formation candidates unless `--exclude-stage-prefix`, `--include-stage-prefix`, or `--allow-formation` is passed. Aborts unless `--force` if live+tombstoned project mappings fall below the safety floor (~1000). Requires only NATS (`NATS_URL`, `AUTH0_CLIENT_ID`) — no v2 API calls. Supports `--dry-run` (candidate/ordering report only — cannot observe the downstream create) and `--limit` (0 = unlimited). End-of-run summary includes: `scanned`, `mappings_live`, `mappings_tombstoned`, `candidates`, `emitted`, `levels`, `formation_candidates`, `remaining_unmapped`, `errors`.
 
 **`--backfill-committee-members`** — re-emits v1 `platform-community__c` rows that have no `committee_member.sfid.*` mapping on a mapped committee (lfx-self-serve-ops#2100), so the running deployment creates them. The member handler ACKs every committee-service rejection, so members rejected because their committee requires an organization (`enable_voting` or `business_email_required`) were never retried. The dry run groups candidates by committee and cause (`org_missing`, `org_not_b2b_no_domain`, `org_lookup_failed`, `not_blocked`, plus report-only `deleted_committee`, `committee_unmapped`, `duplicate_contact`, `committee_not_in_v2`, and `settings_read_error` for a committee whose v2 settings could not be read, which also counts as an error). `duplicate_contact` is a row whose committee already has, or has an earlier unmapped row for, the same contact or the same email (trimmed, case-insensitive), since committee-service allows one member per email per committee. Without `--relax-committee-settings` a live run only re-emits `not_blocked` members. With it, each committee with blocked members is processed alone: its current settings go into a durable hold (`backfill.member_settings.committee.<uid>`), the blocking settings are turned off, its members are re-emitted and awaited (`--settle-timeout`, default 3m), and the recorded values are restored even after a failure. While a hold is active, and for 10 minutes after the restore, the deployment keeps both settings out of v1→v2 and v2→v1 sync. A later run restores any hold an interrupted run left behind and verifies it before processing any committee (relaxing the committee again would replace that hold), and every committee the run relaxes is verified against its hold in v1 and v2. Only one live run at a time (a heartbeat lock in v1-mappings); members whose org lookup hit a database error are reported as `org_lookup_error` and left for a later run. `--committee` and `--exclude-project` scope the run (15- or 18-char SFIDs; the project is the committee's own v1 project, and a value that matches nothing is logged); `--limit` counts committees with members to re-emit (0 = unlimited), and the dry run reports the same `skipped_limit`. A dry run opens the same one-shot store as a live run (no schema apply; `v1_mappings` is never created) and writes nothing to it, so in `dual` and `postgres` mode it still needs Postgres access and an existing `v1_mappings` table; it warns when a live run holds the lock, since that run's relaxed committee reads as `not_blocked`. A hold whose restore keeps failing stops every later live run; after fixing the committee's v2 settings by hand, `--backfill-committee-members --abandon-hold <committee uid>` marks it restored without writing v2 (`--dry-run` shows the recorded and current values). It refuses, dry run included, while v2 cannot be read or a relaxed setting in v2 still differs from the recorded original, unless `--force` is passed, and it rejects the other member-backfill flags, which it would ignore. Requires the v1 DB, Heimdall JWT and `COMMITTEE_SERVICE_URL`, and opens the same v1-mappings store as the deployment (`V1_MAPPINGS_STORE_MODE` and `V1_MAPPINGS_PG*`; postgres in dev and prod), since it waits for the deployment's member mappings and writes the holds its guards read. The deployment must already run the release with the hold guards. Manifest: `manifests/backfill-committee-members-job.yaml`.
+
+**`--repair-committee-member-deletes`** — repairs v1 committee members whose v2 delete was lost before lfx-self-serve-ops#2153 (the record SFID was sent as the DELETE path id, v1 answered 404, and the mappings were tombstoned while the v1 row stayed). Lists every live `platform-community__c` row whose `committee_member.sfid.<record sfid>` forward mapping is tombstoned, with project, committee and contact SFIDs, `lastmodifieddate` and `shared_contact` (no email). The tombstones erased the v2 member UID, so an operator confirms each candidate in v2 and passes it in `--records <sfid,...>`; a live run without `--records` fails. Each listed record is re-read and DELETEd by its contact SFID with the usual `v2_to_v1` delete marker; a record that is not a candidate, has changed project, committee or contact since the scan, or shares its project, committee and contact with any other live row (mapped or not, including another candidate) is refused, since v1 DELETE by contact would remove that row too, and a 404 counts as already absent only when the re-read record is explicitly deleted (still live or missing is an error). Each record is bounded by a 2-minute timeout; a timeout counts as an error, keeps the delete marker (the outcome is unknown) and moves on to the next record. Exits 1 on any error or refused record; an undecodable row is only counted (`undecodable`). Run one instance at a time: the re-checks are not atomic with the DELETE and there is no lease. Paced by `--emit-rate`. Requires the Heimdall JWT and v1 API config (no v1 DB, no Auth0 Management API) and the deployment's v1-mappings store. Summary fields: `scanned`, `soft_deleted`, `undecodable`, `candidates`, `listed`, `deleted`, `already_absent`, `skipped_not_candidate`, `skipped_shared_contact`, `skipped_invalid`, `errors`. Manifest: `manifests/repair-committee-member-deletes-job.yaml`, shipped with `--dry-run`.
 
 The flags are independent and mutually exclusive — run each as a separate Job invocation.
 

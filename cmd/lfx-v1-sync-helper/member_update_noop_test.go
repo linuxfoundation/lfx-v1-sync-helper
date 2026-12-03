@@ -305,9 +305,10 @@ func TestSyncCommitteeMemberUpdateToV1NoopFallback(t *testing.T) {
 	t.Run("record SFID from legacy reverse mapping", func(t *testing.T) {
 		h := setupSyncTest(t, http.StatusOK, `{}`)
 		seedNoopMemberRecord(t, h, noopMemberRecord())
-		// Legacy reverse mappings carry the record SFID, which is also the
-		// PATCH path id.
-		if err := syncCommitteeMemberUpdateToV1(t.Context(), noopMemberUID, noopProjectSFID, noopCommitteeSFID, noopRecordSFID, noopRecordSFID, noopMemberEventData(t)); err != nil {
+		// Legacy reverse mappings carry the record SFID; the dispatcher
+		// resolves the contact SFID for the PATCH path id
+		// (lfx-self-serve-ops#2153) and passes the record SFID along.
+		if err := syncCommitteeMemberUpdateToV1(t.Context(), noopMemberUID, noopProjectSFID, noopCommitteeSFID, noopContactSFID, noopRecordSFID, noopMemberEventData(t)); err != nil {
 			t.Fatalf("syncCommitteeMemberUpdateToV1: %v", err)
 		}
 		assertNoopRequests(t, h, false)
