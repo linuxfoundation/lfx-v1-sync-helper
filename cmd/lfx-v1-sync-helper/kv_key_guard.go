@@ -338,12 +338,11 @@ var v1ReferenceFields = map[string][]v1RefField{
 }
 
 // account__c (the member's organization) is deliberately absent: it never
-// becomes a KV key (lookupV1Org reads the v1 database), and v1 data holds
-// Salesforce "001..." ids, organization-service "lf" + 16 random
-// alphanumerics (lfx-kit GenerateID), other random 18-char ids, and in some
-// rows an organization name instead of an id. A value that is not an account
-// id only fails the org lookup, which leaves the organization empty; it must
-// not drop the member.
+// becomes a KV key (lookupV1Org reads the v1 database). Account ids are
+// Salesforce "001..." ids or organization-service "lf" + 16 random
+// alphanumerics (lfx-kit GenerateID). A value that is not an account id only
+// fails the org lookup, which leaves the organization empty; it must not drop
+// the member.
 
 // isValidV1Ref reports whether s is exactly an id of the given kind, with no
 // surrounding whitespace.

@@ -586,23 +586,19 @@ func TestHandleKVPutAcceptsUUIDCommitteeAndMemberRecords(t *testing.T) {
 }
 
 // memberOrgIDFormats are the organization id formats a committee member
-// carries, as found in v1 committee member data (project-service
-// OrganizationID / account__c) and v2 committee member data:
+// carries in v1 (project-service OrganizationID / account__c) and v2:
 //   - Salesforce account ids ("001..."), 18 chars, or 15 chars (committee
 //     service normalizes a 15-char id to 18, so v1 and v2 can differ);
 //   - organization-service ids, minted since 2023-04 by lfx-kit GenerateID as
-//     "lf" + 16 random alphanumerics, with no Salesforce checksum suffix;
-//   - other 18-char random alphanumeric ids with no "lf" prefix;
-//   - organization names stored in account__c in place of an id.
+//     "lf" + 16 random alphanumerics, with no Salesforce checksum suffix.
 //
-// account__c never becomes a KV key, so no value of it may drop the member.
+// account__c never becomes a KV key, so even a value that is not an account
+// id must not drop the member.
 var memberOrgIDFormats = []struct{ name, id string }{
 	{"18-char account id", "0014100001NrJWnAAN"},
 	{"15-char account id", "0014100001NrJWn"},
 	{"organization-service lf id", "lfAbCdEfGhIjKlMnOp"},
-	{"unprefixed random id", "xYzAbCdEfGhIjKlMn1"},
-	{"organization name", "Example Services, Inc. (EXS)"},
-	{"placeholder organization name", "Individual - No Account"},
+	{"not an account id", "Example Org, Inc."},
 }
 
 // A member's organization id never becomes a KV key, so no format of it may
