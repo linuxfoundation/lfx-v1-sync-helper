@@ -226,20 +226,35 @@ func TestRepairCommitteeMemberDeletesTimeoutIsPerRecord(t *testing.T) {
 	}
 }
 
-// hangingRereadKV answers the first Get and blocks every later one until the
-// context ends, so the repair's post-404 re-read times out.
+// hangingRereadKV answers the first Get of the repaired record and blocks the
+// second until the context ends, so the repair's post-404 re-read times out.
 type hangingRereadKV struct {
 	*fakeKV
+	key  string
 	gets int
 }
 
 func (k *hangingRereadKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
-	k.gets++
-	if k.gets == 1 {
-		return k.fakeKV.Get(ctx, key)
+	if key == k.key {
+		k.gets++
+		if k.gets == 2 {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
 	}
-	<-ctx.Done()
-	return nil, ctx.Err()
+	return k.fakeKV.Get(ctx, key)
+}
+
+// ctxCheckingStore fails Delete on a done context, as a real store would.
+type ctxCheckingStore struct {
+	*listingFakeStore
+}
+
+func (s ctxCheckingStore) Delete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.listingFakeStore.Delete(ctx, key)
 }
 
 func TestRepairCommitteeMemberDeletes404ThenRereadTimeoutRemovesMarker(t *testing.T) {
@@ -247,17 +262,22 @@ func TestRepairCommitteeMemberDeletes404ThenRereadTimeoutRemovesMarker(t *testin
 	origTimeout := repairMemberTimeout
 	t.Cleanup(func() { repairMemberTimeout = origTimeout })
 	repairMemberTimeout = 500 * time.Millisecond
-	v1KV = &hangingRereadKV{fakeKV: h.v1}
+	kv := &hangingRereadKV{fakeKV: h.v1, key: v1CommitteeMemberObjectKeyPrefix + repairRecordOrphan}
+	v1KV = kv
+	mappingStore = ctxCheckingStore{listingFakeStore: mappingStore.(*listingFakeStore)}
 
 	res, err := repairCommitteeMemberDeletes(t.Context(), repairMemberDeletesOpts{emitRate: 100, records: []string{repairRecordOrphan}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if kv.gets != 2 {
+		t.Fatalf("record reads = %d, want 2 (re-read, then post-404 re-read)", kv.gets)
+	}
 	if res.errors != 1 || res.deleted != 0 || res.alreadyAbsent != 0 {
 		t.Errorf("result = %+v; want 1 error", res)
 	}
 	// v1 answered 404, so nothing was deleted: the outcome is known and the
-	// marker must not linger.
+	// marker must be removed, even though the per-record context expired.
 	if consumePendingMarker(t.Context(), markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, repairRecordOrphan) {
 		t.Error("404 with a timed-out re-read left a WAL echo marker")
 	}
