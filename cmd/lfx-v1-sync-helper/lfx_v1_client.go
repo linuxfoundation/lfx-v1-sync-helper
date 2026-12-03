@@ -995,7 +995,18 @@ func updateV1CommitteeMember(ctx context.Context, projectSFID, committeeSFID, me
 	return nil
 }
 
-// deleteV1CommitteeMember removes a member from a committee via the Project Service v2 API.
+// errV1CommitteeMemberNotFound is returned by deleteV1CommitteeMember when v1
+// answers 404: no platform-community__c row matches the project, committee and
+// contact SFID in the path (project-management matches all three exactly).
+// The caller decides whether that proves the member is gone: it does only when
+// the path id is a contact SFID that addressed this member's row
+// (lfx-self-serve-ops#2153).
+var errV1CommitteeMemberNotFound = errors.New("v1 committee member not found")
+
+// deleteV1CommitteeMember removes a member from a committee via the Project
+// Service v2 API. memberSFID must be the member's contact SFID (contact_name__c,
+// the v1 API MemberID), never the platform-community__c record SFID. A 404 is
+// returned as errV1CommitteeMemberNotFound.
 func deleteV1CommitteeMember(ctx context.Context, projectSFID, committeeSFID, memberSFID string) error {
 	apiURL := fmt.Sprintf("%sproject-service/v2/projects/%s/committees/%s/members/%s", cfg.LFXAPIGateway.String(), projectSFID, committeeSFID, memberSFID)
 
@@ -1015,12 +1026,8 @@ func deleteV1CommitteeMember(ctx context.Context, projectSFID, committeeSFID, me
 	respBody, _ := io.ReadAll(resp.Body)
 	logger.DebugContext(ctx, "deleteV1CommitteeMember response", "status", resp.StatusCode, "body", string(respBody))
 
-	// Treat 404 as already-deleted (idempotent — safe for JetStream redelivery when V1
-	// completed the delete but its response was lost).
 	if resp.StatusCode == http.StatusNotFound {
-		logger.With("project_sfid", projectSFID, "committee_sfid", committeeSFID, "member_sfid", memberSFID).
-			InfoContext(ctx, "v1 committee member already absent on delete, treating as success")
-		return nil
+		return fmt.Errorf("%w: project %s committee %s member %s", errV1CommitteeMemberNotFound, projectSFID, committeeSFID, memberSFID)
 	}
 	if resp.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("project service returned status %d deleting member %s from committee %s: %s", resp.StatusCode, memberSFID, committeeSFID, string(respBody))

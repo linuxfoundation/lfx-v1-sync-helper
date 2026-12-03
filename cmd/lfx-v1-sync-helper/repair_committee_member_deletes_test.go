@@ -1,0 +1,159 @@
+// Copyright The Linux Foundation and each contributor to LFX.
+// SPDX-License-Identifier: MIT
+
+package main
+
+import (
+	"net/http"
+	"reflect"
+	"testing"
+)
+
+const (
+	repairRecordOrphan  = "11111111-0000-4000-8000-000000000001" // live row, tombstoned forward
+	repairRecordMapped  = "22222222-0000-4000-8000-000000000002" // live row, live forward
+	repairRecordShared  = "33333333-0000-4000-8000-000000000003" // tombstoned forward, contact shared with a mapped row
+	repairRecordDeleted = "44444444-0000-4000-8000-000000000004" // soft-deleted row, tombstoned forward
+	repairContactShared = "003000000000009AAA"
+)
+
+// setupRepairTest seeds v1-objects (in the KV fake and the scan) and a
+// listing mapping store, and returns the harness.
+func setupRepairTest(t *testing.T, status int) *syncTestHarness {
+	t.Helper()
+	h := setupSyncTest(t, status, "")
+	reconcileTestLogger(t)
+	store := newListingFakeStore(map[string]string{
+		repairMemberForwardPrefix + repairRecordOrphan:  tombstoneMarker,
+		repairMemberForwardPrefix + repairRecordMapped:  "committee-uid:other-member",
+		repairMemberForwardPrefix + repairRecordShared:  tombstoneMarker,
+		repairMemberForwardPrefix + repairRecordDeleted: tombstoneMarker,
+	})
+	mappingStore = store
+	h.store = store.fakeMappingStore
+
+	rows := map[string][]byte{
+		repairRecordOrphan:  deleteTestRecordJSON(t, map[string]any{"sfid": repairRecordOrphan}),
+		repairRecordMapped:  deleteTestRecordJSON(t, map[string]any{"sfid": repairRecordMapped, "contact_name__c": repairContactShared}),
+		repairRecordShared:  deleteTestRecordJSON(t, map[string]any{"sfid": repairRecordShared, "contact_name__c": repairContactShared}),
+		repairRecordDeleted: deleteTestRecordJSON(t, map[string]any{"sfid": repairRecordDeleted, "_sdc_deleted_at": "2026-12-01T00:00:00Z"}),
+	}
+	scanned := map[string][]byte{}
+	for record, raw := range rows {
+		h.v1.data[v1CommitteeMemberObjectKeyPrefix+record] = raw
+		scanned[repairMemberObjectsSubjectPx+record] = raw
+	}
+	failOnMappingsScan(t, map[string]map[string][]byte{repairMemberObjectsStream: scanned})
+	return h
+}
+
+func TestRepairCommitteeMemberDeletesDryRunListsCandidatesOnly(t *testing.T) {
+	h := setupRepairTest(t, http.StatusNoContent)
+	res, err := repairCommitteeMemberDeletes(t.Context(), repairMemberDeletesOpts{dryRun: true, emitRate: 100, records: []string{repairRecordOrphan}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.scanned != 4 || res.softDeleted != 1 || res.candidates != 2 || res.deleted != 0 || res.failed() {
+		t.Errorf("result = %+v; want scanned 4, soft_deleted 1, candidates 2, nothing deleted", res)
+	}
+	if len(h.recordedRequests()) != 0 {
+		t.Error("dry run sent an HTTP request")
+	}
+}
+
+func TestRepairCommitteeMemberDeletesFindsCandidates(t *testing.T) {
+	setupRepairTest(t, http.StatusNoContent)
+	var res repairMemberDeletesResult
+	got, err := findMemberDeleteCandidates(t.Context(), &res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var records []string
+	shared := map[string]bool{}
+	for _, c := range got {
+		records = append(records, c.recordSFID)
+		shared[c.recordSFID] = c.sharedContact
+	}
+	if want := []string{repairRecordOrphan, repairRecordShared}; !reflect.DeepEqual(records, want) {
+		t.Errorf("candidates = %v, want %v", records, want)
+	}
+	if shared[repairRecordOrphan] || !shared[repairRecordShared] {
+		t.Errorf("shared_contact = %v; want only %s", shared, repairRecordShared)
+	}
+}
+
+func TestRepairCommitteeMemberDeletesLiveRequiresRecords(t *testing.T) {
+	h := setupRepairTest(t, http.StatusNoContent)
+	if _, err := repairCommitteeMemberDeletes(t.Context(), repairMemberDeletesOpts{emitRate: 100}); err == nil {
+		t.Fatal("live run without --records should fail")
+	}
+	if len(h.recordedRequests()) != 0 {
+		t.Error("live run without --records sent an HTTP request")
+	}
+}
+
+func TestRepairCommitteeMemberDeletesLiveDeletesListedByContact(t *testing.T) {
+	h := setupRepairTest(t, http.StatusNoContent)
+	res, err := repairCommitteeMemberDeletes(t.Context(), repairMemberDeletesOpts{emitRate: 100, records: []string{repairRecordOrphan}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.deleted != 1 || res.failed() {
+		t.Errorf("result = %+v; want 1 deleted", res)
+	}
+	assertSyncRequest(t, h, http.MethodDelete, deleteTestPath+deleteTestContact, nil)
+	if !consumePendingMarker(t.Context(), markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, repairRecordOrphan) {
+		t.Error("repair delete did not leave a WAL echo marker")
+	}
+}
+
+func TestRepairCommitteeMemberDeletesRefusesUnsafeRecords(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		record string
+		check  func(repairMemberDeletesResult) bool
+	}{
+		{"mapped record", repairRecordMapped, func(r repairMemberDeletesResult) bool { return r.skippedNotCandidate == 1 }},
+		{"soft-deleted record", repairRecordDeleted, func(r repairMemberDeletesResult) bool { return r.skippedNotCandidate == 1 }},
+		{"unknown record", "55555555-0000-4000-8000-000000000005", func(r repairMemberDeletesResult) bool { return r.skippedNotCandidate == 1 }},
+		{"shared contact", repairRecordShared, func(r repairMemberDeletesResult) bool { return r.skippedSharedContact == 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := setupRepairTest(t, http.StatusNoContent)
+			res, err := repairCommitteeMemberDeletes(t.Context(), repairMemberDeletesOpts{emitRate: 100, records: []string{tc.record}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.check(res) || !res.failed() || res.deleted != 0 {
+				t.Errorf("result = %+v", res)
+			}
+			if len(h.recordedRequests()) != 0 {
+				t.Error("unsafe record sent an HTTP request")
+			}
+		})
+	}
+}
+
+func TestRepairCommitteeMemberDeletes404OnLiveRecordIsAnError(t *testing.T) {
+	h := setupRepairTest(t, http.StatusNotFound)
+	res, err := repairCommitteeMemberDeletes(t.Context(), repairMemberDeletesOpts{emitRate: 100, records: []string{repairRecordOrphan}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.errors != 1 || res.deleted != 0 || res.alreadyAbsent != 0 {
+		t.Errorf("result = %+v; want 1 error", res)
+	}
+	if len(h.recordedRequests()) != 1 {
+		t.Fatalf("requests = %d, want 1", len(h.recordedRequests()))
+	}
+	if consumePendingMarker(t.Context(), markerV2ToV1, markerOpDelete, markerResourceCommitteeMember, repairRecordOrphan) {
+		t.Error("failed repair delete left a WAL echo marker")
+	}
+}
+
+func TestParseRepairRecordList(t *testing.T) {
+	got := parseRepairRecordList(" a, b,,a ,c ")
+	if want := []string{"a", "b", "c"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}

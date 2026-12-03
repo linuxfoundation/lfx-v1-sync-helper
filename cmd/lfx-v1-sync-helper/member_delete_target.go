@@ -1,0 +1,153 @@
+// Copyright The Linux Foundation and each contributor to LFX.
+// SPDX-License-Identifier: MIT
+
+// The lfx-v1-sync-helper service.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/linuxfoundation/lfx-v1-sync-helper/internal/sfid"
+)
+
+// memberDeleteTarget is the v1 row a v2→v1 committee member delete removes
+// (lfx-self-serve-ops#2153).
+//
+// v1's DELETE .../committees/{c}/members/{id} matches project_name__c,
+// collaboration_name__c and contact_name__c exactly, so {id} must be the
+// member's contact SFID. The platform-community__c record SFID that legacy
+// reverse mappings hold never matches, and v1 answers 404.
+type memberDeleteTarget struct {
+	// ContactSFID is the DELETE path id. Empty only when AlreadyAbsent.
+	ContactSFID string
+	// RecordSFID is the platform-community__c record SFID, when known. It keys
+	// the forward mapping, the companion tombstone and the v2_to_v1 marker.
+	RecordSFID string
+	// RecordLive reports that the record was read from v1-objects, was live,
+	// and belongs to the mapped project and committee; ContactSFID is its
+	// contact_name__c. A 404 is then re-checked against the record.
+	RecordLive bool
+	// AlreadyAbsent reports that the record is missing or soft-deleted in
+	// v1-objects and no contact SFID is known: the row is gone and there is
+	// nothing to DELETE.
+	AlreadyAbsent bool
+	// ContactSource names where ContactSFID came from, for logs.
+	ContactSource string
+}
+
+// resolveCommitteeMemberDeleteTarget resolves the contact SFID to DELETE for a
+// v2 committee member, from its parsed reverse mapping (exactly one of
+// recordSFID and contactSFID is set by parseCommitteeMemberReverseMapping).
+//
+//   - The record SFID is the reverse mapping's UUID field or, for a
+//     contact-form reverse mapping, the committee_member.record_sfid.<uid>
+//     companion.
+//   - With a record SFID, the v1-objects record is read. A live record must
+//     belong to the mapped project and committee and carry a valid contact
+//     SFID, which is used (it is what v1 matches now, even if the reverse
+//     mapping holds an older contact). A missing or soft-deleted record means
+//     the row is gone: AlreadyAbsent, unless the reverse mapping holds a
+//     contact SFID, which is then DELETEd as before (v1 is authoritative; the
+//     replica may lag).
+//   - Without a record SFID the reverse mapping's contact SFID is used.
+//
+// The record SFID is never returned as the contact SFID. Store and v1-objects
+// read failures are returned for redelivery. A record that cannot be matched
+// to the mapping returns errCommitteeCreateManual (ERROR-logged and ACKed),
+// so no DELETE is sent and no mapping is tombstoned.
+func resolveCommitteeMemberDeleteTarget(ctx context.Context, memberUID, projectSFID, committeeSFID, recordSFID, contactSFID string) (memberDeleteTarget, error) {
+	target := memberDeleteTarget{RecordSFID: recordSFID}
+	if target.RecordSFID == "" {
+		companion, err := readCommitteeMemberRecordSFIDForDelete(ctx, memberUID)
+		if err != nil {
+			return memberDeleteTarget{}, err
+		}
+		target.RecordSFID = companion
+	}
+
+	if target.RecordSFID == "" || v1KV == nil {
+		if contactSFID == "" {
+			return memberDeleteTarget{}, fmt.Errorf("%w: committee member %s has no contact SFID and its v1 record cannot be read", errCommitteeCreateManual, memberUID)
+		}
+		target.ContactSFID, target.ContactSource = contactSFID, "reverse_mapping"
+		return target, nil
+	}
+
+	record, found, err := getV1ObjectData(ctx, v1CommitteeMemberObjectKeyPrefix+target.RecordSFID)
+	if err != nil {
+		return memberDeleteTarget{}, fmt.Errorf("read v1 committee member record %s: %w", target.RecordSFID, err)
+	}
+	if !found {
+		if contactSFID == "" {
+			target.AlreadyAbsent, target.ContactSource = true, "record_absent"
+			return target, nil
+		}
+		target.ContactSFID, target.ContactSource = contactSFID, "reverse_mapping"
+		return target, nil
+	}
+
+	recordContact, err := v1MemberRecordDeleteContact(record, projectSFID, committeeSFID)
+	if err != nil {
+		return memberDeleteTarget{}, fmt.Errorf("%w: v1 committee member record %s: %w", errCommitteeCreateManual, target.RecordSFID, err)
+	}
+	if contactSFID != "" && !sfidsEqual(contactSFID, recordContact) {
+		logger.With("member_uid", memberUID, "record_sfid", target.RecordSFID, "mapping_contact_sfid", contactSFID, "record_contact_sfid", recordContact).
+			WarnContext(ctx, "committee member reverse mapping contact differs from the v1 record, deleting by the record's contact")
+	}
+	target.ContactSFID, target.RecordLive, target.ContactSource = recordContact, true, "v1_record"
+	return target, nil
+}
+
+// v1MemberRecordDeleteContact returns the contact_name__c of a live
+// platform-community__c record after checking that it belongs to the mapped
+// project and committee.
+func v1MemberRecordDeleteContact(record map[string]any, projectSFID, committeeSFID string) (string, error) {
+	committee, _ := record["collaboration_name__c"].(string)
+	if !sfidsEqual(committee, committeeSFID) {
+		return "", fmt.Errorf("record committee %q does not match mapped committee %q", committee, committeeSFID)
+	}
+	project, _ := record["project_name__c"].(string)
+	if !sfidsEqual(project, projectSFID) {
+		return "", fmt.Errorf("record project %q does not match mapped project %q", project, projectSFID)
+	}
+	contact, _ := record["contact_name__c"].(string)
+	contact = strings.TrimSpace(contact)
+	if contact == "" || isUUID(contact) || !sfid.IsValid(contact) {
+		return "", fmt.Errorf("record has no valid contact SFID (%q)", contact)
+	}
+	return contact, nil
+}
+
+// readCommitteeMemberRecordSFIDForDelete reads the record-sfid companion with
+// bounded retries. Unlike resolveCommitteeMemberRecordSFID it returns store
+// failures, so the delete is redelivered rather than sent without the record
+// check. A missing or tombstoned companion is "".
+func readCommitteeMemberRecordSFIDForDelete(ctx context.Context, memberUID string) (string, error) {
+	entry, err := getMappingEntryWithRetry(ctx, committeeMemberRecordSFIDKey(memberUID))
+	if errors.Is(err, ErrKeyNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read committee member record sfid mapping for %s: %w", memberUID, err)
+	}
+	if isTombstonedMapping(entry.Value) {
+		return "", nil
+	}
+	return strings.TrimSpace(string(entry.Value)), nil
+}
+
+// v1MemberRecordStillLive re-reads the target's record after v1 answered 404.
+// A live record means the 404 does not prove the row is gone: it may still
+// exist under a contact that changed since the mapping was read, or the
+// replica may not have caught up with a delete by someone else. The caller
+// retries, and the redelivery resolves the contact from the fresh record.
+func v1MemberRecordStillLive(ctx context.Context, recordSFID string) (bool, error) {
+	_, found, err := getV1ObjectData(ctx, v1CommitteeMemberObjectKeyPrefix+recordSFID)
+	if err != nil {
+		return false, fmt.Errorf("re-read v1 committee member record %s: %w", recordSFID, err)
+	}
+	return found, nil
+}

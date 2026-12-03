@@ -84,6 +84,8 @@ func main() {
 	var doBackfillCommitteeMemberMappings = flag.Bool("backfill-committee-member-mappings", false, "repair committee-member reverse mappings that store the record sfid instead of the contact SFID, then exit")
 	var doBackfillCommitteeMemberNames = flag.Bool("backfill-committee-member-names", false, "populate first_name/last_name on V2 committee members that have no name (members without an LFX account at sync time), then exit")
 	var doReconcileCommitteeMemberVoting = flag.Bool("reconcile-committee-member-voting", false, "reconcile V2 committee member voting status into v1 (v2 wins) and backfill missing record-sfid member mappings, then exit")
+	var doRepairCommitteeMemberDeletes = flag.Bool("repair-committee-member-deletes", false, "list live v1 committee members whose forward mapping is tombstoned (v2 delete lost, lfx-self-serve-ops#2153) and, on a live run, delete the --records listed in v1, then exit")
+	var repairRecords = flag.String("records", "", "comma-separated platform-community__c record SFIDs to delete in v1 (required on a live --repair-committee-member-deletes run)")
 	var doBackfillV1MappingsToPG = flag.Bool("backfill-v1-mappings-to-postgres", false, "copy the v1-mappings NATS KV bucket into the Postgres v1_mappings table, then exit (LFXV2-2985)")
 	var doBackfillProjects = flag.Bool("backfill-projects", false, "re-emit v1 projects that have no v2 mapping so the running deployment creates them, then exit")
 	var doBackfillFormationLeads = flag.Bool("backfill-formation-leads", false, "reconcile Formation Lead in v2 settings for mapped v1 projects, then exit")
@@ -101,7 +103,7 @@ func main() {
 	var projectStaffReportPath = flag.String("project-staff-report", "", "new file (must not exist, created 0600) for the identity-redacted project staff report; required for a report-only run (applicable with --reconcile-project-staff-file)")
 	var applyProjectStaff = flag.Bool("apply-project-staff", false, "PATCH v1 for the roles approved in --project-staff-approved-plan (applicable with --reconcile-project-staff-file)")
 	var projectStaffApprovedPlan = flag.String("project-staff-approved-plan", "", "reviewed project staff report with per-role approvals; required with --apply-project-staff")
-	var emitRate = flag.Float64("emit-rate", 2.0, "maximum record re-emits (or v1 PATCHes) per second (applicable with --backfill-projects, --backfill-committees, --backfill-committee-members, --reconcile-committee-member-voting, and --apply-project-staff)")
+	var emitRate = flag.Float64("emit-rate", 2.0, "maximum record re-emits (or v1 PATCHes) per second (applicable with --backfill-projects, --backfill-committees, --backfill-committee-members, --reconcile-committee-member-voting, --repair-committee-member-deletes, and --apply-project-staff)")
 	var allowFormation = flag.Bool("allow-formation", false, "allow formation-staged projects in the same run as non-formation projects (applicable with --backfill-projects)")
 	var checkSlugs = flag.Bool("check-slugs", false, "skip candidates whose slug already resolves to a v2 project (applicable with --backfill-projects)")
 	var checkCommitteeNames = flag.Bool("check-committee-names", false, "skip candidates whose project UID + name already resolves to a v2 committee via lfx.committee-api.name_to_uid (applicable with --backfill-committees)")
@@ -109,7 +111,7 @@ func main() {
 	var syncUser = flag.String("sync-user", "", "sync profile and alternate emails for a single user by username, then exit")
 	var syncUsersFile = flag.String("sync-users-file", "", "sync profile and alternate emails for each username listed in a file (one per line), then exit")
 	var syncCommittee = flag.String("sync-committee", "", "sync a single committee from v2 to v1 by its v2 UID (repairs a committee with no committee.uid.* mapping at all), then exit")
-	var dryRun = flag.Bool("dry-run", false, "log changes without writing them (applicable with --backfill-*, --reconcile-committee-member-voting, --sync-user, --sync-users-file, and --sync-committee; rejected with --apply-project-staff)")
+	var dryRun = flag.Bool("dry-run", false, "log changes without writing them (applicable with --backfill-*, --reconcile-committee-member-voting, --repair-committee-member-deletes, --sync-user, --sync-users-file, and --sync-committee; rejected with --apply-project-staff)")
 	var backfillLimit = flag.Int("limit", 1000, "maximum number of records to process per backfill run: projects for --backfill-projects, committees for --backfill-committees and --backfill-committee-members (0 = unlimited)")
 	var auth0Rate = flag.Float64("auth0-rate", defaultAuth0RateLimit, "users per second to pace the --sync-users-file loop")
 
@@ -161,13 +163,17 @@ func main() {
 		dryRun:           *dryRun,
 		emitRate:         *emitRate,
 	}
-	for _, b := range []bool{*doBackfillACSProject, *doBackfillACSOrg, *doBackfillWorkspaces, *syncUser != "", *syncUsersFile != "", *syncCommittee != "", *doBackfillCommitteeMemberMappings, *doBackfillCommitteeMemberNames, *doReconcileCommitteeMemberVoting, *doBackfillV1MappingsToPG, *doBackfillProjects, *doBackfillFormationLeads, *doBackfillProjectClassifications, *doBackfillCommittees, *doBackfillCommitteeMembers, staffOpts.requested()} {
+	for _, b := range []bool{*doBackfillACSProject, *doBackfillACSOrg, *doBackfillWorkspaces, *syncUser != "", *syncUsersFile != "", *syncCommittee != "", *doBackfillCommitteeMemberMappings, *doBackfillCommitteeMemberNames, *doReconcileCommitteeMemberVoting, *doRepairCommitteeMemberDeletes, *doBackfillV1MappingsToPG, *doBackfillProjects, *doBackfillFormationLeads, *doBackfillProjectClassifications, *doBackfillCommittees, *doBackfillCommitteeMembers, staffOpts.requested()} {
 		if b {
 			oneShotCount++
 		}
 	}
 	if oneShotCount > 1 {
 		fmt.Fprintln(os.Stderr, "error: one-shot --backfill-*, --reconcile-*, --sync-user, --sync-users-file, and --sync-committee modes are mutually exclusive")
+		os.Exit(2)
+	}
+	if *repairRecords != "" && !*doRepairCommitteeMemberDeletes {
+		fmt.Fprintln(os.Stderr, "error: --records is only valid with --repair-committee-member-deletes")
 		os.Exit(2)
 	}
 
@@ -195,9 +201,10 @@ func main() {
 	// Every other mode, including --backfill-acs-project, --backfill-acs-org,
 	// --backfill-committee-member-names and --reconcile-committee-member-voting,
 	// needs full config and the JWT, Goa and v1 API clients.
-	// --reconcile-committee-member-voting never reads the v1 platform database
-	// or calls the Auth0 Management API, so it skips those two clients and the
-	// Job pod does not need their credentials.
+	// --reconcile-committee-member-voting and --repair-committee-member-deletes
+	// never read the v1 platform database or call the Auth0 Management API, so
+	// they skip those two clients and the Job pod does not need their
+	// credentials.
 	// --backfill-committee-members reads v2 committee settings and v1
 	// organizations from the v1 platform database, but never calls the v1 API
 	// or the Auth0 Management API, so it skips those two clients.
@@ -221,7 +228,7 @@ func main() {
 				os.Exit(2)
 			}
 		}
-		if !*doReconcileCommitteeMemberVoting && !*doBackfillFormationLeads && !*doBackfillProjectClassifications {
+		if !*doReconcileCommitteeMemberVoting && !*doRepairCommitteeMemberDeletes && !*doBackfillFormationLeads && !*doBackfillProjectClassifications {
 			if err := initV1DB(context.Background(), cfg); err != nil {
 				logger.With(errKey, err).Error("error initializing v1 platform database connection")
 				os.Exit(1)
@@ -241,7 +248,7 @@ func main() {
 				os.Exit(1)
 			}
 		}
-		if !*doReconcileCommitteeMemberVoting && staffInput == nil && !*doBackfillFormationLeads && !*doBackfillProjectClassifications && !*doBackfillCommitteeMembers {
+		if !*doReconcileCommitteeMemberVoting && !*doRepairCommitteeMemberDeletes && staffInput == nil && !*doBackfillFormationLeads && !*doBackfillProjectClassifications && !*doBackfillCommitteeMembers {
 			if err := initAuth0MgmtClient(cfg); err != nil {
 				logger.With(errKey, err).Error("error initializing Auth0 Management API client")
 				os.Exit(1)
@@ -687,6 +694,25 @@ func main() {
 			exitOneShot(1)
 		}
 		logger.With(res.logFields()...).Info("committee-member voting reconciliation completed successfully")
+		exitOneShot(0)
+	}
+
+	// Handle --repair-committee-member-deletes: list v1 committee members left
+	// live by a lost v2 delete (lfx-self-serve-ops#2153) and, on a live run,
+	// delete the listed records in v1, then exit.
+	if *doRepairCommitteeMemberDeletes {
+		records := parseRepairRecordList(*repairRecords)
+		logger.With("dry_run", *dryRun, "emit_rate", *emitRate, "records", records).Info("starting committee-member delete repair")
+		res, err := repairCommitteeMemberDeletes(ctx, repairMemberDeletesOpts{dryRun: *dryRun, emitRate: *emitRate, records: records})
+		if err != nil {
+			logger.With(append(res.logFields(), errKey, err)...).Error("error during committee-member delete repair")
+			exitOneShot(1)
+		}
+		if res.failed() {
+			logger.With(res.logFields()...).Error("committee-member delete repair completed with errors or skipped records")
+			exitOneShot(1)
+		}
+		logger.With(res.logFields()...).Info("committee-member delete repair completed successfully")
 		exitOneShot(0)
 	}
 

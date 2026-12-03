@@ -1,0 +1,168 @@
+# Copyright The Linux Foundation and each contributor to LFX.
+# SPDX-License-Identifier: MIT
+#
+# One-shot Job to repair v1 committee members whose v2 delete was lost
+# (lfx-self-serve-ops#2153). Before the fix, a v2 delete of a member whose
+# reverse mapping still held the platform-community__c record SFID sent that
+# record SFID as the v1 DELETE path id; v1 matches on the contact SFID,
+# answered 404, and the sync tombstoned the member's forward, companion and
+# reverse mappings while the v1 row stayed on the roster.
+#
+# The job scans the platform-community__c v1-objects records and the
+# committee_member.sfid.* mappings and lists every live v1 row whose forward
+# mapping is tombstoned (with project, committee, contact, email and
+# lastmodifieddate). The tombstones erased the v2 member UID, so the job cannot
+# prove a v2 delete was intended: confirm each candidate in Self Serve / v2
+# (member absent on purpose) before deleting it.
+#
+# A live run deletes only the record SFIDs passed in --records, by the
+# record's contact SFID, after re-reading the record and the forward mapping.
+# It refuses a record that is not a candidate, has changed, or whose contact
+# has another mapped row on the same committee (v1 DELETE by contact would
+# remove that member too). A 404 counts as already absent only when the
+# record is no longer live. The job exits 1 on any error or refused record.
+#
+# One-shot: applied manually via kubectl — NOT managed by ArgoCD.
+#
+# Dry run (default): "--dry-run" is already in args — apply as-is to list
+# candidates.
+# Live run: remove "--dry-run" and add "--records=<sfid>,<sfid>,..." with the
+# confirmed record SFIDs. DELETEs are paced by --emit-rate (default 2/s).
+# Expected sequence: dry run, live run, then a second dry run that no longer
+# lists the deleted records.
+#
+# Deploy with:
+#   # If the Job already exists (e.g. from a prior dry run), delete it first —
+#   # a completed Job's pod template is immutable and re-applying will fail:
+#   kubectl --context lfx-v2-prod -n v1-sync-helper delete job repair-committee-member-deletes --ignore-not-found
+#   kubectl --context lfx-v2-prod -n v1-sync-helper apply -f manifests/repair-committee-member-deletes-job.yaml
+#
+# Monitor:
+#   kubectl --context lfx-v2-prod -n v1-sync-helper logs -f --timestamps=true job/repair-committee-member-deletes
+#
+# Abort:
+#   kubectl --context lfx-v2-prod -n v1-sync-helper delete job repair-committee-member-deletes
+#
+# Auto-cleans after 1h via ttlSecondsAfterFinished.
+#
+# Mapping store: this Job reads (and, for the repair jobs, writes) the same
+# v1-mappings backend as the deployment. dev and prod run
+# V1_MAPPINGS_STORE_MODE=postgres (lfx-v2-argocd
+# values/<env>/lfx-v1-sync-helper.yaml), so the Job sets the same mode and the
+# Postgres fields from v1-sync-helper-secrets. Keep the mode equal to the
+# deployment's: in kv mode against a postgres deployment the Job reads stale
+# mappings (a re-emit backfill would re-create records that are already
+# mapped) and writes where the deployment never reads. The Job never creates
+# the v1_mappings table; it fails if the table is missing.
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: repair-committee-member-deletes
+  namespace: v1-sync-helper
+  labels:
+    app.kubernetes.io/name: lfx-v1-sync-helper
+    app.kubernetes.io/component: backfill
+spec:
+  ttlSecondsAfterFinished: 3600
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: lfx-v1-sync-helper
+        app.kubernetes.io/component: backfill
+    spec:
+      restartPolicy: Never
+      serviceAccountName: v1-sync-helper-sa
+      containers:
+        - name: backfill
+          # XXX: Replace with the image SHA for the release you want to run against.
+          # Find the current prod image with:
+          #   kubectl --context lfx-v2-prod -n v1-sync-helper get deployment \
+          #     -o jsonpath='{.items[0].spec.template.spec.containers[0].image}'
+          image: ghcr.io/linuxfoundation/lfx-v1-sync-helper/lfx-v1-sync-helper:0.15.0
+          imagePullPolicy: IfNotPresent
+          args: ["--repair-committee-member-deletes", "--dry-run"]
+          env:
+            # --- actually used by this job ---
+            # v1-mappings store — must match the deployment (postgres in dev and
+            # prod). Same Secret and keys as the chart's database.external "fields"
+            # shape.
+            - name: V1_MAPPINGS_STORE_MODE
+              value: "postgres"
+            - name: V1_MAPPINGS_PGHOST
+              valueFrom:
+                secretKeyRef:
+                  key: host
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGPORT
+              valueFrom:
+                secretKeyRef:
+                  key: port
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGUSER
+              valueFrom:
+                secretKeyRef:
+                  key: username
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: password
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGDATABASE
+              valueFrom:
+                secretKeyRef:
+                  key: dbname
+                  name: v1-sync-helper-secrets
+            - name: NATS_URL
+              value: "nats://lfx-platform-nats.lfx.svc.cluster.local:4222"
+            - name: HEIMDALL_JWKS_URL
+              value: "http://lfx-platform-heimdall.lfx.svc.cluster.local:4457/.well-known/jwks"
+            - name: HEIMDALL_KEY_ID
+              value: "prod-rsa-2025-12-12-001"
+            - name: HEIMDALL_CLIENT_ID
+              value: "N36DA2hiUeMHN4XuaSggrJH3ELA2Ss31"
+            - name: USE_MSGPACK
+              value: "1"
+            - name: HEIMDALL_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: key.pem
+                  name: heimdall-signer-cert-ad-hoc
+            # v1 project-service DELETEs. LFX_API_GW defaults to the DEV gateway
+            # when unset, so it must be set explicitly here.
+            - name: LFX_API_GW
+              value: "https://api-gw.platform.linuxfoundation.org/"
+            - name: AUTH0_TENANT
+              value: "linuxfoundation"
+            - name: AUTH0_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  key: client_id
+                  name: v1-sync-helper-secrets
+            - name: AUTH0_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: client_private_key
+                  name: v1-sync-helper-secrets
+            # --- required by LoadConfig() but not used by this job ---
+            - name: COMMITTEE_SERVICE_URL
+              value: "http://lfx-v2-committee-service.committee-service.svc.cluster.local:8080"
+            - name: PROJECT_SERVICE_URL
+              value: "http://lfx-v2-project-service.project-service.svc.cluster.local:8080"
+            # No V1_DB_*: this job skips the v1 platform database client.
+            # Optional: raise if logs show scan-timeout warnings. Defaults to 2m.
+            # - name: NATS_FETCH_MAX_WAIT
+            #   value: "2m"
+          resources:
+            requests:
+              memory: "128Mi"
+              cpu: "10m"
+            limits:
+              # Holds every platform-community__c record and committee-member
+              # forward mapping in memory.
+              memory: "2Gi"
+              cpu: "200m"
+          securityContext:
+            allowPrivilegeEscalation: false
