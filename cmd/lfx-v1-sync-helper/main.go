@@ -33,6 +33,10 @@ const (
 	// User SFID lookup subjects for resolving v1 platform user SFIDs by username or email.
 	lookupUserSFIDByUsernameSubject = "lfx.lookup_v1_user_sfid.by_username"
 	lookupUserSFIDByEmailSubject    = "lfx.lookup_v1_user_sfid.by_email"
+	// Meeting-invite e-mail lookup subject: an LF username in, the address the
+	// person chose for meeting invitations out. Interim until the preference
+	// has a v2 store (linuxfoundation/lfx-self-serve-ops#2128).
+	lookupUserMeetingEmailByUsernameSubject = "lfx.lookup_v1_user_meeting_email.by_username"
 	// Allow a full 65-second committee-event handler to finish before the
 	// NATS connection closes. The pod grace period also covers mirror draining.
 	gracefulShutdownSeconds = 75
@@ -881,6 +885,13 @@ func main() {
 	_, err = natsConn.QueueSubscribe(lookupUserSFIDByEmailSubject, natsQueue, userSFIDByEmailHandler)
 	if err != nil {
 		logger.With(errKey, err, "subject", lookupUserSFIDByEmailSubject).Error("error subscribing to user SFID by email lookup subject")
+		os.Exit(1)
+	}
+	// Subscribe to the meeting-invite e-mail lookup by username (interim, see
+	// lookupUserMeetingEmailByUsernameSubject).
+	_, err = natsConn.QueueSubscribe(lookupUserMeetingEmailByUsernameSubject, natsQueue, userMeetingEmailByUsernameHandler)
+	if err != nil {
+		logger.With(errKey, err, "subject", lookupUserMeetingEmailByUsernameSubject).Error("error subscribing to user meeting email by username lookup subject")
 		os.Exit(1)
 	}
 

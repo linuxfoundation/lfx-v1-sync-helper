@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -30,6 +31,9 @@ type DynamoDBStreamEvent struct {
 	Keys                    map[string]interface{} `json:"keys,omitempty"`
 	NewImage                map[string]interface{} `json:"new_image,omitempty"`
 	OldImage                map[string]interface{} `json:"old_image,omitempty"`
+	// ImagesOmitted lists images the consumer dropped to fit the event in one
+	// NATS message. A REMOVE without old_image is handled from the stored entry.
+	ImagesOmitted []string `json:"images_omitted,omitempty"`
 }
 
 // IsValid returns true when the event has enough information to be actionable.
@@ -183,6 +187,9 @@ func handleDynamoDBUpsert(ctx context.Context, event *DynamoDBStreamEvent) bool 
 // writes it to KV as a soft delete. The KV watcher will pick up this update and route
 // it to the appropriate delete handlers based on the _sdc_deleted_at marker.
 // This approach maintains separation between ingest (populating KV) and handlers (consuming KV).
+// When the event has no OldImage (the dynamodb-stream-consumer drops it when the event
+// is too large for one NATS message), the currently stored entry is marked deleted
+// instead, so the deletion still reaches v2.
 // Returns true only on an error that warrants a retry.
 func handleDynamoDBRemove(ctx context.Context, event *DynamoDBStreamEvent) bool {
 	key := dynamodbKVKey(event.TableName, event.Keys)
@@ -193,39 +200,61 @@ func handleDynamoDBRemove(ctx context.Context, event *DynamoDBStreamEvent) bool 
 		return false
 	}
 
-	// If no old image is available, we can't create a soft delete record.
-	// This shouldn't happen in practice since DynamoDB streams are configured to include old images.
-	if len(event.OldImage) == 0 {
-		logger.With("key", key, "table", event.TableName).WarnContext(ctx, "DynamoDB REMOVE event has no old image, cannot create soft delete marker")
-		return false
+	// Check if the key exists to get the current revision.
+	existing, err := v1KV.Get(ctx, key)
+	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		// Retry: without this read the deletion cannot be applied, and a REMOVE
+		// whose old image was omitted depends on it entirely.
+		logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to get existing KV entry for delete, will retry")
+		return true
+	}
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		existing = nil
+	}
+
+	image := event.OldImage
+	if len(image) == 0 {
+		if existing == nil {
+			logger.With("key", key, "table", event.TableName, "images_omitted", event.ImagesOmitted).
+				InfoContext(ctx, "DynamoDB REMOVE event has no old image and no stored entry; nothing to delete")
+			return false
+		}
+		if unmarshalErr := json.Unmarshal(existing.Value(), &image); unmarshalErr != nil {
+			if msgpackErr := msgpack.Unmarshal(existing.Value(), &image); msgpackErr != nil {
+				logger.With(errKey, unmarshalErr, "msgpack_error", msgpackErr, "key", key).
+					ErrorContext(ctx, "failed to unmarshal existing KV entry for delete")
+				return false
+			}
+		}
+		if image == nil {
+			image = map[string]interface{}{}
+		}
+		if _, deleted := image["_sdc_deleted_at"]; deleted {
+			logger.With("key", key).DebugContext(ctx, "KV entry already marked deleted, skipping DynamoDB REMOVE")
+			return false
+		}
+		logger.With("key", key, "table", event.TableName, "images_omitted", event.ImagesOmitted).
+			InfoContext(ctx, "DynamoDB REMOVE event has no old image; marking the stored entry deleted")
 	}
 
 	// Add Singer-compatible metadata to mark this as deleted.
-	event.OldImage["_sdc_deleted_at"] = event.ApproximateCreationTime.Format(time.RFC3339)
-	event.OldImage["_sdc_extracted_at"] = event.ApproximateCreationTime.Format(time.RFC3339)
-	event.OldImage["_sdc_received_at"] = time.Now().UTC().Format(time.RFC3339)
+	image["_sdc_deleted_at"] = event.ApproximateCreationTime.Format(time.RFC3339)
+	image["_sdc_extracted_at"] = event.ApproximateCreationTime.Format(time.RFC3339)
+	image["_sdc_received_at"] = time.Now().UTC().Format(time.RFC3339)
 
 	// Encode the data with the deletion marker.
 	var dataBytes []byte
-	var err error
 	if cfg.UseMsgpack {
-		dataBytes, err = msgpack.Marshal(event.OldImage)
+		dataBytes, err = msgpack.Marshal(image)
 	} else {
-		dataBytes, err = json.Marshal(event.OldImage)
+		dataBytes, err = json.Marshal(image)
 	}
 	if err != nil {
 		logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to marshal DynamoDB deletion marker data")
 		return false
 	}
 
-	// Check if the key exists to get the current revision.
-	existing, err := v1KV.Get(ctx, key)
-	if err != nil && err != jetstream.ErrKeyNotFound {
-		logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to get existing KV entry for delete")
-		return false
-	}
-
-	if err == jetstream.ErrKeyNotFound {
+	if existing == nil {
 		// Key doesn't exist, create it with the deletion marker.
 		if _, err := v1KV.Create(ctx, key, dataBytes); err != nil {
 			if isRevisionMismatchError(err) {

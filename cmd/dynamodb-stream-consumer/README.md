@@ -32,6 +32,39 @@ number is written to a NATS KV bucket (`dynamodb-stream-checkpoints`) under the
 key `{table_name}.{shard_id}`. On restart the consumer resumes from
 `AFTER_SEQUENCE_NUMBER` so no records are skipped.
 
+If the checkpoint is older than the stream's 24-hour retention, `GetShardIterator`
+fails with `TrimmedDataAccessException`. The consumer then resumes from
+`TRIM_HORIZON` (the oldest available record) and logs an ERROR,
+`checkpoint is older than stream retention; resuming from TRIM_HORIZON, records were lost`,
+with `table`, `shard_id` and `stale_checkpoint`. Changes in the gap, deletions
+especially, must be reconciled from a backfill.
+
+### Publish failures and oversized records
+
+A transient publish error (for example NATS unavailable) is retried in place
+with exponential backoff, from `POLL_INTERVAL_MS` up to 60 seconds. Records
+behind it wait, and the checkpoint does not advance.
+
+A record that can never be published is skipped, so it cannot stall the rest of
+its shard. This covers an event larger than the connection's `max_payload` or
+the stream's `MaxMsgSize`, and a record that cannot be encoded. Before
+publishing, the consumer checks the event against the smaller of those two
+limits (read at startup). An event that does not fit is reduced by dropping the
+images the sync-helper does not read:
+
+1. `INSERT`/`MODIFY`: `old_image` is dropped (only `new_image` is applied).
+2. `REMOVE`: `new_image`, if present, then `old_image` is dropped. The
+   sync-helper marks the stored `v1-objects` entry deleted from `keys` alone.
+
+Dropped images are listed in the event's `images_omitted` field and logged at
+WARN. If the event still does not fit (an `INSERT`/`MODIFY` whose `new_image`
+alone is too large), the consumer logs an ERROR,
+`skipping unpublishable DynamoDB stream record; it must be reconciled manually`,
+with `table`, `shard_id`, `sequence_number`, `event_id`, `event_name`, `keys`,
+`encoded_size` and `max_payload`, then advances the checkpoint. Alert on this
+message. There is no dead-letter store: the log is the record of what was
+skipped.
+
 ### Deduplication
 
 Each NATS message carries a `Nats-Msg-Id` header set to the DynamoDB sequence
@@ -103,7 +136,9 @@ Each message payload is a JSON object:
 `event_name` is one of `INSERT`, `MODIFY`, or `REMOVE`. `new_image` is `null`
 for `REMOVE` events; `old_image` is `null` for `INSERT` events. DynamoDB
 attribute types are converted to native JSON types (strings, numbers, booleans,
-arrays, objects).
+arrays, objects). `images_omitted` (for example `["old_image"]`) is present only
+when an image was dropped to fit the event in one NATS message; see
+[Publish failures and oversized records](#publish-failures-and-oversized-records).
 
 ### Subject naming
 
