@@ -839,6 +839,15 @@ func syncCommitteeMemberCreateToV1(ctx context.Context, memberUID, committeeUID,
 		log.InfoContext(ctx, "skipping echo of v1-originated committee member create (fresh pre-create claim)")
 		return nil
 	}
+	// The v1→v2 path writes the reverse mapping before releasing its claim, so
+	// a create that completed between the reverse lookup above and the claim
+	// read is visible here. Without this re-check that interleaving would POST.
+	if _, err := mappingStore.Get(ctx, reverseKey); err == nil {
+		log.DebugContext(ctx, "committee member mapped while checking its create claim — skipping reverse sync")
+		return nil
+	} else if !errors.Is(err, ErrKeyNotFound) {
+		return err // transient: mapping store unavailable, redeliver
+	}
 
 	payload := projectServiceCommitteeMemberCreate{Email: email}
 	if firstName, ok := data["first_name"].(string); ok {

@@ -13,6 +13,7 @@ import (
 
 	committeeservice "github.com/linuxfoundation/lfx-v2-committee-service/gen/committee_service"
 	"github.com/patrickmn/go-cache"
+	goahttp "goa.design/goa/v3/http"
 )
 
 // Tests for the pre-create member claim (lfx-self-serve-ops#2152).
@@ -112,7 +113,12 @@ func (ct *claimTest) hasKey(t *testing.T, key string) bool {
 
 func (ct *claimTest) seedClaim(t *testing.T, recordSFID string, claimedAt time.Time) {
 	t.Helper()
-	value, err := json.Marshal(memberCreateClaim{RecordSFIDs: []string{recordSFID}, ClaimedAt: claimedAt.Unix()})
+	ct.seedHolders(t, memberCreateClaimHolder{RecordSFID: recordSFID, ClaimedAt: claimedAt.Unix()})
+}
+
+func (ct *claimTest) seedHolders(t *testing.T, holders ...memberCreateClaimHolder) {
+	t.Helper()
+	value, err := json.Marshal(memberCreateClaim{Holders: holders})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,6 +200,10 @@ func TestMemberCreateClaimAmbiguousOutcomeKeepsClaim(t *testing.T) {
 		"service unavailable": &committeeservice.ServiceUnavailableError{Message: "down"},
 		"conflict":            &committeeservice.ConflictError{Message: "member exists"},
 		"deadline":            context.DeadlineExceeded,
+		// createCommitteeMember wraps every client error, so this is the shape
+		// of a real timed-out create.
+		"wrapped deadline": wrapCommitteeServiceError("failed to create committee member", context.DeadlineExceeded),
+		"client timeout":   wrapCommitteeServiceError("failed to create committee member", &goahttp.ClientError{Name: "timeout", Timeout: true}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			ct := setupClaimTest(t)
@@ -334,18 +344,19 @@ func TestClaimMemberCreateJoinAndForeignRelease(t *testing.T) {
 
 // A redelivery of the same record, or a stale claim, leaves one fresh holder.
 func TestClaimMemberCreateTakeover(t *testing.T) {
-	for name, seed := range map[string]memberCreateClaim{
-		"same record": {RecordSFIDs: []string{claimTestRecordSFID}, ClaimedAt: time.Now().Unix()},
-		"stale other": {RecordSFIDs: []string{claimTestOtherRecord}, ClaimedAt: time.Now().Add(-time.Hour).Unix()},
+	for name, seed := range map[string]memberCreateClaimHolder{
+		"same record": {RecordSFID: claimTestRecordSFID, ClaimedAt: time.Now().Unix()},
+		"stale other": {RecordSFID: claimTestOtherRecord, ClaimedAt: time.Now().Add(-time.Hour).Unix()},
+		"future time": {RecordSFID: claimTestOtherRecord, ClaimedAt: time.Now().Add(time.Hour).Unix()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ct := setupClaimTest(t)
-			ct.seedClaim(t, seed.RecordSFIDs[0], time.Unix(seed.ClaimedAt, 0))
+			ct.seedHolders(t, seed)
 			if err := claimMemberCreate(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID); err != nil {
 				t.Fatal(err)
 			}
 			claim, fresh := ct.claim(t)
-			if !fresh || len(claim.RecordSFIDs) != 1 || claim.RecordSFIDs[0] != claimTestRecordSFID {
+			if !fresh || len(claim.Holders) != 1 || claim.Holders[0].RecordSFID != claimTestRecordSFID {
 				t.Errorf("claim = %+v (fresh=%v); want only %s", claim, fresh, claimTestRecordSFID)
 			}
 		})
@@ -417,4 +428,48 @@ func TestIsDefinitiveMemberCreateFailure(t *testing.T) {
 			t.Errorf("isDefinitiveMemberCreateFailure(%v) = %v; want %v", tt.err, got, tt.want)
 		}
 	}
+}
+
+// The v1→v2 create completes (reverse mapping written, claim released) after
+// the echo's reverse lookup missed but before it read the claim. The echo must
+// still not POST.
+func TestMemberCreateClaimEchoAfterReleaseBeforeClaimRead(t *testing.T) {
+	ct := setupClaimTest(t)
+	if err := claimMemberCreate(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID); err != nil {
+		t.Fatal(err)
+	}
+	// readMemberCreateData runs between the echo's reverse lookup and its
+	// claim read; finish the v1→v2 create there.
+	readMemberCreateData = func(context.Context, string, string) (map[string]any, error) {
+		ct.seed(t, "committee_member.uid."+claimTestMemberUID, claimTestProjectSFID+":"+claimTestCommitteeSFID+":"+claimTestContactSFID)
+		releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID)
+		return map[string]any{"email": claimTestEmail}, nil
+	}
+	if err := ct.echo(t); err != nil {
+		t.Fatalf("echo: %v", err)
+	}
+	ct.assertNoV1Write(t)
+}
+
+// A holder kept after an ambiguous outcome expires on its own even while other
+// records keep joining the claim.
+func TestMemberCreateClaimHolderExpiresDespiteJoins(t *testing.T) {
+	ct := setupClaimTest(t)
+	ct.seedHolders(t,
+		memberCreateClaimHolder{RecordSFID: claimTestOtherRecord, ClaimedAt: time.Now().Add(-memberCreateClaimFreshness - time.Minute).Unix()})
+	if err := claimMemberCreate(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID); err != nil {
+		t.Fatal(err)
+	}
+	claim, fresh := ct.claim(t)
+	if !fresh || claim.holds(claimTestOtherRecord) {
+		t.Fatalf("claim = %+v (fresh=%v); want the expired holder dropped", claim, fresh)
+	}
+	releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID)
+	if _, fresh := ct.claim(t); fresh {
+		t.Error("claim still fresh after its only fresh holder left")
+	}
+	if err := ct.echo(t); err != nil {
+		t.Fatalf("v2 member create sync: %v", err)
+	}
+	ct.assertV1Post(t)
 }

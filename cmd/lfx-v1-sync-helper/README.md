@@ -182,11 +182,12 @@ The echo of a v1-originated member create can arrive before that create's
 mappings are written. The v1→v2 create path therefore first writes a pre-create
 claim, `pending.v1_to_v2.create.committee_member.<committee-uid>.<sha256(email)>`.
 A fresh claim makes the echo ACK without a fence or POST
-(lfx-self-serve-ops#2152). Each v1 record with that email joins the claim. A
+(lfx-self-serve-ops#2152); with no fresh claim the echo re-reads the reverse
+mapping before the fence, because the create path writes it before releasing. Each v1 record with that email joins the claim. A
 record leaves it once its mappings are written or on a definitive create
 failure; the last to leave tombstones it with a revision-checked update. A
-record stays after an ambiguous outcome. The claim stops suppressing after 10
-minutes.
+record stays after an ambiguous outcome. Each holder stops suppressing 10
+minutes after it joined.
 
 V2 committee/member deletes first retain a permanent
 `create_deleted.<resource>.<v2-uid>` fence, including when no reverse mapping

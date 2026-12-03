@@ -192,19 +192,22 @@ Boot ordering (`main.go`): NATS + KV bucket handles → when a one-shot flag is 
 #### Committee member create echo claim — lfx-self-serve-ops#2152
 
 - **The race:** a v1→v2 member create (`handleCommitteeMemberUpdate`) can only write the `committee_member.*` mappings after committee-service returns the server-generated member UID (~1.3 s under load). The `lfx.committee_member.created` echo can reach `syncCommitteeMemberCreateToV1` first. After `getMappingEntryWithRetry` (~350 ms) misses the reverse mapping, it wrote a `create_attempt.committee_member.<uid>` fence and POSTed. v1 rejected that with 400 "some committee members already exist", giving false "manual reconciliation" errors and stale fences.
-- **Claim** (`member_create_claim.go`): before calling committee-service, the create path writes `pending.v1_to_v2.create.committee_member.<committeeUID>.<sha256(lower(trim(email)))>` with value `{"record_sfids","claimed_at"}`.
-  - The email is hashed so it is not in the key.
+- **Claim** (`member_create_claim.go`): before calling committee-service, the create path writes `pending.v1_to_v2.create.committee_member.<committeeUID>.<sha256(lower(trim(email)))>` with value `{"holders":[{"record_sfid","claimed_at"}]}`.
+  - The email is hashed so it is not in the key. The hash is unkeyed sha256, which hides the email but does not anonymise it, so the key is never logged or put in error text.
   - `.` separates the hash from the committee UID because NATS KV keys do not allow `:`.
-  - The value is a holder set, so two v1 contacts that share an email on one committee can both hold the claim. Each create path joins the claim, or creates or replaces a stale/tombstoned one, with revision-checked writes (`Create` or `Update`, retried on a revision mismatch). Each write refreshes `claimed_at`.
+  - The value is a holder set, so two v1 contacts that share an email on one committee can both hold the claim. Each create path joins the claim, or creates or replaces a tombstoned one, with revision-checked writes (`Create` or `Update`, retried on a revision mismatch).
+  - Each holder carries its own `claimed_at` and expires on its own; expired holders are dropped on the next write, so later joins cannot keep a kept holder alive. A `claimed_at` more than the window in the future is not trusted.
   - A store error NAKs the event; a member is never created without a claim.
 - **Echo check:** after the reverse-mapping miss and the current-member read, and before the `create_attempt` fence, `syncCommitteeMemberCreateToV1` checks the claim for (committee UID, email).
   - A fresh claim → INFO log, ACK, no fence, no POST.
+  - No fresh claim → the reverse mapping is read once more before the fence. The v1→v2 path writes it before releasing the claim, so a create that finished between the first lookup and the claim read is caught there.
   - A read error → redelivery.
 - **Release:** a holder leaves the claim after the forward, companion and reverse mappings are all written, because the reverse mapping takes over from then on. It also leaves on a definitive create failure (`isDefinitiveMemberCreateFailure`: a 400, 403 or 404, or an error from before the request such as JWT signing).
   - Leaving is a revision-checked `Update`. The last holder writes the `!del` tombstone; the store has no conditional delete, so this keeps a concurrent joiner from being released by another record. The next claim on the key replaces the tombstone.
   - A 409, a 5xx, or a transport/timeout error is ambiguous: the member may exist in v2, so the holder stays.
   - A holder also stays when any mapping write fails or is skipped (no `contact_name__c`).
-  - A kept claim stops suppressing after `memberCreateClaimFreshness` (10m).
+  - A kept holder stops suppressing after `memberCreateClaimFreshness` (10m).
+  - **Retention:** the tombstone row stays in the store (one per committee + email that ever had a v1 create) and is reused by the next claim on that key. It holds only the hash; include `pending.v1_to_v2.create.committee_member.*` in any retention or erasure process for `v1_mappings`.
 - **Limitations:**
   - While a claim is fresh, a v2-created member with the same committee + email is not POSTed to v1. That covers a native v2 create that beats an in-flight v1 create on the same committee, and a v2 member re-added within 10m of a kept claim. v1 already has a member with that email on that committee in the first case.
   - An echo delayed past the window (indexer backlog), for a member whose claim was kept, is POSTed as before #2152.
