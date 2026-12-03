@@ -33,6 +33,10 @@ const (
 	// User SFID lookup subjects for resolving v1 platform user SFIDs by username or email.
 	lookupUserSFIDByUsernameSubject = "lfx.lookup_v1_user_sfid.by_username"
 	lookupUserSFIDByEmailSubject    = "lfx.lookup_v1_user_sfid.by_email"
+	// Meeting-invite e-mail lookup subject: an LF username in, the address the
+	// person chose for meeting invitations out. Interim until the preference
+	// has a v2 store (linuxfoundation/lfx-self-serve-ops#2128).
+	lookupUserMeetingEmailByUsernameSubject = "lfx.lookup_v1_user_meeting_email.by_username"
 	// Allow a full 65-second committee-event handler to finish before the
 	// NATS connection closes. The pod grace period also covers mirror draining.
 	gracefulShutdownSeconds = 75
@@ -360,7 +364,7 @@ func main() {
 				logger.With(errKey, err).Error("async NATS error outside subscription")
 			}
 		}),
-		nats.ClosedHandler(func(_ *nats.Conn) {
+		nats.ClosedHandler(func(nc *nats.Conn) {
 			if ctx.Err() != nil {
 				// If our parent background context has already been canceled, this is
 				// a graceful shutdown. Decrement the wait group but do not exit, to
@@ -368,9 +372,10 @@ func main() {
 				gracefulCloseWG.Done()
 				return
 			}
-			// Otherwise, this handler means that max reconnect attempts have been
-			// exhausted.
-			logger.Error("NATS max-reconnects exhausted; connection closed")
+			// Otherwise, max reconnect attempts have been exhausted or the
+			// server closed the connection with a protocol error. Log the last
+			// error so the cause is visible, then exit.
+			logger.With(errKey, nc.LastError()).Error("NATS connection closed outside graceful shutdown; exiting")
 			// Send a synthetic interrupt and give any graceful-shutdown tasks 5
 			// seconds to clean up.
 			done <- os.Interrupt
@@ -392,18 +397,23 @@ func main() {
 	}
 
 	// Create KV bucket connections for v1 objects (from Meltano)
-	v1KV, err = jsContext.KeyValue(ctx, "v1-objects")
+	v1KV, err = jsContext.KeyValue(ctx, v1ObjectsBucket)
 	if err != nil {
 		logger.With(errKey, err).Error("error accessing v1-objects KV bucket")
 		os.Exit(1)
 	}
+	// Reject over-long or malformed keys before any NATS operation, so no
+	// message can make the helper emit a subject the server closes the
+	// connection over (lfx-self-serve-ops#1933).
+	v1KV = newBoundedKV(v1KV)
 
 	// Create v1 mappings KV bucket for storing v1 ID mappings
-	mappingsKV, err = jsContext.KeyValue(ctx, "v1-mappings")
+	mappingsKV, err = jsContext.KeyValue(ctx, v1MappingsBucket)
 	if err != nil {
 		logger.With(errKey, err).Error("error accessing v1-mappings KV bucket")
 		os.Exit(1)
 	}
+	mappingsKV = newBoundedKV(mappingsKV)
 
 	// One-shot jobs read and write the same v1-mappings backend as the
 	// deployment: in postgres mode the KV bucket is no longer written, so a
@@ -875,6 +885,13 @@ func main() {
 	_, err = natsConn.QueueSubscribe(lookupUserSFIDByEmailSubject, natsQueue, userSFIDByEmailHandler)
 	if err != nil {
 		logger.With(errKey, err, "subject", lookupUserSFIDByEmailSubject).Error("error subscribing to user SFID by email lookup subject")
+		os.Exit(1)
+	}
+	// Subscribe to the meeting-invite e-mail lookup by username (interim, see
+	// lookupUserMeetingEmailByUsernameSubject).
+	_, err = natsConn.QueueSubscribe(lookupUserMeetingEmailByUsernameSubject, natsQueue, userMeetingEmailByUsernameHandler)
+	if err != nil {
+		logger.With(errKey, err, "subject", lookupUserMeetingEmailByUsernameSubject).Error("error subscribing to user meeting email by username lookup subject")
 		os.Exit(1)
 	}
 

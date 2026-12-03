@@ -34,9 +34,9 @@ func TestFormationLeadBackfillPayload(t *testing.T) {
 		{name: "clear", wantClear: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			payload := formationLeadBackfillPayload("test-uid", "3", current, tt.lead)
-			if payload.UID == nil || *payload.UID != "test-uid" || payload.IfMatch == nil || *payload.IfMatch != "3" {
-				t.Errorf("UID/IfMatch = %v/%v, want test-uid/3", payload.UID, payload.IfMatch)
+			payload := formationLeadBackfillPayload("00000000-0000-4000-8000-000000000001", "3", current, tt.lead)
+			if payload.UID == nil || *payload.UID != "00000000-0000-4000-8000-000000000001" || payload.IfMatch == nil || *payload.IfMatch != "3" {
+				t.Errorf("UID/IfMatch = %v/%v, want 00000000-0000-4000-8000-000000000001/3", payload.UID, payload.IfMatch)
 			}
 			if payload.FormationLead == nil {
 				t.Fatal("FormationLead must be non-nil; v2 interprets nil as preserve")

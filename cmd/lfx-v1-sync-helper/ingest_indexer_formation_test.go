@@ -49,7 +49,7 @@ func TestSyncInitialFormationLeadToV1(t *testing.T) {
 			recentV1StaffWrites = newV1StaffWriteLog()
 			mappingStore = newFakeMappingStore()
 			fetchInitialFormationSettings = func(_ context.Context, uid string) (*projectservice.ProjectSettings, string, error) {
-				if uid != "test-uid" {
+				if uid != "00000000-0000-4000-8000-000000000001" {
 					t.Fatalf("uid = %q", uid)
 				}
 				return tt.settings, "1", tt.fetchErr
@@ -58,7 +58,7 @@ func TestSyncInitialFormationLeadToV1(t *testing.T) {
 			patchInitialFormationLead = func(_ context.Context, sfid string, fields any) error {
 				patched = true
 				if tt.settings != nil && tt.settings.FormationLead != nil {
-					marker, found, err := formationLeadObligation(t.Context(), "test-uid")
+					marker, found, err := formationLeadObligation(t.Context(), "00000000-0000-4000-8000-000000000001")
 					if err != nil || !found || marker.Completed {
 						t.Errorf("initial PATCH dispatched without durable repair marker: marker=%+v found=%t err=%v", marker, found, err)
 					}
@@ -72,7 +72,7 @@ func TestSyncInitialFormationLeadToV1(t *testing.T) {
 				}
 				return tt.patchErr
 			}
-			err := syncInitialFormationLeadToV1(t.Context(), "test-uid", "test-sfid")
+			err := syncInitialFormationLeadToV1(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid")
 			if (err != nil) != tt.wantErr || patched != tt.wantPatch {
 				t.Errorf("sync err=%v patched=%t, want err=%t patched=%t", err, patched, tt.wantErr, tt.wantPatch)
 			}
@@ -80,7 +80,7 @@ func TestSyncInitialFormationLeadToV1(t *testing.T) {
 			if (len(writes) > 0) != tt.wantPending && tt.patchErr != nil {
 				t.Errorf("pending writes = %+v, want pending=%t", writes, tt.wantPending)
 			}
-			marker, markerErr := mappingStore.Get(t.Context(), formationReconcilePrefix+"test-uid")
+			marker, markerErr := mappingStore.Get(t.Context(), formationReconcilePrefix+"00000000-0000-4000-8000-000000000001")
 			if tt.wantMarker && (markerErr != nil || len(marker.Value) == 0) {
 				t.Errorf("uncertain initial PATCH lost durable repair marker: err=%v", markerErr)
 			}
@@ -103,7 +103,7 @@ func TestSyncInitialFormationLeadToV1_AbortsWithoutMarker(t *testing.T) {
 		t.Fatal("initial PATCH was sent without a durable obligation")
 		return nil
 	}
-	if err := syncInitialFormationLeadToV1(t.Context(), "test-uid", "test-sfid"); err == nil {
+	if err := syncInitialFormationLeadToV1(t.Context(), "00000000-0000-4000-8000-000000000001", "test-sfid"); err == nil {
 		t.Fatal("failed marker write did not abort initial PATCH")
 	}
 }

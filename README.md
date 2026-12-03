@@ -146,6 +146,45 @@ Payload: <email>
 - If a username/email does not resolve to a live (non-deleted) record, the lookup returns an empty string (miss)
 - Callers send raw UTF-8 usernames and emails; the service normalizes (trim, lowercase, NFC) internally
 
+### User meeting-invite e-mail lookup API
+
+The service also provides a NATS request/reply function that returns the e-mail address a person chose for meeting invitations, by LF username. It is an interim, to be removed when the preference has a v2 store (linuxfoundation/lfx-self-serve-ops#2128).
+
+| Subject | Description |
+|---------|-------------|
+| `lfx.lookup_v1_user_meeting_email.by_username` | Lookup the meeting-invite e-mail address of a v1 user by username |
+
+**Request Format:**
+
+```
+Subject: lfx.lookup_v1_user_meeting_email.by_username
+Payload: <username>
+```
+
+The payload is the LF username as plain UTF-8 text (no JSON), as `lfx.lookup_v1_user_sfid.by_username` takes it.
+
+**Response Format:**
+
+Plain UTF-8 text, exactly one of:
+
+| Reply | Meaning |
+|-------|---------|
+| The address (e.g., `person@example.org`) | The person has a preference of type meeting. The address is the one stored, with surrounding white space removed. |
+| Empty string (`""`) | A live v1 user has this username and has no preference of type meeting (or the stored address is empty). |
+| `error: user_not_found` | No live v1 user has this username. Also the reply to a blank payload. |
+| `error: ambiguous_user` | More than one live v1 user has this username, so no address is chosen. |
+| `error: lookup_failed` | Anything else: a database error, a time-out, a missing permission. |
+
+The three error replies are fixed codes: the text of a Go or database error is never put in a reply. A reader must treat any other reply that starts with `error: ` as a failure.
+
+**Notes:**
+
+- **What it returns**: the e-mail address the person chose for meeting invitations, as stored in the v1 platform database (`platform.user_email_preference` joined to `salesforce.alternate_email__c`): the newest preference of type meeting. These are the same rows the v1 user service returns: there is no liveness filter, so the address may be inactive, and it carries no verified mark.
+- **How current it is**: as current as the v1 database connection this service is configured with.
+- **Who may call it**: every client of the message bus can. No token is read, so the calling service authorizes the person. It is for trusted internal back-office callers; it must not back a self-service feature.
+- **Time**: one 10 second deadline covers the whole lookup; a caller's own time-out should be longer.
+- **Operations**: the v1 database user needs `SELECT` on `platform.user_email_preference`; without it every lookup replies `error: lookup_failed`.
+
 ## Legacy mapping-store audit
 
 [`scripts/audit_v1_mappings.py`](scripts/audit_v1_mappings.py) compares the
