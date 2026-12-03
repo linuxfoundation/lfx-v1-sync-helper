@@ -999,7 +999,7 @@ func TestCommitteeMemberUpdateDispatcher_TombstonedMappingSkipsSync(t *testing.T
 // another writer changed the key between each read and write.
 type alwaysMismatchStore struct{ *fakeMappingStore }
 
-func (s alwaysMismatchStore) Update(ctx context.Context, key string, value []byte, rev uint64) (uint64, error) {
+func (s alwaysMismatchStore) Update(ctx context.Context, key string, value []byte, _ uint64) (uint64, error) {
 	_, _ = s.fakeMappingStore.Update(ctx, key, value, ^uint64(0)) // counts the call; never matches
 	return 0, ErrRevisionMismatch
 }
