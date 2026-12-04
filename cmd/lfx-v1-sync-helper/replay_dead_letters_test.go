@@ -177,13 +177,45 @@ func TestReplayDeadLetters(t *testing.T) {
 	}
 }
 
+// A record whose earlier replay was published but not deleted is
+// deduplicated by the source stream on the next replay, counted as
+// already_replayed, and deleted.
+func TestReplayDeadLettersAlreadyReplayed(t *testing.T) {
+	env := newReplayTestEnv(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	seq := env.deadLetter(t, deadletter.SourceWAL, "wal_listener.example", []byte(`{"stored":true}`), nil)
+	earlier := nats.NewMsg("wal_listener.example")
+	earlier.Data = []byte(`{"stored":true}`)
+	earlier.Header.Set(nats.MsgIdHdr, "dlq-replay:"+jsonNumber(seq))
+	if _, err := env.js.PublishMsg(ctx, earlier); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := replayDeadLetters(ctx, env.js, env.objects, replayDeadLettersOptions{emitRate: 1000, seqs: []uint64{seq}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.replayed != 0 || res.alreadyReplayed != 1 || env.dlqCount(t) != 0 {
+		t.Fatalf("result = %+v, dlq=%d; want one already_replayed record, deleted", res, env.dlqCount(t))
+	}
+	info, err := env.wal.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.State.Msgs != 1 {
+		t.Fatalf("wal_listener holds %d messages, want 1 (the replay must be deduplicated)", info.State.Msgs)
+	}
+}
+
 func jsonNumber(n uint64) string {
 	b, _ := json.Marshal(n)
 	return string(b)
 }
 
 func TestParseDeadLetterFlags(t *testing.T) {
-	seqs, err := parseDeadLetterSeqs(" 3, 7 ,,")
+	seqs, err := parseDeadLetterSeqs(" 3, 7 ,,3")
 	if err != nil || len(seqs) != 2 || seqs[0] != 3 || seqs[1] != 7 {
 		t.Fatalf("seqs = %v, err = %v", seqs, err)
 	}

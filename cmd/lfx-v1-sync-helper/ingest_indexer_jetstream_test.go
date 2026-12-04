@@ -39,6 +39,9 @@ type fakeMsg struct {
 	termed     bool
 	termCalls  int
 	termReason string
+	// noMetadata makes Metadata fail, as for a message not delivered by
+	// JetStream.
+	noMetadata bool
 }
 
 func (m *fakeMsg) Subject() string      { return m.subject }
@@ -46,14 +49,18 @@ func (m *fakeMsg) Data() []byte         { return m.data }
 func (m *fakeMsg) Headers() nats.Header { return m.headers }
 func (m *fakeMsg) Reply() string        { return "" }
 func (m *fakeMsg) Metadata() (*jetstream.MsgMetadata, error) {
-	if m.deliveries == 0 {
-		return nil, nil
+	if m.noMetadata {
+		return nil, jetstream.ErrNotJSMessage
+	}
+	deliveries := m.deliveries
+	if deliveries == 0 {
+		deliveries = 1 // an unset count is the first delivery
 	}
 	return &jetstream.MsgMetadata{
-		NumDelivered: m.deliveries,
+		NumDelivered: deliveries,
 		Stream:       "test_stream",
 		Consumer:     "test-consumer",
-		Sequence:     jetstream.SequencePair{Stream: m.streamSeq, Consumer: m.deliveries},
+		Sequence:     jetstream.SequencePair{Stream: m.streamSeq, Consumer: deliveries},
 	}, nil
 }
 func (m *fakeMsg) Ack() error {

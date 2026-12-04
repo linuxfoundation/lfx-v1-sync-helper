@@ -162,6 +162,25 @@ func TestFinishMsg(t *testing.T) {
 	}
 }
 
+func TestFinishMsgWithoutMetadataDeadLetters(t *testing.T) {
+	dlq := useFakeDLQ(t)
+	msg := &fakeMsg{subject: "wal_listener.example", data: []byte(`{"x":1}`), noMetadata: true}
+	finishMsg(t.Context(), msg, deadletter.SourceWAL, retryOutcome(errors.New("synthetic failure")))
+	if msg.nacked || msg.termReason != "retries_exhausted" {
+		t.Fatalf("nacked=%v term=%q: an unknown delivery count must be treated as the last delivery", msg.nacked, msg.termReason)
+	}
+	got := dlq.published()
+	if len(got) != 1 || got[0].Header.Get(deadletter.HeaderClass) != string(deadletter.ClassExhausted) {
+		t.Fatalf("dead-letter records = %+v, want one exhausted record", got)
+	}
+
+	ack := &fakeMsg{subject: "wal_listener.example", noMetadata: true}
+	finishMsg(t.Context(), ack, deadletter.SourceWAL, ackOutcome())
+	if !ack.acked || ack.termed {
+		t.Fatal("a success without metadata must still ACK")
+	}
+}
+
 func TestFinishMsgWithoutPublisher(t *testing.T) {
 	orig := deadLetterPublisher
 	deadLetterPublisher = nil

@@ -107,12 +107,18 @@ func finishMsg(ctx context.Context, msg jetstream.Msg, source deadletter.Source,
 	md, mdErr := msg.Metadata()
 	if mdErr != nil || md == nil {
 		md = nil
+		if out.kind != outcomeAck {
+			log.With(errKey, mdErr).WarnContext(ctx, "JetStream message has no metadata; treating it as the last delivery")
+		}
 	}
 	var deliveries uint64
 	if md != nil {
 		deliveries = md.NumDelivered
 	}
-	lastDelivery := deliveries >= jsMaxDeliver
+	// Without metadata the delivery count is unknown. Treat it as the last
+	// delivery so a failure is dead-lettered rather than NAKed until the server
+	// drops it at MaxDeliver with no record.
+	lastDelivery := md == nil || deliveries >= jsMaxDeliver
 
 	var class deadletter.Class
 	reason := out.reason
