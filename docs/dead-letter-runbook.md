@@ -106,11 +106,17 @@ alerts notify `@webhook-LFX-V2-incidentio`.
 | Monitor | Query (production) | Priority (prod) |
 |---|---|---|
 | Dead-lettered messages | `change(max(last_15m),last_15m):max:nats.jetstream_stream_last_seq{env:production,stream_name:dlq_v1_sync_helper} > 0` | P3 |
-| Unreplayed dead letters | `min(last_1d):max:nats.jetstream_stream_total_messages{env:production,stream_name:dlq_v1_sync_helper} > 0` | P4 |
+| Dead-letter backlog not cleared for 24h | `min(last_1d):max:nats.jetstream_stream_total_messages{env:production,stream_name:dlq_v1_sync_helper} > 0` | P4 |
 | Dead-letter publish failed | log alert on `service:lfx-v1-sync-helper status:error "dead-letter publish failed"` | P3 |
 
 The first monitor uses `last_seq`, not the message count: replaying deletes
-records, but the sequence only grows.
+records, but the sequence only grows. It compares each point with the point
+15 minutes earlier, so one new record keeps it in alert for 15 to 30 minutes.
+
+The second monitor fires when the stream has never been empty for 24 hours.
+That does not mean any one record is a day old: records arriving and being
+replayed in overlapping batches also keep it non-empty. Clear the backlog to
+recover it.
 
 **Logs.** Every dead letter is also logged at ERROR, so a log monitor or log
 search can back up the metric:
