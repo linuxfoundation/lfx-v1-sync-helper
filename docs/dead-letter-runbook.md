@@ -97,28 +97,20 @@ those streams.
 
 ## Alert
 
-The NATS exporter already sends JetStream stream metrics to Datadog, tagged
-with `stream_name` and `env`. Define the monitors next to the other LFX v2
-monitors, which are managed by Terraform (`terraform:true`) and notify
-`@webhook-LFX-V2-incidentio`.
+The monitors are defined in
+[`lfx-monitoring-terraform`](https://github.com/linuxfoundation/lfx-monitoring-terraform)
+(`lfx-v1-sync-helper.tf`), one per environment. The NATS exporter sends the
+JetStream stream metrics, tagged with `stream_name` and `env`. Production
+alerts notify `@webhook-LFX-V2-incidentio`.
 
-**New dead letters (alert):**
+| Monitor | Query (production) | Priority (prod) |
+|---|---|---|
+| Dead-lettered messages | `change(max(last_15m),last_15m):max:nats.jetstream_stream_last_seq{env:production,stream_name:dlq_v1_sync_helper} > 0` | P3 |
+| Unreplayed dead letters | `min(last_1d):max:nats.jetstream_stream_total_messages{env:production,stream_name:dlq_v1_sync_helper} > 0` | P4 |
+| Dead-letter publish failed | log alert on `service:lfx-v1-sync-helper status:error "dead-letter publish failed"` | P3 |
 
-```text
-change(max(last_15m),last_15m):max:nats.jetstream_stream_last_seq{stream_name:dlq_v1_sync_helper} by {env} > 0
-```
-
-- Name: `[{{env.name}}] lfx-v1-sync-helper dead-lettered messages`
-- Message: link to this runbook and to the
-  `service:lfx-v1-sync-helper "JetStream message dead-lettered"` log search.
-- Use `last_seq`, not the message count: replaying deletes records, but the
-  sequence only grows.
-
-**Unreplayed backlog (warning):**
-
-```text
-min(last_1d):max:nats.jetstream_stream_total_messages{stream_name:dlq_v1_sync_helper} by {env} > 0
-```
+The first monitor uses `last_seq`, not the message count: replaying deletes
+records, but the sequence only grows.
 
 **Logs.** Every dead letter is also logged at ERROR, so a log monitor or log
 search can back up the metric:
@@ -127,7 +119,7 @@ search can back up the metric:
   `dlq_reason`, `stream`, `consumer`, `stream_sequence`, `deliveries`.
 - `DynamoDB stream record dead-lettered` from the dynamodb-stream-consumer.
 - `dead-letter publish failed; message dropped and must be reconciled manually`
-  is the message that was lost. It should alert on its own.
+  is the message that was lost. The third monitor alerts on it.
 
 ## Inspect
 
@@ -180,8 +172,11 @@ point to bad source data.
    | `committee_events` | Same as `wal`. **Also reaches every other consumer of that subject**, so check those consumers handle the replay idempotently | Same as `wal` |
    | `dynamodb_publish` | Never replayed | Always. Re-sync the item from DynamoDB: correct the oversized item at the source, or run the Meltano DynamoDB backfill for the table |
 
-   Each replayed record is deleted from the stream. The Job exits non-zero if
-   any record failed.
+   Each replayed record is deleted from the stream. If an earlier run
+   republished a record but could not delete it, the source stream
+   deduplicates the second publish (`Nats-Msg-Id = dlq-replay:<seq>`, within
+   its duplicate window); the record is counted as `already_replayed` and
+   deleted. The Job exits non-zero if any record failed.
 
 4. **Purge records you have resolved by hand:**
 
@@ -198,6 +193,7 @@ point to bad source data.
   and the dynamodb-stream-consumer also create it at startup if it is missing,
   for local runs. Its definition must match `internal/deadletter.StreamConfig()`.
 - The dynamodb-stream-consumer's subject can be overridden with `DLQ_SUBJECT`.
-  It must stay under `dlq.v1_sync_helper.>`.
+  It must be a literal subject under `dlq.v1_sync_helper.>`; the consumer
+  refuses to start otherwise.
 - Other services adopt the pattern with their own `dlq.<service>.>` subjects and
   `dlq_<service>` streams.

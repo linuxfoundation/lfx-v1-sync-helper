@@ -48,28 +48,34 @@ type replayDeadLettersOptions struct {
 }
 
 type replayDeadLettersResult struct {
-	scanned       int
-	selected      int
-	replayed      int
-	superseded    int
-	notReplayable int
-	missingSource int
-	skippedLimit  int
-	errors        int
+	scanned  int
+	selected int
+	replayed int
+	// alreadyReplayed counts records whose republish was deduplicated by the
+	// source stream: an earlier run replayed them but failed to delete them.
+	alreadyReplayed int
+	superseded      int
+	notReplayable   int
+	missingSource   int
+	skippedLimit    int
+	errors          int
 }
 
 func (r replayDeadLettersResult) logFields(dryRun bool) []any {
 	return []any{
 		"dry_run", dryRun, "scanned", r.scanned, "selected", r.selected, "replayed", r.replayed,
+		"already_replayed", r.alreadyReplayed,
 		"superseded", r.superseded, "not_replayable", r.notReplayable, "missing_source", r.missingSource,
 		"skipped_limit", r.skippedLimit, "errors", r.errors,
 	}
 }
 
 // parseDeadLetterSeqs parses a comma-separated list of dead-letter stream
-// sequences.
+// sequences. A repeated sequence is kept once, so a record is not replayed
+// and then reported missing on its second pass.
 func parseDeadLetterSeqs(s string) ([]uint64, error) {
 	var seqs []uint64
+	seen := map[uint64]bool{}
 	for _, part := range strings.Split(s, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
@@ -79,6 +85,10 @@ func parseDeadLetterSeqs(s string) ([]uint64, error) {
 		if err != nil || n == 0 {
 			return nil, fmt.Errorf("invalid dead-letter sequence %q", part)
 		}
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
 		seqs = append(seqs, n)
 	}
 	return seqs, nil
@@ -176,14 +186,22 @@ func replayDeadLetters(ctx context.Context, js replayStreams, objects jetstream.
 			continue
 		}
 		switch outcome {
-		case "replayed":
-			res.replayed++
+		case "replayed", "already_replayed":
+			if outcome == "replayed" {
+				res.replayed++
+			} else {
+				res.alreadyReplayed++
+			}
 			if err := dlq.DeleteMsg(ctx, seq); err != nil {
 				res.errors++
 				log.With(errKey, err).ErrorContext(ctx, "replayed dead-letter record but failed to delete it; do not replay it again")
 				continue
 			}
-			log.InfoContext(ctx, "replayed dead-letter record")
+			if outcome == "replayed" {
+				log.InfoContext(ctx, "replayed dead-letter record")
+			} else {
+				log.WarnContext(ctx, "dead-letter record was already replayed (republish deduplicated); deleted it")
+			}
 		case "superseded":
 			res.superseded++
 			log.InfoContext(ctx, "dead-letter record is superseded: its key is missing or deleted; kept for review")
@@ -202,8 +220,9 @@ func replayDeadLetters(ctx context.Context, js replayStreams, objects jetstream.
 	return res, nil
 }
 
-// replayDeadLetter replays one record. It returns "replayed", "superseded",
-// "not_replayable" or "missing_source".
+// replayDeadLetter replays one record. It returns "replayed",
+// "already_replayed" (the republish was deduplicated: an earlier run published
+// it), "superseded", "not_replayable" or "missing_source".
 func replayDeadLetter(ctx context.Context, js replayStreams, objects jetstream.KeyValue, source deadletter.Source, raw *jetstream.RawStreamMsg) (string, error) {
 	origSubject := raw.Header.Get(deadletter.HeaderSubject)
 	if origSubject == "" {
@@ -266,8 +285,12 @@ func replayDeadLetter(ctx context.Context, js replayStreams, objects jetstream.K
 		msg.Header[k] = append([]string(nil), v...)
 	}
 	msg.Header.Set(nats.MsgIdHdr, "dlq-replay:"+strconv.FormatUint(raw.Sequence, 10))
-	if _, err := js.PublishMsg(ctx, msg); err != nil {
+	ack, err := js.PublishMsg(ctx, msg)
+	if err != nil {
 		return "", fmt.Errorf("republish: %w", err)
+	}
+	if ack != nil && ack.Duplicate {
+		return "already_replayed", nil
 	}
 	return "replayed", nil
 }

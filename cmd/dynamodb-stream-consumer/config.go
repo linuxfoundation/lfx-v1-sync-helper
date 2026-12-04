@@ -110,6 +110,11 @@ func LoadConfig() (*Config, error) {
 	if cfg.DLQSubject == "" {
 		cfg.DLQSubject = deadletter.Subject(deadletter.SourceDynamoDBPublish)
 	}
+	// The dead-letter stream only captures dlq.v1_sync_helper.>; a subject
+	// outside it would make every dead-letter publish fail and stall its shard.
+	if err := validateDLQSubject(cfg.DLQSubject); err != nil {
+		return nil, err
+	}
 	if cfg.AWSRegion == "" {
 		cfg.AWSRegion = "us-west-2"
 	}
@@ -141,4 +146,19 @@ func parseIntEnv(envVar string, defaultVal int) int {
 		return defaultVal
 	}
 	return v
+}
+
+// validateDLQSubject checks that subject is a literal subject the dead-letter
+// stream captures (deadletter.SubjectPrefix + ".>").
+func validateDLQSubject(subject string) error {
+	rest, ok := strings.CutPrefix(subject, deadletter.SubjectPrefix+".")
+	if !ok || rest == "" {
+		return fmt.Errorf("DLQ_SUBJECT %q must be under %s.>", subject, deadletter.SubjectPrefix)
+	}
+	for _, token := range strings.Split(rest, ".") {
+		if token == "" || token == "*" || token == ">" || strings.ContainsAny(token, " \t\r\n") {
+			return fmt.Errorf("DLQ_SUBJECT %q must be a literal NATS subject", subject)
+		}
+	}
+	return nil
 }
