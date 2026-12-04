@@ -34,17 +34,27 @@ type fakeMsg struct {
 	nakCalls   int
 	nakDelay   time.Duration
 	deliveries uint64
+	headers    nats.Header
+	streamSeq  uint64
+	termed     bool
+	termCalls  int
+	termReason string
 }
 
 func (m *fakeMsg) Subject() string      { return m.subject }
 func (m *fakeMsg) Data() []byte         { return m.data }
-func (m *fakeMsg) Headers() nats.Header { return nil }
+func (m *fakeMsg) Headers() nats.Header { return m.headers }
 func (m *fakeMsg) Reply() string        { return "" }
 func (m *fakeMsg) Metadata() (*jetstream.MsgMetadata, error) {
 	if m.deliveries == 0 {
 		return nil, nil
 	}
-	return &jetstream.MsgMetadata{NumDelivered: m.deliveries}, nil
+	return &jetstream.MsgMetadata{
+		NumDelivered: m.deliveries,
+		Stream:       "test_stream",
+		Consumer:     "test-consumer",
+		Sequence:     jetstream.SequencePair{Stream: m.streamSeq, Consumer: m.deliveries},
+	}, nil
 }
 func (m *fakeMsg) Ack() error {
 	m.acked = true
@@ -59,8 +69,13 @@ func (m *fakeMsg) Nak() error {
 }
 func (m *fakeMsg) NakWithDelay(delay time.Duration) error { m.nakDelay = delay; return m.Nak() }
 func (m *fakeMsg) InProgress() error                      { return nil }
-func (m *fakeMsg) Term() error                            { return nil }
-func (m *fakeMsg) TermWithReason(string) error            { return nil }
+func (m *fakeMsg) Term() error                            { return m.TermWithReason("") }
+func (m *fakeMsg) TermWithReason(reason string) error {
+	m.termed = true
+	m.termCalls++
+	m.termReason = reason
+	return nil
+}
 
 // errProc is a committeeEventProcessor that always returns a transient error.
 func errProc(_ context.Context, _ string, _ []byte) error {
@@ -85,6 +100,9 @@ func TestCommitteeEventsConsumerConfig(t *testing.T) {
 	}
 	if config.DeliverPolicy != jetstream.DeliverNewPolicy || config.AckPolicy != jetstream.AckExplicitPolicy || config.MaxDeliver != 3 || config.MaxAckPending != 100 {
 		t.Fatal("delivery, acknowledgement and retry policies must remain unchanged")
+	}
+	if config.MaxDeliver != jsMaxDeliver {
+		t.Fatal("MaxDeliver must equal jsMaxDeliver, which finishMsg's exhaustion check uses")
 	}
 	wantSubjects := []string{"lfx.committee.>", "lfx.committee_member.>", "lfx.committee_settings.>"}
 	if !reflect.DeepEqual(config.FilterSubjects, wantSubjects) {
@@ -138,8 +156,8 @@ func TestCommitteeEventsIngestHandler_ProcessingBudget(t *testing.T) {
 						if time.Since(started) != 65*time.Second || !errors.Is(processingCtx.Err(), context.DeadlineExceeded) {
 							t.Fatal("processing must stop at the 65-second deadline")
 						}
-						if msg.ackCalls != 0 || msg.nakCalls != 1 || msg.nakDelay != 0 {
-							t.Fatal("deadline failures must NAK once without ACK or mapping-race delay")
+						if msg.ackCalls != 0 || msg.nakCalls != 1 || msg.nakDelay != jsRetryDelay(0) {
+							t.Fatal("deadline failures must NAK once with the standard retry delay, without ACK or mapping-race delay")
 						}
 					} else {
 						if time.Since(started) != 61*time.Second || msg.ackCalls != 1 || msg.nakCalls != 0 {

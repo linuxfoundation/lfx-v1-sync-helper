@@ -387,7 +387,7 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 		payload, err = mapV1DataToProjectUpdateBasePayload(ctx, existingUID, v1Data)
 		if err != nil {
 			logger.With(errKey, err, "sfid", sfid, "slug", slug).ErrorContext(ctx, "failed to map v1 data to update payload")
-			return isTransientStoreErr(err)
+			return retryOrFlagPermanent(ctx, "project_update_payload_invalid", err)
 		}
 
 		// Map v1 data to settings payload. The clear flags record which staff
@@ -397,7 +397,7 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 		settingsPayload, clears, err = mapV1DataToProjectUpdateSettingsPayload(ctx, existingUID, v1Data)
 		if err != nil {
 			logger.With(errKey, err, "sfid", sfid, "slug", slug).ErrorContext(ctx, "failed to map v1 data to settings payload")
-			return isTransientStoreErr(err)
+			return retryOrFlagPermanent(ctx, "project_settings_payload_invalid", err)
 		}
 		if forcePreserveFormationLead {
 			preservePendingFormationLead(settingsPayload, &clears)
@@ -525,7 +525,7 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 		payload, err = mapV1DataToProjectCreatePayload(ctx, v1Data)
 		if err != nil {
 			logger.With(errKey, err, "sfid", sfid, "slug", slug).ErrorContext(ctx, "failed to map v1 data to create payload")
-			return isTransientStoreErr(err)
+			return retryOrFlagPermanent(ctx, "project_create_payload_invalid", err)
 		}
 
 		var response *projectservice.ProjectFull
@@ -540,7 +540,8 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 		// updateProject / createProject can bubble a transient
 		// mapping-store failure from the payload mappers'
 		// parent lookups; NACK so it's redelivered rather than lost.
-		return isTransientStoreErr(err)
+		// Anything else is dead-lettered (lfx-self-serve-ops#2019).
+		return retryOrFlagPermanent(ctx, "project_sync_failed", err)
 	}
 
 	// Store the SFID mapping and reverse mapping.

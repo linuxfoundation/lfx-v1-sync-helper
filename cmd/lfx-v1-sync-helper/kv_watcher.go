@@ -5,9 +5,12 @@
 package main
 
 import (
+	"context"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/linuxfoundation/lfx-v1-sync-helper/internal/deadletter"
 )
 
 // kvEntry implements a mock jetstream.KeyValueEntry interface for the handler.
@@ -114,13 +117,10 @@ func kvMessageHandler(msg jetstream.Msg) {
 	}
 
 	// A key that fits the publish subject can still be too long for the
-	// direct-get subject the handlers derive from it. Skip it before any KV
-	// operation (lfx-self-serve-ops#1933); retrying cannot fix it.
+	// direct-get subject the handlers derive from it. Dead-letter it before
+	// any KV operation (lfx-self-serve-ops#1933); retrying cannot fix it.
 	if err := validateObjectKey(key); err != nil {
-		logger.With(errKey, err).Warn("skipping v1-objects KV message with an invalid key")
-		if err := msg.Ack(); err != nil {
-			logger.With(errKey, err).Error("failed to acknowledge KV JetStream message")
-		}
+		finishMsg(context.Background(), msg, deadletter.SourceKV, permanentOutcome("invalid_key", err))
 		return
 	}
 
@@ -160,46 +160,15 @@ func kvMessageHandler(msg jetstream.Msg) {
 	// stop function blocks until the heartbeat goroutine has exited, and
 	// that must happen before Ack/NAK, not merely before kvMessageHandler
 	// returns, or a still-running heartbeat could race them.
+	ctx, flag := withDeadLetterFlag(context.Background())
 	stopHeartbeat := startInProgressHeartbeat(msg, key)
 	var shouldRetry bool
 	func() {
 		defer stopHeartbeat()
-		shouldRetry = kvHandler(entry)
+		shouldRetry = kvHandler(ctx, entry)
 	}()
 
-	// Handle message acknowledgment based on retry decision.
-	if shouldRetry {
-		// Get message metadata to determine retry attempt number.
-		metadata, err := msg.Metadata()
-		if err != nil {
-			logger.With(errKey, err, "key", key).Warn("failed to get message metadata, using default delay")
-			metadata = &jetstream.MsgMetadata{NumDelivered: 1}
-		}
-
-		// Calculate exponential backoff delay based on delivery attempt.
-		// Attempts: 1st retry = 2s, 2nd retry = 10s, 3rd+ retry = 20s
-		var delay time.Duration
-		switch metadata.NumDelivered {
-		case 1:
-			delay = 2 * time.Second
-		case 2:
-			delay = 10 * time.Second
-		default:
-			// This case won't be hit if there is a consumer max delivery of 3 or less.
-			delay = 20 * time.Second
-		}
-
-		// NAK the message with exponential backoff delay.
-		// This allows time for parent objects (e.g., meetings) to be stored before retrying child objects (e.g., registrants).
-		if err := msg.NakWithDelay(delay); err != nil {
-			logger.With(errKey, err, "key", key).Error("failed to NAK KV JetStream message for retry")
-		} else {
-			logger.With("key", key, "attempt", metadata.NumDelivered, "delay_seconds", delay.Seconds()).Debug("NAKed KV message for retry with exponential backoff")
-		}
-	} else {
-		// Acknowledge the message.
-		if err := msg.Ack(); err != nil {
-			logger.With(errKey, err, "key", key).Error("failed to acknowledge KV JetStream message")
-		}
-	}
+	// ACK, NAK with backoff (giving parent objects time to be stored before
+	// child objects retry), or dead-letter; see finishMsg.
+	finishMsg(ctx, msg, deadletter.SourceKV, flag.outcome(shouldRetry), "key", key)
 }

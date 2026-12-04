@@ -171,6 +171,40 @@ natsResources:
     # compression can be "s2" or "none" (s2 is default)
     compression: s2
 
+  # stream_dead_letter is the JetStream stream that holds messages the service's consumers
+  # could not process: permanent failures and transient failures that outlasted every
+  # delivery (lfx-self-serve-ops#2019). Records are published to
+  # dlq.v1_sync_helper.<source> by the app and the dynamodb-stream-consumer. Alert on
+  # nats.jetstream_stream_last_seq / total_messages for this stream; inspect and replay
+  # with docs/dead-letter-runbook.md. Must match internal/deadletter.StreamConfig().
+  stream_dead_letter:
+    # creation is a boolean to determine if the JetStream stream should be created via the helm chart.
+    creation: true
+    # keep preserves dead-lettered messages across helm uninstall.
+    keep: true
+    # name is the NATS stream name
+    name: dlq_v1_sync_helper
+    # subjects captured by this stream
+    subjects:
+      - dlq.v1_sync_helper.>
+    # storage is the storage type for the stream
+    storage: file
+    # retention is the retention policy type
+    retention: limits
+    # maxAge is longer than the source streams' 2 weeks so a record can still be inspected
+    # after its source message has aged out (30 days).
+    maxAge: 720h
+    # maxBytes is the maximum number of bytes in the stream (-1 for unlimited)
+    maxBytes: -1
+    # maxMsgs is the maximum number of messages in the stream (-1 for unlimited)
+    maxMsgs: -1
+    # replicas is the number of replicas for the stream
+    replicas: 1
+    # compression can be "s2" or "none"
+    compression: s2
+    # duplicateWindow deduplicates a redelivered final attempt (same Nats-Msg-Id)
+    duplicateWindow: 2m
+
 # mappingApi is the optional read-only HTTP mapping facade
 mappingApi:
   # Opt in only after provisioning the access team and environment configuration.

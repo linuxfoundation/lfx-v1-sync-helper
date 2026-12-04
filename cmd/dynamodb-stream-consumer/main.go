@@ -48,6 +48,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	nats "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/linuxfoundation/lfx-v1-sync-helper/internal/deadletter"
 )
 
 const (
@@ -167,6 +169,16 @@ func main() {
 		os.Exit(1)
 	}
 	maxPayload := publishLimit(natsConn.MaxPayload(), stream.CachedInfo().Config.MaxMsgSize)
+
+	// Ensure the dead-letter stream exists for records that cannot be
+	// published (lfx-self-serve-ops#2019). The Helm chart owns it in deployed
+	// environments; this only creates it when missing. Without it a permanent
+	// failure blocks its shard (the record is retried until it can be
+	// dead-lettered), so a failure here is fatal.
+	if err := deadletter.EnsureStream(ctx, jsCtx); err != nil {
+		logger.With(errKey, err, "stream", deadletter.StreamName).Error("error ensuring dead-letter stream")
+		os.Exit(1)
+	}
 
 	// Create (or get) the KV bucket used to store per-shard sequence checkpoints.
 	checkpointKV, err := jsCtx.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{

@@ -1,0 +1,203 @@
+# Dead-letter handling runbook
+
+Applies to lfx-v1-sync-helper and the dynamodb-stream-consumer. Introduced in
+[lfx-self-serve-ops#2019](https://github.com/linuxfoundation/lfx-self-serve-ops/issues/2019).
+
+A message that a JetStream consumer cannot process is written to the
+`dlq_v1_sync_helper` stream and then terminated. Before this change, such a
+message was dropped silently once `MaxDeliver` was reached. This runbook
+covers the pattern, the alert, and how to inspect and replay records.
+
+## Pattern
+
+### Retries
+
+Every durable consumer uses the same settings, from `jsMaxDeliver` and
+`jsRetryDelay` in `cmd/lfx-v1-sync-helper/dead_letter.go`.
+
+| Consumer | Stream | MaxDeliver | AckWait | NAK delay after delivery 1, 2 | Dead-letter source |
+|---|---|---|---|---|---|
+| `v1-sync-helper-kv-consumer` | `KV_v1-objects` | 3 | 30s (with an InProgress heartbeat) | 2s, 10s | `kv` |
+| `v1-sync-helper-wal-consumer` | `wal_listener` | 3 | 30s | 2s, 10s | `wal` |
+| `v1-sync-helper-dynamodb-consumer` | `dynamodb_streams` | 3 | 30s | 2s, 10s | `dynamodb` |
+| `v1-sync-helper-committee-events-consumer` | `committee_events` | 3 | 90s (65s processing deadline) | 2s, 10s (70s for a pending create or settings mapping race) | `committee_events` |
+| dynamodb-stream-consumer publisher | n/a | n/a | n/a | backoff capped at 60s | `dynamodb_publish` |
+
+### Classification
+
+Each message ends in exactly one of these outcomes (see `finishMsg`):
+
+| Outcome | Action | Examples |
+|---|---|---|
+| Success or expected skip | ACK | Processed; echo of this service's own write; v2-authored record; unknown object type; empty PUT |
+| Transient failure, deliveries left | NAK with delay | Mapping-store outage; v1 or v2 API error marked retryable; KV revision race |
+| Transient failure on the last delivery | Dead-letter (`exhausted`), then Term | The same failure, three times |
+| Permanent failure | Dead-letter (`permanent`), then Term | Undecodable payload; invalid event; invalid KV key (#1933); invalid reference id; committee create rejected for manual reconciliation; project create or update that failed for a non-transient reason |
+| Unpublishable DynamoDB stream record | Dead-letter (`dynamodb_publish`) before the checkpoint advances | Record larger than the NATS max payload even after dropping images (#1936); record without a sequence number |
+
+To dead-letter a new kind of permanent failure:
+
+- In a committee-events processor, return an error that the handler maps to
+  `permanentOutcome`.
+- In the KV, WAL or DynamoDB paths, call `flagPermanentFailure(ctx, "<reason>", err)`
+  before returning `false`.
+
+Reasons are short snake_case codes. They must not contain identifiers or PII.
+
+### Known gap
+
+A crash or an AckWait expiry on the last delivery is not captured, because the
+handler never gets control back to write the record. The KV heartbeat and the
+committee processing deadline (shorter than AckWait) make this rare.
+`nats.jetstream_consumer_num_redelivered` on the consumers is the signal to
+watch for it.
+
+### Failures while writing the dead-letter record
+
+- **JetStream consumers:**
+  - If the dead-letter publish fails while deliveries remain, the message is
+    NAKed and the next delivery tries again.
+  - On the last delivery, the failure is logged at ERROR
+    (`dead-letter publish failed; message dropped and must be reconciled manually`)
+    with the stream, consumer and stream sequence, and the message is
+    terminated.
+- **dynamodb-stream-consumer:** retries the dead-letter publish with backoff
+  and does not advance the shard checkpoint until it succeeds. A missing
+  dead-letter stream therefore stalls the shard rather than losing the record.
+
+## Record format
+
+The subject is `dlq.v1_sync_helper.<source>`. The body is the original payload
+and the original headers are copied, except JetStream `Nats-*` directives. The
+service adds these headers:
+
+| Header | Meaning |
+|---|---|
+| `Lfx-Dlq-Subject` | Original subject (for `kv`, `$KV.v1-objects.<key>`) |
+| `Lfx-Dlq-Stream`, `Lfx-Dlq-Consumer` | Source stream and consumer |
+| `Lfx-Dlq-Stream-Seq` | Source stream sequence (the KV revision for `kv`) |
+| `Lfx-Dlq-Deliveries` | Delivery count when the message was dead-lettered |
+| `Lfx-Dlq-Class` | `permanent` or `exhausted` |
+| `Lfx-Dlq-Reason` | Reason code (also the TermWithReason reason) |
+| `Lfx-Dlq-Error` | Error text, truncated to 1 KiB |
+| `Lfx-Dlq-Time` | When the record was written (UTC) |
+| `Lfx-Dlq-Payload-Omitted` | `true` when the payload was too large for the dead-letter stream. Replay then reads it from the source stream by sequence. |
+
+`dynamodb_publish` records have no source message. Their body is a JSON
+`deadletter.PublishFailure` with the table, shard, sequence number, event id
+and name, keys, sizes and error.
+
+Retention is 30 days (`maxAge: 720h`). The source streams keep messages for 14
+days, so a record with an omitted payload can only be replayed while its source
+message is still there.
+
+The records hold the same data as the source streams, which can include PII.
+Include `dlq_v1_sync_helper` in any retention or erasure process that covers
+those streams.
+
+## Alert
+
+The NATS exporter already sends JetStream stream metrics to Datadog, tagged
+with `stream_name` and `env`. Define the monitors next to the other LFX v2
+monitors, which are managed by Terraform (`terraform:true`) and notify
+`@webhook-LFX-V2-incidentio`.
+
+**New dead letters (alert):**
+
+```text
+change(max(last_15m),last_15m):max:nats.jetstream_stream_last_seq{stream_name:dlq_v1_sync_helper} by {env} > 0
+```
+
+- Name: `[{{env.name}}] lfx-v1-sync-helper dead-lettered messages`
+- Message: link to this runbook and to the
+  `service:lfx-v1-sync-helper "JetStream message dead-lettered"` log search.
+- Use `last_seq`, not the message count: replaying deletes records, but the
+  sequence only grows.
+
+**Unreplayed backlog (warning):**
+
+```text
+min(last_1d):max:nats.jetstream_stream_total_messages{stream_name:dlq_v1_sync_helper} by {env} > 0
+```
+
+**Logs.** Every dead letter is also logged at ERROR, so a log monitor or log
+search can back up the metric:
+
+- `JetStream message dead-lettered`, with fields `dlq_source`, `dlq_class`,
+  `dlq_reason`, `stream`, `consumer`, `stream_sequence`, `deliveries`.
+- `DynamoDB stream record dead-lettered` from the dynamodb-stream-consumer.
+- `dead-letter publish failed; message dropped and must be reconciled manually`
+  is the message that was lost. It should alert on its own.
+
+## Inspect
+
+**Using the replay Job (preferred).** Apply
+`manifests/replay-dead-letters-job.yaml` unchanged; it is a dry run. It logs
+every record (sequence, source, subject, class, reason, error, deliveries and
+payload size), never the payload:
+
+```bash
+kubectl --context lfx-v2-prod -n v1-sync-helper apply -f manifests/replay-dead-letters-job.yaml
+kubectl --context lfx-v2-prod -n v1-sync-helper logs -f job/replay-dead-letters
+```
+
+**Using the `nats` CLI**, with a context for the cluster's NATS:
+
+```bash
+nats stream info dlq_v1_sync_helper
+nats stream subjects dlq_v1_sync_helper          # count per source
+nats stream view dlq_v1_sync_helper --subject 'dlq.v1_sync_helper.kv'
+nats stream get dlq_v1_sync_helper <seq>          # headers and payload of one record
+```
+
+Then group the records by `Lfx-Dlq-Reason` and `Lfx-Dlq-Error`. A burst of
+`exhausted` records with the same error usually means a downstream outage, such
+as the v1 API, a v2 service or the mapping store. Scattered `permanent` records
+point to bad source data.
+
+## Fix, then replay
+
+1. **Fix the cause first**, or the replayed messages are dead-lettered again:
+   - Downstream outage: wait for recovery.
+   - Code bug: deploy the fix.
+   - Bad source data: correct it in v1. The correction is a new write that
+     syncs by itself, and the record can be purged.
+2. **Dry-run the replay** for the records you intend to replay. Edit the Job args:
+
+   ```yaml
+   args: ["--replay-dead-letters", "--dlq-seq", "12,13,40", "--dry-run"]
+   # or: ["--replay-dead-letters", "--dlq-source", "committee_events", "--dry-run"]
+   ```
+
+3. **Run the replay live** by removing `--dry-run`. Pacing follows `--emit-rate`
+   (default 2/s) and `--limit` caps the records processed. The replay depends
+   on the source:
+
+   | Source | What replay does | When it is kept for manual review instead |
+   |---|---|---|
+   | `kv` | Re-PUTs the key's **current** `v1-objects` value with a revision-checked Update, so the consumer processes the latest data, not the stale payload | The key is now missing or deleted (`superseded`); or the record was a DEL/PURGE, which is not replayed because a blind re-delete could remove a newer value |
+   | `wal`, `dynamodb` | Republishes the stored payload (or the source message, if the payload was omitted) to the original subject | Payload omitted and the source message has aged out (`missing_source`) |
+   | `committee_events` | Same as `wal`. **Also reaches every other consumer of that subject**, so check those consumers handle the replay idempotently | Same as `wal` |
+   | `dynamodb_publish` | Never replayed | Always. Re-sync the item from DynamoDB: correct the oversized item at the source, or run the Meltano DynamoDB backfill for the table |
+
+   Each replayed record is deleted from the stream. The Job exits non-zero if
+   any record failed.
+
+4. **Purge records you have resolved by hand:**
+
+   ```bash
+   nats stream rmm dlq_v1_sync_helper <seq>
+   ```
+
+   Do not purge the whole stream to silence the alert: each record is a change
+   that has not been synced.
+
+## Rollout notes
+
+- The chart creates the stream (`natsResources.stream_dead_letter`). The app
+  and the dynamodb-stream-consumer also create it at startup if it is missing,
+  for local runs. Its definition must match `internal/deadletter.StreamConfig()`.
+- The dynamodb-stream-consumer's subject can be overridden with `DLQ_SUBJECT`.
+  It must stay under `dlq.v1_sync_helper.>`.
+- Other services adopt the pattern with their own `dlq.<service>.>` subjects and
+  `dlq_<service>` streams.
