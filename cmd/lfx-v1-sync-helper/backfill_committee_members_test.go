@@ -575,7 +575,9 @@ func TestBackfillCommitteeMembersResumesAndVerifies(t *testing.T) {
 		return map[string]any{"enable_voting__c": false, "business_email_required__c": true}, true, nil
 	}
 	res = backfillCommitteeMembersResult{}
-	verifyCommitteeSettingsHolds(t.Context(), []string{"00000000-0000-4000-8000-0000000000c1"}, &res)
+	if _, err := verifyCommitteeSettingsHolds(t.Context(), []string{"00000000-0000-4000-8000-0000000000c1"}, &res); err != nil {
+		t.Fatal(err)
+	}
 	if res.verifyMismatches != 1 {
 		t.Errorf("verify mismatches = %d, want 1", res.verifyMismatches)
 	}
@@ -876,6 +878,230 @@ func TestBackfillCommitteeMembersLostLeaseStillRestores(t *testing.T) {
 	}
 }
 
+func TestBackfillCommitteeMembersLogsSummaryWhenCancelled(t *testing.T) {
+	h := setupMemberBackfillTest(t)
+	memberRunObjects(t, h)
+	v2 := &fakeV2Committee{enableVoting: true}
+	v2.install(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reEmitCommitteeMemberV1ObjectFn = func(context.Context, string, string) (string, error) {
+		// SIGTERM arrives after the member was re-emitted, before it settles.
+		cancel()
+		return "", nil
+	}
+	lookupCommitteeMemberMappingFn = func(context.Context, string) bool { return false }
+	logs := captureMemberBackfillLogs(t)
+
+	res, err := backfillCommitteeMembers(ctx, backfillCommitteeMembersOptions{relaxSettings: true, emitRate: 1000, settleTimeout: time.Second})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want the run cancelled", err)
+	}
+	if res.committeesRelaxed != 1 || res.emitted != 1 || res.verified != 0 {
+		t.Errorf("res = %+v", res)
+	}
+	if !v2.enableVoting {
+		t.Error("enable_voting must be restored after the run is cancelled")
+	}
+	assertSummaryLine(t, logs, "committee member backfill summary", "level=INFO", "interrupted=true", `interrupted_reason="context canceled"`, "verify_skipped=1",
+		"committees_relaxed=1", "emitted=1", "unsettled=1", "restore_failures=0", "verified=0")
+}
+
+// captureMemberBackfillLogs sends the package logger to a buffer in text form
+// for the rest of the test.
+func captureMemberBackfillLogs(t *testing.T) *strings.Builder {
+	t.Helper()
+	var buf strings.Builder
+	origLogger := logger
+	logger = slog.New(slog.NewTextHandler(&buf, nil))
+	t.Cleanup(func() { logger = origLogger })
+	return &buf
+}
+
+// assertSummaryLine checks that msg was logged exactly once and that its line
+// contains every wanted field.
+func assertSummaryLine(t *testing.T, logs *strings.Builder, msg string, want ...string) {
+	t.Helper()
+	var summary string
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, `msg="`+msg+`"`) {
+			if summary != "" {
+				t.Errorf("%q logged twice:\n%s", msg, logs.String())
+			}
+			summary = line
+		}
+	}
+	if summary == "" {
+		t.Fatalf("%q not logged:\n%s", msg, logs.String())
+	}
+	for _, w := range want {
+		if !strings.Contains(summary, w) {
+			t.Errorf("summary missing %s: %q", w, summary)
+		}
+	}
+}
+
+func TestBackfillCommitteeMembersDryRunLogsSummaryOnEarlyError(t *testing.T) {
+	h := setupMemberBackfillTest(t)
+	memberRunObjects(t, h)
+	scanSubjectDataFn = func(context.Context, jetstream.JetStream, string, string, time.Duration) (map[string][]byte, error) {
+		return nil, errors.New("scan failed")
+	}
+	logs := captureMemberBackfillLogs(t)
+
+	if _, err := backfillCommitteeMembers(t.Context(), backfillCommitteeMembersOptions{dryRun: true, emitRate: 1, settleTimeout: time.Second}); err == nil {
+		t.Fatal("a failed scan must fail the dry run")
+	}
+	assertSummaryLine(t, logs, "committee member backfill dry run", "interrupted=true", "scan failed", "verify_skipped=0")
+}
+
+func TestBackfillCommitteeMembersDryRunCancelledDuringClassification(t *testing.T) {
+	h := setupMemberBackfillTest(t)
+	memberRunObjects(t, h)
+	v2 := &fakeV2Committee{enableVoting: true}
+	v2.install(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	fetchCommitteeBase = func(context.Context, string) (*committeeservice.CommitteeBaseWithReadonlyAttributes, string, error) {
+		// SIGTERM arrives while the committee's v2 settings are read.
+		cancel()
+		return nil, "", context.Canceled
+	}
+	logs := captureMemberBackfillLogs(t)
+
+	res, err := backfillCommitteeMembers(ctx, backfillCommitteeMembersOptions{dryRun: true, emitRate: 1, settleTimeout: time.Second})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want the dry run cancelled", err)
+	}
+	if res.errors != 0 {
+		t.Errorf("a read cut short by cancellation must not count in errors: %+v", res)
+	}
+	assertSummaryLine(t, logs, "committee member backfill dry run", "interrupted=true", `interrupted_reason="context canceled"`, "errors=0")
+}
+
+func TestBackfillCommitteeMembersFinalVerificationStopsWhenCancelled(t *testing.T) {
+	// SIGTERM during the end-of-run verification of the committees this run
+	// relaxed.
+	h := setupMemberBackfillTest(t)
+	memberRunObjects(t, h)
+	v2 := &fakeV2Committee{enableVoting: true}
+	v2.install(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	reEmitCommitteeMemberV1ObjectFn = func(context.Context, string, string) (string, error) { return "", nil }
+	verifying := false
+	lookupCommitteeMemberMappingFn = func(context.Context, string) bool {
+		verifying = true // settled; the next v1 read is the verification
+		return true
+	}
+	installedV1 := fetchV1CommitteeData
+	fetchV1CommitteeData = func(readCtx context.Context, sfid string) (map[string]any, bool, error) {
+		if verifying {
+			cancel()
+			return nil, false, context.Canceled
+		}
+		return installedV1(readCtx, sfid)
+	}
+	logs := captureMemberBackfillLogs(t)
+
+	res, err := backfillCommitteeMembers(ctx, backfillCommitteeMembersOptions{relaxSettings: true, emitRate: 1000, settleTimeout: time.Second})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want the run cancelled", err)
+	}
+	if res.committeesRelaxed != 1 || res.verified != 0 || res.verifyMismatches != 0 || !v2.enableVoting {
+		t.Errorf("res = %+v, v2 = %+v", res, v2)
+	}
+	assertSummaryLine(t, logs, "committee member backfill summary", "interrupted=true", "verify_skipped=1", "verify_mismatches=0")
+}
+
+func TestBackfillCommitteeMembersResumedHoldUnverifiedWhenCancelled(t *testing.T) {
+	// SIGTERM after a resumed hold is restored, before it is verified.
+	h := setupMemberBackfillTest(t)
+	memberRunObjects(t, h)
+	v2 := &fakeV2Committee{}
+	v2.install(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	installed := updateCommitteeBaseFn
+	updateCommitteeBaseFn = func(writeCtx context.Context, p *committeeservice.UpdateCommitteeBasePayload) error {
+		err := installed(writeCtx, p)
+		cancel()
+		return err
+	}
+	seedSettingsHold(t, h.store, committeeSettingsHold{
+		CommitteeSFID: "a0a000000000002AAA", State: holdStateRelaxed, OriginalEnableVoting: true, RelaxedFields: []string{holdFieldEnableVoting},
+	})
+	logs := captureMemberBackfillLogs(t)
+
+	res, err := backfillCommitteeMembers(ctx, backfillCommitteeMembersOptions{relaxSettings: true, emitRate: 1, settleTimeout: time.Second})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want the run cancelled", err)
+	}
+	if res.holdsResumed != 1 || res.verified != 0 || !v2.enableVoting {
+		t.Errorf("res = %+v, v2 = %+v", res, v2)
+	}
+	assertSummaryLine(t, logs, "committee member backfill summary", "interrupted=true", "holds_resumed=1", "verify_skipped=1", "verified=0")
+}
+
+func TestBackfillCommitteeMembersVerificationStopsWhenCancelled(t *testing.T) {
+	// SIGTERM during the resumed-hold verification: the cut-short read is not
+	// a mismatch, and the committee counts as unverified.
+	h := setupMemberBackfillTest(t)
+	memberRunObjects(t, h)
+	v2 := &fakeV2Committee{}
+	v2.install(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) {
+		cancel()
+		return nil, false, context.Canceled
+	}
+	seedSettingsHold(t, h.store, committeeSettingsHold{
+		CommitteeSFID: "a0a000000000002AAA", State: holdStateRelaxed, OriginalEnableVoting: true, RelaxedFields: []string{holdFieldEnableVoting},
+	})
+	reEmitCommitteeMemberV1ObjectFn = func(context.Context, string, string) (string, error) {
+		t.Error("no committee may be started after cancellation")
+		return "", nil
+	}
+	logs := captureMemberBackfillLogs(t)
+
+	res, err := backfillCommitteeMembers(ctx, backfillCommitteeMembersOptions{relaxSettings: true, emitRate: 1, settleTimeout: time.Second})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want the run cancelled", err)
+	}
+	if res.holdsResumed != 1 || res.verified != 0 || res.verifyMismatches != 0 {
+		t.Errorf("res = %+v", res)
+	}
+	assertSummaryLine(t, logs, "committee member backfill summary", "interrupted=true", "verify_skipped=1", "verify_mismatches=0")
+
+	// Called directly, the remaining committees are reported unverified.
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	cancel2()
+	var direct backfillCommitteeMembersResult
+	remaining, err := verifyCommitteeSettingsHolds(ctx2, []string{"a", "b", "a"}, &direct)
+	if !errors.Is(err, context.Canceled) || remaining != 2 || direct.verified != 0 || direct.verifyMismatches != 0 {
+		t.Errorf("remaining = %d, err = %v, res = %+v", remaining, err, direct)
+	}
+}
+
+func TestBackfillCommitteeMembersSummaryNotInterruptedOnSuccess(t *testing.T) {
+	h := setupMemberBackfillTest(t)
+	memberRunObjects(t, h)
+	v2 := &fakeV2Committee{enableVoting: true}
+	v2.install(t)
+	reEmitCommitteeMemberV1ObjectFn = func(context.Context, string, string) (string, error) { return "", nil }
+	lookupCommitteeMemberMappingFn = func(context.Context, string) bool { return true }
+	logs := captureMemberBackfillLogs(t)
+
+	if _, err := backfillCommitteeMembers(t.Context(), backfillCommitteeMembersOptions{relaxSettings: true, emitRate: 1000, settleTimeout: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	assertSummaryLine(t, logs, "committee member backfill summary", "verified=1")
+	if strings.Contains(logs.String(), "interrupted=") {
+		t.Errorf("a completed run must not be marked interrupted:\n%s", logs.String())
+	}
+}
+
 func TestBackfillCommitteeMembersResumeHandlesDeletedAndFailingCommittees(t *testing.T) {
 	h := setupMemberBackfillTest(t)
 	memberRunObjects(t, h)
@@ -921,7 +1147,9 @@ func TestBackfillCommitteeMembersResumeHandlesDeletedAndFailingCommittees(t *tes
 
 	// A deleted committee's hold is skipped by the post-run check.
 	verify := backfillCommitteeMembersResult{}
-	verifyCommitteeSettingsHolds(t.Context(), []string{"deleted-uid"}, &verify)
+	if _, err := verifyCommitteeSettingsHolds(t.Context(), []string{"deleted-uid"}, &verify); err != nil {
+		t.Fatal(err)
+	}
 	if verify.verified != 1 || verify.verifyMismatches != 0 {
 		t.Errorf("verify = %+v", verify)
 	}

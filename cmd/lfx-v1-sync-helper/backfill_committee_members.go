@@ -233,8 +233,8 @@ var (
 )
 
 // backfillCommitteeMembers runs the dry run or the live pass.
-func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembersOptions) (backfillCommitteeMembersResult, error) {
-	res := backfillCommitteeMembersResult{dryRun: opts.dryRun, causes: map[string]int{}}
+func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembersOptions) (res backfillCommitteeMembersResult, err error) {
+	res = backfillCommitteeMembersResult{dryRun: opts.dryRun, causes: map[string]int{}}
 
 	if opts.emitRate <= 0 {
 		return res, fmt.Errorf("--emit-rate must be greater than 0, got %v", opts.emitRate)
@@ -280,6 +280,24 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 		}()
 		ctx = runCtx
 	}
+
+	// A run that stops early (SIGTERM, a lost lease, a restore or scan
+	// failure) still logs its summary, marked interrupted, so the log shows
+	// what it did before the abort. verify_skipped counts the restored or
+	// relaxed committees whose verification did not run.
+	summaryMsg := "committee member backfill summary"
+	if opts.dryRun {
+		summaryMsg = "committee member backfill dry run"
+	}
+	summaryLogged := false
+	unverified := 0
+	defer func() {
+		if summaryLogged || err == nil {
+			return
+		}
+		logger.With(res.logFields()...).With("interrupted", true, "interrupted_reason", err.Error(), "verify_skipped", unverified).
+			InfoContext(context.WithoutCancel(ctx), summaryMsg)
+	}()
 
 	holds, err := listCommitteeSettingsHolds(ctx)
 	if err != nil {
@@ -328,6 +346,7 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 				continue
 			}
 			res.holdsResumed++
+			unverified++
 		}
 		if len(resumeFailures) > 0 {
 			return res, fmt.Errorf("%w for %d committee(s) from an earlier run: %s; re-run to retry, or fix the committee's v2 settings by hand and release its hold with --abandon-hold",
@@ -345,7 +364,9 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 		for _, h := range pending {
 			resumed = append(resumed, h.CommitteeUID)
 		}
-		verifyCommitteeSettingsHolds(ctx, resumed, &res)
+		if unverified, err = verifyCommitteeSettingsHolds(ctx, resumed, &res); err != nil {
+			return res, err
+		}
 	}
 
 	objects, err := scanSubjectDataFn(ctx, jsContext, kvObjectsStream, committeeMemberObjectSubject, opTimeout)
@@ -366,6 +387,11 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 	committees := groupMemberCandidates(rows, committeeLive, committeeTombstoned, &res)
 	committees = filterMemberCommittees(ctx, committees, opts, &res)
 	classifyMemberCommittees(ctx, committees, &res)
+	// Classification stops at a cancellation without counting the cut-short
+	// read in errors; end the run as interrupted.
+	if ctx.Err() != nil {
+		return res, ctx.Err()
+	}
 	for _, c := range committees {
 		counts := c.causeCounts()
 		fields := []any{
@@ -392,7 +418,8 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 				}
 			}
 		}
-		logger.With(res.logFields()...).InfoContext(ctx, "committee member backfill dry run")
+		summaryLogged = true
+		logger.With(res.logFields()...).InfoContext(ctx, summaryMsg)
 		if res.errors > 0 {
 			return res, fmt.Errorf("dry run found %d errors", res.errors)
 		}
@@ -412,6 +439,7 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 		relaxed, err := processMemberCommittee(ctx, c, opts, limiter, &res)
 		if relaxed {
 			touched = append(touched, c.uid)
+			unverified++
 		}
 		if errors.Is(err, errCommitteeRestoreFailed) {
 			res.restoreFailures++
@@ -429,11 +457,19 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 		}
 	}
 
+	// Verification reads v2 and v1; a cancelled run skips it (the summary
+	// reports verify_skipped).
+	if ctx.Err() != nil {
+		return res, ctx.Err()
+	}
 	// Resumed holds were verified before the loop; only this run's holds
 	// are verified here.
-	verifyCommitteeSettingsHolds(ctx, touched, &res)
+	if unverified, err = verifyCommitteeSettingsHolds(ctx, touched, &res); err != nil {
+		return res, err
+	}
 
-	logger.With(res.logFields()...).InfoContext(ctx, "committee member backfill summary")
+	summaryLogged = true
+	logger.With(res.logFields()...).InfoContext(ctx, summaryMsg)
 	switch {
 	case res.errors > 0:
 		return res, fmt.Errorf("committee member backfill finished with %d errors", res.errors)
@@ -765,9 +801,14 @@ func memberCommitteeEmits(c *memberCommittee, relaxSettings bool) bool {
 }
 
 // classifyMemberCommittees reads each committee's current v2 settings and
-// gives every member its cause.
+// gives every member its cause. It stops once ctx is cancelled, leaving the
+// rest unclassified, and does not count a read the cancellation cut short in
+// errors: the caller ends the run as interrupted.
 func classifyMemberCommittees(ctx context.Context, committees []*memberCommittee, res *backfillCommitteeMembersResult) {
 	for _, c := range committees {
+		if ctx.Err() != nil {
+			return
+		}
 		enableVoting, businessEmailRequired, err := readCommitteeOrgSettings(ctx, c.uid)
 		var notFound *committeeservice.NotFoundError
 		if errors.As(err, &notFound) {
@@ -775,6 +816,9 @@ func classifyMemberCommittees(ctx context.Context, committees []*memberCommittee
 				c.members[i].cause = memberCauseCommitteeNotInV2
 			}
 		} else if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			// Counted in errors as well as in its own cause, so the per-committee
 			// report does not read as a committee missing from v2.
 			res.errors++
@@ -791,6 +835,9 @@ func classifyMemberCommittees(ctx context.Context, committees []*memberCommittee
 		for i := range c.members {
 			if c.members[i].cause == "" {
 				c.members[i].cause = classifyMemberOrg(ctx, c.members[i], requiresOrg, res)
+			}
+			if ctx.Err() != nil {
+				return
 			}
 			res.causes[c.members[i].cause]++
 		}
@@ -831,6 +878,10 @@ func classifyMemberOrg(ctx context.Context, row memberRow, requiresOrg bool, res
 	}
 	org, err := memberBackfillLookupOrgFn(ctx, row.accountSFID)
 	if err != nil {
+		if ctx.Err() != nil {
+			// Cut short by cancellation; the run ends as interrupted.
+			return memberCauseOrgLookupError
+		}
 		if !errors.Is(err, errV1OrgUnresolved) {
 			// A database error is not evidence that the org is missing: with
 			// the settings relaxed the live handler would create the member
@@ -849,6 +900,9 @@ func classifyMemberOrg(ctx context.Context, row memberRow, requiresOrg bool, res
 	}
 	isB2B, err := memberBackfillIsB2BOrgFn(ctx, row.accountSFID)
 	if err != nil {
+		if ctx.Err() != nil {
+			return memberCauseOrgLookupError
+		}
 		res.errors++
 		logger.With(errKey, err, "member_sfid", row.sfid, "account_sfid", row.accountSFID).
 			ErrorContext(ctx, "failed to check B2B org account; skipping member")
@@ -1466,22 +1520,35 @@ func listCommitteeSettingsHolds(ctx context.Context) ([]storedCommitteeSettingsH
 // verifyCommitteeSettingsHolds compares v2 and v1 with each touched
 // committee's hold. v1 is compared with its own recorded values, so drift that
 // predates the run is not reported as a change made by it.
-func verifyCommitteeSettingsHolds(ctx context.Context, committeeUIDs []string, res *backfillCommitteeMembersResult) {
+//
+// Verification stops once ctx is cancelled: a read cut short by the
+// cancellation is not a mismatch. It then returns ctx.Err() and the number of
+// committees left unverified, including the one in progress.
+func verifyCommitteeSettingsHolds(ctx context.Context, committeeUIDs []string, res *backfillCommitteeMembersResult) (int, error) {
 	seen := map[string]bool{}
+	var uids []string
 	for _, uid := range committeeUIDs {
-		if seen[uid] {
-			continue
+		if !seen[uid] {
+			seen[uid] = true
+			uids = append(uids, uid)
 		}
-		seen[uid] = true
+	}
+	for i, uid := range uids {
+		if ctx.Err() != nil {
+			return len(uids) - i, ctx.Err()
+		}
 		hold, _, err := getCommitteeSettingsHold(ctx, uid)
+		if ctx.Err() != nil {
+			return len(uids) - i, ctx.Err()
+		}
 		if err != nil {
 			res.verifyMismatches++
 			logger.With(errKey, err, "committee_uid", uid).ErrorContext(ctx, "failed to read committee settings hold for verification")
 			continue
 		}
-		res.verified++
 		log := logger.With("committee_uid", uid, "committee_sfid", hold.CommitteeSFID, "state", hold.State)
 		if hold.RestoreNote == holdNoteCommitteeDeleted {
+			res.verified++
 			log.WarnContext(ctx, "committee was deleted from v2 while held; nothing to verify")
 			continue
 		}
@@ -1514,6 +1581,10 @@ func verifyCommitteeSettingsHolds(ctx context.Context, committeeUIDs []string, r
 				mismatches = append(mismatches, diff)
 			}
 		}
+		if ctx.Err() != nil {
+			return len(uids) - i, ctx.Err()
+		}
+		res.verified++
 		if len(mismatches) > 0 {
 			res.verifyMismatches++
 			log.With("mismatches", mismatches).ErrorContext(ctx, "committee settings do not match the recorded values")
@@ -1521,6 +1592,7 @@ func verifyCommitteeSettingsHolds(ctx context.Context, committeeUIDs []string, r
 		}
 		log.InfoContext(ctx, "committee settings match the recorded values in v1 and v2")
 	}
+	return 0, nil
 }
 
 func compareRecordedBool(data map[string]any, field string, recorded *bool) string {
