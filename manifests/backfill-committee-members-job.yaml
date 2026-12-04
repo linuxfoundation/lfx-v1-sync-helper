@@ -32,6 +32,13 @@
 # with restore_note=committee_deleted); it tries every hold and starts no new
 # committee if any restore failed.
 #
+# Scoped reads: with "--committee", the Job lists those committees'
+# non-deleted member records from the v1 database (V1_DB_* below) and reads
+# only their v1-objects keys (member_source=v1_db in the summary). Without it,
+# it scans every platform-community__c key. That full scan loaded NATS enough
+# in prod (2026-12-04) that the deployment missed heartbeats and dropped WAL
+# and DynamoDB events, so in prod pass "--committee" whenever possible.
+#
 # Mapping store: this Job reads and writes the same v1-mappings backend as the
 # deployment (member mappings it waits for, and the holds the deployment's
 # guards read). dev and prod run V1_MAPPINGS_STORE_MODE=postgres (lfx-v2-argocd
@@ -253,8 +260,9 @@ spec:
               memory: "128Mi"
               cpu: "10m"
             limits:
-              # Holds every platform-community__c record and member mapping in
-              # memory for the join.
+              # An unscoped run (no --committee) holds every
+              # platform-community__c record and member mapping in memory for
+              # the join.
               memory: "2Gi"
               cpu: "200m"
           securityContext:

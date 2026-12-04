@@ -131,6 +131,14 @@ func (c *memberCommittee) causeCounts() map[string]int {
 
 type backfillCommitteeMembersResult struct {
 	dryRun bool
+	// memberSource is how member rows were read: memberSourceScan (the full
+	// v1-objects scan) or memberSourceV1DB (--committee, scoped reads).
+	memberSource string
+
+	// skippedNotInKV and skippedInvalidKey count scoped reads only: a v1
+	// database row with no v1-objects entry, or whose SFID is not a valid key.
+	skippedNotInKV    int
+	skippedInvalidKey int
 
 	scanned            int
 	skippedEmptyValue  int
@@ -167,6 +175,7 @@ type backfillCommitteeMembersResult struct {
 func (r *backfillCommitteeMembersResult) logFields() []any {
 	fields := []any{
 		"dry_run", r.dryRun,
+		"member_source", r.memberSource,
 		"scanned", r.scanned,
 		"candidates", r.candidates,
 		"committees", r.committees,
@@ -195,6 +204,8 @@ func (r *backfillCommitteeMembersResult) logFields() []any {
 		"skipped_no_committee", r.skippedNoCommittee,
 		"skipped_mapped", r.skippedMapped,
 		"skipped_tombstoned", r.skippedTombstoned,
+		"skipped_not_in_kv", r.skippedNotInKV,
+		"skipped_invalid_key", r.skippedInvalidKey,
 	}
 	for _, cause := range memberCauseOrder {
 		fields = append(fields, "cause_"+cause, r.causes[cause])
@@ -369,10 +380,7 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 		}
 	}
 
-	objects, err := scanSubjectDataFn(ctx, jsContext, kvObjectsStream, committeeMemberObjectSubject, opTimeout)
-	if err != nil {
-		return res, fmt.Errorf("failed to scan v1 committee member objects: %w", err)
-	}
+	// Mappings first: a scoped read resolves --committee UIDs through them.
 	memberMappings, err := listMappingsWithPrefixFn(ctx, committeeMemberSFIDMappingPrefix)
 	if err != nil {
 		return res, fmt.Errorf("failed to list committee member mappings: %w", err)
@@ -382,6 +390,10 @@ func backfillCommitteeMembers(ctx context.Context, opts backfillCommitteeMembers
 		return res, fmt.Errorf("failed to list committee mappings: %w", err)
 	}
 	committeeLive, committeeTombstoned := splitCommitteeMappings(committeeMappings)
+	objects, err := loadMemberObjects(ctx, opts, committeeLive, opTimeout, &res)
+	if err != nil {
+		return res, fmt.Errorf("failed to read v1 committee member objects: %w", err)
+	}
 
 	rows := selectMemberCandidates(ctx, objects, memberMappings, &res)
 	committees := groupMemberCandidates(rows, committeeLive, committeeTombstoned, &res)

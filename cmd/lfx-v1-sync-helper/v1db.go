@@ -519,3 +519,25 @@ func countQualifyingAlternateEmails(rows []alternateEmailRow) (qualifying int, s
 	}
 	return qualifying, sawPrimary
 }
+
+// dbListCommitteeMemberRecordSFIDs returns the record SFIDs of every
+// platform.community__c row on the given committees that is not deleted in
+// v1, for --backfill-committee-members --committee (scoped reads).
+func dbListCommitteeMemberRecordSFIDs(ctx context.Context, committeeSFIDs []string) ([]string, error) {
+	if v1DB == nil {
+		return nil, errors.New("v1 platform database is not initialized")
+	}
+	if len(committeeSFIDs) == 0 {
+		return nil, nil
+	}
+	qCtx, cancel := withQueryTimeout(ctx)
+	defer cancel()
+	var sfids []string
+	err := v1DB.NewRaw(`SELECT sfid FROM platform.community__c
+WHERE collaboration_name__c = ANY(?) AND sfid IS NOT NULL AND NOT COALESCE(isdeleted, false)
+ORDER BY sfid`, pgdialect.Array(committeeSFIDs)).Scan(qCtx, &sfids)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query committee member records: %w", err)
+	}
+	return sfids, nil
+}
