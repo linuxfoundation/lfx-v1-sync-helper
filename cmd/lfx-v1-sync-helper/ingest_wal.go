@@ -7,12 +7,15 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/vmihailenco/msgpack/v5"
+
+	"github.com/linuxfoundation/lfx-v1-sync-helper/internal/deadletter"
 )
 
 // ActionKind represents the type of WAL action, matching wal-listener's internal ActionKind.
@@ -129,7 +132,7 @@ func (w *WALEvent) GetSFID() (string, bool) {
 // synchronization of PostgreSQL changes to the KV store for downstream consumption.
 // Handles ACK/NAK logic internally based on retry conditions.
 func walIngestHandler(msg jetstream.Msg) {
-	ctx := context.Background()
+	ctx, flag := withDeadLetterFlag(context.Background())
 
 	subject := msg.Subject()
 	logger.With("subject", subject).DebugContext(ctx, "received WAL listener message")
@@ -137,19 +140,14 @@ func walIngestHandler(msg jetstream.Msg) {
 	// Parse the WAL event.
 	var walEvent WALEvent
 	if err := json.Unmarshal(msg.Data(), &walEvent); err != nil {
-		logger.With(errKey, err, "subject", subject).ErrorContext(ctx, "failed to unmarshal WAL event")
-		if ackErr := msg.Ack(); ackErr != nil {
-			logger.With(errKey, ackErr, "subject", subject).Error("failed to acknowledge WAL JetStream message")
-		}
+		finishMsg(ctx, msg, deadletter.SourceWAL, permanentOutcome("undecodable_payload", err))
 		return
 	}
 
 	// Validate the WAL event.
 	if !walEvent.IsValid() {
-		logger.With("subject", subject, "event", walEvent).WarnContext(ctx, "invalid WAL event, missing required fields")
-		if ackErr := msg.Ack(); ackErr != nil {
-			logger.With(errKey, ackErr, "subject", subject).Error("failed to acknowledge WAL JetStream message")
-		}
+		finishMsg(ctx, msg, deadletter.SourceWAL, permanentOutcome("invalid_event", errors.New("WAL event is missing required fields")),
+			"table", truncateForLog(walEvent.Table), "action", truncateForLog(walEvent.Action))
 		return
 	}
 
@@ -176,20 +174,7 @@ func walIngestHandler(msg jetstream.Msg) {
 		shouldRetry = false
 	}
 
-	// Handle message acknowledgment based on retry decision.
-	if shouldRetry {
-		// NAK the message to trigger retry.
-		if err := msg.Nak(); err != nil {
-			logger.With(errKey, err, "subject", subject).Error("failed to NAK WAL JetStream message for retry")
-		} else {
-			logger.With("subject", subject).Debug("NAKed WAL message for retry")
-		}
-	} else {
-		// Acknowledge the message.
-		if err := msg.Ack(); err != nil {
-			logger.With(errKey, err, "subject", subject).Error("failed to acknowledge WAL JetStream message")
-		}
-	}
+	finishMsg(ctx, msg, deadletter.SourceWAL, flag.outcome(shouldRetry), "table", truncateForLog(walEvent.Table), "action", truncateForLog(walEvent.Action))
 }
 
 // handleWALUpsert processes INSERT and UPDATE WAL events by upserting to v1-objects KV bucket.
@@ -203,7 +188,7 @@ func handleWALUpsert(ctx context.Context, walEvent *WALEvent) bool {
 	// Extract the SFID using the helper method.
 	sfid, exists := walEvent.GetSFID()
 	if !exists {
-		logger.With("table", walEvent.Table, "action", walEvent.Action).WarnContext(ctx, "WAL event missing or empty sfid field, skipping")
+		logger.With("table", truncateForLog(walEvent.Table), "action", truncateForLog(walEvent.Action)).WarnContext(ctx, "WAL event missing or empty sfid field, skipping")
 		return false
 	}
 
@@ -214,6 +199,7 @@ func handleWALUpsert(ctx context.Context, walEvent *WALEvent) bool {
 	// (lfx-self-serve-ops#1933). Permanent: retrying cannot fix the event.
 	if err := validateObjectKey(key); err != nil {
 		logger.With(errKey, err, "table_length", len(walEvent.Table), "action", walEvent.Action).WarnContext(ctx, "WAL event yields an invalid v1-objects key, skipping")
+		flagPermanentFailure(ctx, "invalid_key", err)
 		return false
 	}
 
@@ -358,7 +344,7 @@ func handleWALDelete(ctx context.Context, walEvent *WALEvent) bool {
 	// Extract the SFID using the helper method (which handles DELETE action correctly).
 	sfid, exists := walEvent.GetSFID()
 	if !exists {
-		logger.With("table", walEvent.Table, "action", walEvent.Action).WarnContext(ctx, "WAL delete event missing or empty sfid field, skipping")
+		logger.With("table", truncateForLog(walEvent.Table), "action", truncateForLog(walEvent.Action)).WarnContext(ctx, "WAL delete event missing or empty sfid field, skipping")
 		return false
 	}
 
@@ -369,6 +355,7 @@ func handleWALDelete(ctx context.Context, walEvent *WALEvent) bool {
 	// (lfx-self-serve-ops#1933). Permanent: retrying cannot fix the event.
 	if err := validateObjectKey(key); err != nil {
 		logger.With(errKey, err, "table_length", len(walEvent.Table), "action", walEvent.Action).WarnContext(ctx, "WAL event yields an invalid v1-objects key, skipping")
+		flagPermanentFailure(ctx, "invalid_key", err)
 		return false
 	}
 

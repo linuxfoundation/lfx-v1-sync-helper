@@ -22,6 +22,8 @@ import (
 	"github.com/nats-io/nats-server/v2/server"
 	nats "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/linuxfoundation/lfx-v1-sync-helper/internal/deadletter"
 )
 
 const (
@@ -204,6 +206,7 @@ func (p *flakyPublisher) PublishMsg(ctx context.Context, msg *nats.Msg, opts ...
 type testEnv struct {
 	js       jetstream.JetStream
 	stream   jetstream.Stream
+	dlq      jetstream.Stream
 	kv       jetstream.KeyValue
 	maxBytes int64
 }
@@ -249,13 +252,23 @@ func newTestEnvWithStreamLimit(t *testing.T, streamMaxMsgSize int32) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &testEnv{js: js, stream: stream, kv: kv, maxBytes: publishLimit(nc.MaxPayload(), stream.CachedInfo().Config.MaxMsgSize)}
+	if err := deadletter.EnsureStream(ctx, js); err != nil {
+		t.Fatal(err)
+	}
+	dlq, err := js.Stream(ctx, deadletter.StreamName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &testEnv{js: js, stream: stream, kv: kv, dlq: dlq, maxBytes: publishLimit(nc.MaxPayload(), stream.CachedInfo().Config.MaxMsgSize)}
 }
 
 func (e *testEnv) consumer(streams streamsAPI, pub msgPublisher, logOut io.Writer) *TableConsumer {
 	return &TableConsumer{
-		tableName:     testTable,
-		config:        &Config{NATSSubjectPrefix: "dynamodb_streams", PollInterval: time.Millisecond},
+		tableName: testTable,
+		config: &Config{
+			NATSSubjectPrefix: "dynamodb_streams", PollInterval: time.Millisecond,
+			DLQSubject: deadletter.Subject(deadletter.SourceDynamoDBPublish),
+		},
 		streamsClient: streams,
 		js:            pub,
 		checkpointKV:  e.kv,
@@ -285,6 +298,32 @@ func (e *testEnv) publishedSequences(t *testing.T) []string {
 		seqs = append(seqs, ev.SequenceNumber)
 	}
 	return seqs
+}
+
+// deadLetters returns the dead-letter records, oldest first.
+func (e *testEnv) deadLetters(t *testing.T) []deadletter.PublishFailure {
+	t.Helper()
+	ctx := context.Background()
+	info, err := e.dlq.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []deadletter.PublishFailure
+	for i := info.State.FirstSeq; i <= info.State.LastSeq && info.State.Msgs > 0; i++ {
+		msg, err := e.dlq.GetMsg(ctx, i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if msg.Subject != "dlq.v1_sync_helper.dynamodb_publish" || msg.Header.Get(deadletter.HeaderClass) != "permanent" {
+			t.Fatalf("unexpected dead-letter message %s %v", msg.Subject, msg.Header)
+		}
+		var f deadletter.PublishFailure
+		if err := json.Unmarshal(msg.Data, &f); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, f)
+	}
+	return out
 }
 
 func (e *testEnv) checkpoint(t *testing.T) string {
@@ -330,6 +369,89 @@ func TestShardConsumerSkipsUnpublishableRecord(t *testing.T) {
 	if !strings.Contains(logs.String(), "skipping unpublishable DynamoDB stream record") ||
 		!strings.Contains(logs.String(), `"sequence_number":"200"`) {
 		t.Errorf("expected an ERROR log naming the skipped record, got:\n%s", logs.String())
+	}
+	dl := env.deadLetters(t)
+	if len(dl) != 1 {
+		t.Fatalf("dead-letter records = %d, want 1", len(dl))
+	}
+	if f := dl[0]; f.SequenceNumber != "200" || f.TableName != testTable || f.ShardID != testShard ||
+		f.Reason != "unpublishable_record" || f.Keys["id"] != "item-200" || f.MaxPayload != env.maxBytes || f.EncodedSize == 0 {
+		t.Errorf("dead-letter record = %+v", f)
+	}
+}
+
+// dlqFailingPublisher fails every dead-letter publish with a transient error,
+// after the first `failures`; failures < 0 fails forever.
+type dlqFailingPublisher struct {
+	msgPublisher
+	failures int
+	dlqCalls int
+}
+
+func (p *dlqFailingPublisher) PublishMsg(ctx context.Context, msg *nats.Msg, opts ...jetstream.PublishOpt) (*jetstream.PubAck, error) {
+	if strings.HasPrefix(msg.Subject, deadletter.SubjectPrefix+".") {
+		p.dlqCalls++
+		if p.failures < 0 || p.dlqCalls <= p.failures {
+			return nil, nats.ErrTimeout
+		}
+	}
+	return p.msgPublisher.PublishMsg(ctx, msg, opts...)
+}
+
+// A transient dead-letter failure is retried; the checkpoint only advances
+// once the record is dead-lettered.
+func TestShardConsumerRetriesDeadLetterPublish(t *testing.T) {
+	env := newTestEnv(t)
+	streams := &fakeStreams{records: []dynamostypes.Record{
+		testRecord("100", dynamostypes.OperationTypeInsert, escapeHeavy(testMaxPayload), ""),
+	}}
+	pub := &dlqFailingPublisher{msgPublisher: env.js, failures: 2}
+	runShard(t, env.consumer(streams, pub, io.Discard))
+	if pub.dlqCalls != 3 {
+		t.Errorf("dead-letter publish calls = %d, want 3", pub.dlqCalls)
+	}
+	if got := len(env.deadLetters(t)); got != 1 {
+		t.Errorf("dead-letter records = %d, want 1", got)
+	}
+	if got := env.checkpoint(t); got != "100" {
+		t.Errorf("checkpoint = %s, want 100", got)
+	}
+}
+
+// While the dead-letter publish keeps failing, the record is not skipped:
+// the checkpoint stays behind it.
+func TestShardConsumerHoldsCheckpointUntilDeadLettered(t *testing.T) {
+	env := newTestEnv(t)
+	pub := &dlqFailingPublisher{msgPublisher: env.js, failures: -1}
+	c := env.consumer(&fakeStreams{}, pub, io.Discard)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if c.handleRecord(ctx, c.logger, testTable+"."+testShard, testRecord("100", dynamostypes.OperationTypeInsert, escapeHeavy(testMaxPayload), "")) {
+		t.Fatal("handleRecord reported the record handled while it could not be dead-lettered")
+	}
+	if pub.dlqCalls < 2 {
+		t.Errorf("dead-letter publish calls = %d, want retries", pub.dlqCalls)
+	}
+	if _, err := env.kv.Get(context.Background(), testTable+"."+testShard); !errors.Is(err, jetstream.ErrKeyNotFound) {
+		t.Errorf("checkpoint was written: err = %v", err)
+	}
+}
+
+// A record with no sequence number is dead-lettered and not checkpointed.
+func TestHandleRecordDeadLettersMissingSequenceNumber(t *testing.T) {
+	env := newTestEnv(t)
+	c := env.consumer(&fakeStreams{}, env.js, io.Discard)
+	rec := testRecord("100", dynamostypes.OperationTypeInsert, "a", "")
+	rec.Dynamodb.SequenceNumber = nil
+	if !c.handleRecord(context.Background(), c.logger, testTable+"."+testShard, rec) {
+		t.Fatal("handleRecord did not handle the record")
+	}
+	dl := env.deadLetters(t)
+	if len(dl) != 1 || dl[0].Reason != "missing_sequence_number" || dl[0].EventID != "evt-100" || dl[0].Keys["id"] != "item-100" {
+		t.Fatalf("dead-letter records = %+v", dl)
+	}
+	if _, err := env.kv.Get(context.Background(), testTable+"."+testShard); !errors.Is(err, jetstream.ErrKeyNotFound) {
+		t.Errorf("checkpoint was written: err = %v", err)
 	}
 }
 

@@ -39,9 +39,7 @@ func shouldSkipSync(ctx context.Context, v1Data map[string]any) bool {
 
 // kvHandler processes KV bucket updates from Meltano.
 // Returns true if the operation should be retried, false otherwise.
-func kvHandler(entry jetstream.KeyValueEntry) bool {
-	ctx := context.Background()
-
+func kvHandler(ctx context.Context, entry jetstream.KeyValueEntry) bool {
 	key := entry.Key()
 	operation := entry.Operation()
 
@@ -77,6 +75,7 @@ func handleKVPut(ctx context.Context, entry jetstream.KeyValueEntry) bool {
 		// JSON failed, try msgpack
 		if msgErr := msgpack.Unmarshal(entry.Value(), &v1Data); msgErr != nil {
 			logger.With(errKey, err, "msgpack_error", msgErr, "key", key).ErrorContext(ctx, "failed to unmarshal KV entry data as JSON or msgpack")
+			flagPermanentFailure(ctx, "undecodable_payload", err)
 			return false
 		}
 		logger.With("key", key).DebugContext(ctx, "successfully unmarshalled msgpack data")
@@ -123,6 +122,7 @@ func handleKVPut(ctx context.Context, entry jetstream.KeyValueEntry) bool {
 		value, _ := v1Data[field].(string)
 		logger.With("key", key, "field", field, "value_length", len(value)).
 			WarnContext(ctx, "v1 record reference field is not a valid id, skipping")
+		flagPermanentFailure(ctx, "invalid_reference_field", fmt.Errorf("reference field %s is not a valid id", field))
 		return false
 	}
 

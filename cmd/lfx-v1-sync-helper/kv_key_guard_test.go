@@ -368,7 +368,8 @@ func TestProjectIndexerEventWithInvalidIDSkipsStore(t *testing.T) {
 	}
 }
 
-func TestCommitteeEventsHandlerAcksInvalidKey(t *testing.T) {
+func TestCommitteeEventsHandlerDeadLettersInvalidKey(t *testing.T) {
+	dlq := useFakeDLQ(t)
 	invalid := func(context.Context, string, []byte) error {
 		return errors.Join(errors.New("lookup"), ErrInvalidKey)
 	}
@@ -376,21 +377,28 @@ func TestCommitteeEventsHandlerAcksInvalidKey(t *testing.T) {
 	for _, subject := range []string{"lfx.committee.created", "lfx.committee_member.created", "lfx.committee_settings.updated"} {
 		msg := &fakeMsg{subject: subject, data: []byte(`{}`)}
 		handler(msg)
-		if !msg.acked || msg.nacked {
-			t.Fatalf("%s: acked=%v nacked=%v, want ACK without NAK", subject, msg.acked, msg.nacked)
+		if msg.acked || msg.nacked || msg.termReason != "invalid_key" {
+			t.Fatalf("%s: acked=%v nacked=%v term=%q, want dead-letter + Term without ACK or NAK", subject, msg.acked, msg.nacked, msg.termReason)
 		}
+	}
+	if got := len(dlq.published()); got != 3 {
+		t.Fatalf("dead-letter records = %d, want 3", got)
 	}
 }
 
-func TestKVMessageHandlerAcksInvalidSubjectKey(t *testing.T) {
+func TestKVMessageHandlerDeadLettersInvalidSubjectKey(t *testing.T) {
+	dlq := useFakeDLQ(t)
 	origKV := v1KV
 	v1KV = &panicKV{t: t}
 	t.Cleanup(func() { v1KV = origKV })
 	store := setupPendingMarkerTest(t)
 	msg := &fakeMsg{subject: "$KV.v1-objects.salesforce-project__c." + hugeKeyPart, data: []byte(`{"sfid":"x"}`)}
 	kvMessageHandler(msg)
-	if !msg.acked || msg.nacked {
-		t.Fatalf("acked=%v nacked=%v, want ACK without NAK", msg.acked, msg.nacked)
+	if msg.acked || msg.nacked || msg.termReason != "invalid_key" {
+		t.Fatalf("acked=%v nacked=%v term=%q, want dead-letter + Term without ACK or NAK", msg.acked, msg.nacked, msg.termReason)
+	}
+	if recs := dlq.published(); len(recs) != 1 || recs[0].Subject != "dlq.v1_sync_helper.kv" {
+		t.Fatalf("dead-letter records = %v, want one on dlq.v1_sync_helper.kv", recs)
 	}
 	if calls := store.getCalls + store.putCalls + store.createCalls + store.updateCalls + store.deleteCalls; calls != 0 {
 		t.Fatalf("mapping store called %d times", calls)

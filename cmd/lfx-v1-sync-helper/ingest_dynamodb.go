@@ -16,6 +16,8 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/vmihailenco/msgpack/v5"
+
+	"github.com/linuxfoundation/lfx-v1-sync-helper/internal/deadletter"
 )
 
 // DynamoDBStreamEvent mirrors the JSON payload published by the dynamodb-stream-consumer.
@@ -47,25 +49,20 @@ func (e *DynamoDBStreamEvent) IsValid() bool {
 // The KV key format is "{tableName}.{keyValue}", matching the prefix convention
 // used by the existing kvHandler dispatch chain.
 func dynamodbIngestHandler(msg jetstream.Msg) {
-	ctx := context.Background()
+	ctx, flag := withDeadLetterFlag(context.Background())
 	subject := msg.Subject()
 
 	logger.With("subject", subject).DebugContext(ctx, "received DynamoDB stream message")
 
 	var event DynamoDBStreamEvent
 	if err := json.Unmarshal(msg.Data(), &event); err != nil {
-		logger.With(errKey, err, "subject", subject).ErrorContext(ctx, "failed to unmarshal DynamoDB stream event")
-		if ackErr := msg.Ack(); ackErr != nil {
-			logger.With(errKey, ackErr, "subject", subject).Error("failed to ack invalid DynamoDB message")
-		}
+		finishMsg(ctx, msg, deadletter.SourceDynamoDB, permanentOutcome("undecodable_payload", err))
 		return
 	}
 
 	if !event.IsValid() {
-		logger.With("subject", subject, "event", event).WarnContext(ctx, "invalid DynamoDB stream event, missing required fields")
-		if ackErr := msg.Ack(); ackErr != nil {
-			logger.With(errKey, ackErr, "subject", subject).Error("failed to ack invalid DynamoDB message")
-		}
+		finishMsg(ctx, msg, deadletter.SourceDynamoDB, permanentOutcome("invalid_event", errors.New("DynamoDB stream event is missing required fields")),
+			"table", truncateForLog(event.TableName), "event_name", truncateForLog(event.EventName))
 		return
 	}
 
@@ -85,15 +82,8 @@ func dynamodbIngestHandler(msg jetstream.Msg) {
 		logger.With("event_name", event.EventName, "table", event.TableName).WarnContext(ctx, "unknown DynamoDB event name, ignoring")
 	}
 
-	if shouldRetry {
-		if err := msg.Nak(); err != nil {
-			logger.With(errKey, err, "subject", subject).Error("failed to NAK DynamoDB message for retry")
-		}
-	} else {
-		if err := msg.Ack(); err != nil {
-			logger.With(errKey, err, "subject", subject).Error("failed to ack DynamoDB message")
-		}
-	}
+	finishMsg(ctx, msg, deadletter.SourceDynamoDB, flag.outcome(shouldRetry),
+		"table", truncateForLog(event.TableName), "event_name", truncateForLog(event.EventName))
 }
 
 // handleDynamoDBUpsert writes the new image from an INSERT or MODIFY event into the
@@ -113,6 +103,7 @@ func handleDynamoDBUpsert(ctx context.Context, event *DynamoDBStreamEvent) bool 
 	// (lfx-self-serve-ops#1933). Permanent: retrying cannot fix the event.
 	if err := validateObjectKey(key); err != nil {
 		logger.With(errKey, err, "event_name", event.EventName, "table_length", len(event.TableName)).WarnContext(ctx, "DynamoDB event yields an invalid v1-objects key, skipping")
+		flagPermanentFailure(ctx, "invalid_key", err)
 		return false
 	}
 
@@ -197,6 +188,7 @@ func handleDynamoDBRemove(ctx context.Context, event *DynamoDBStreamEvent) bool 
 	// (lfx-self-serve-ops#1933). Permanent: retrying cannot fix the event.
 	if err := validateObjectKey(key); err != nil {
 		logger.With(errKey, err, "event_name", event.EventName, "table_length", len(event.TableName)).WarnContext(ctx, "DynamoDB event yields an invalid v1-objects key, skipping")
+		flagPermanentFailure(ctx, "invalid_key", err)
 		return false
 	}
 

@@ -337,22 +337,31 @@ func TestCommitteeCreateRecoveryDeliveryPolicy(t *testing.T) {
 	original := logger
 	logger = slog.New(slog.NewJSONHandler(&output, nil))
 	t.Cleanup(func() { logger = original })
+	dlq := useFakeDLQ(t)
 	for _, subject := range []string{"lfx.committee.created", "lfx.committee_member.created", "lfx.committee_settings.created"} {
 		manual := func(context.Context, string, []byte) error { return errCommitteeCreateManual }
 		msg := &fakeMsg{subject: subject}
 		newCommitteeEventsIngestHandler(manual, manual, manual)(msg)
-		if msg.ackCalls != 1 || msg.nakCalls != 0 {
-			t.Fatal("explicit manual-reconciliation decisions must ACK after surfacing the error")
+		if msg.ackCalls != 0 || msg.nakCalls != 0 || msg.termReason != "manual_reconciliation" {
+			t.Fatal("explicit manual-reconciliation decisions must be dead-lettered and terminated")
 		}
 		pending := func(context.Context, string, []byte) error { return errCommitteeCreatePending }
-		msg = &fakeMsg{subject: subject, deliveries: 3}
+		msg = &fakeMsg{subject: subject, deliveries: 2}
 		newCommitteeEventsIngestHandler(pending, pending, pending)(msg)
 		if msg.ackCalls != 0 || msg.nakCalls != 1 || msg.nakDelay != 70*time.Second {
-			t.Fatal("pending recovery must use delayed NAK, including the last delivery")
+			t.Fatal("pending recovery must use delayed NAK")
+		}
+		msg = &fakeMsg{subject: subject, deliveries: 3}
+		newCommitteeEventsIngestHandler(pending, pending, pending)(msg)
+		if msg.ackCalls != 0 || msg.nakCalls != 0 || msg.termReason != "retries_exhausted" {
+			t.Fatal("pending recovery must be dead-lettered on the last delivery")
 		}
 	}
-	if !strings.Contains(output.String(), "retries exhausted; manual reconciliation required") ||
-		!strings.Contains(output.String(), "committee create rejected for manual reconciliation") {
+	if got := len(dlq.published()); got != 6 {
+		t.Fatalf("dead-letter records = %d, want 6", got)
+	}
+	if !strings.Contains(output.String(), `"dlq_class":"exhausted"`) ||
+		!strings.Contains(output.String(), `"dlq_reason":"manual_reconciliation"`) {
 		t.Fatal("permanent rejection and exhausted retries must be operationally visible")
 	}
 }

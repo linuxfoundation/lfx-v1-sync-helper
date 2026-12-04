@@ -142,3 +142,32 @@ spec:
   replicas: {{ .Values.natsResources.stream_wal_listener.replicas }}
   compression: {{ .Values.natsResources.stream_wal_listener.compression }}
 {{- end }}
+---
+{{- if .Values.natsResources.stream_dead_letter.creation }}
+apiVersion: jetstream.nats.io/v1beta2
+kind: Stream
+metadata:
+  name: {{ .Values.natsResources.stream_dead_letter.name | replace "_" "-" }}
+  namespace: lfx
+  {{- if .Values.natsResources.stream_dead_letter.keep }}
+  annotations:
+    "helm.sh/resource-policy": keep
+  {{- end }}
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+spec:
+  name: {{ .Values.natsResources.stream_dead_letter.name }}
+  description: dead-lettered messages from lfx-v1-sync-helper (lfx-self-serve-ops#2019)
+  subjects:
+  {{- range .Values.natsResources.stream_dead_letter.subjects }}
+    - {{ . | quote }}
+  {{- end }}
+  storage: {{ .Values.natsResources.stream_dead_letter.storage }}
+  retention: {{ .Values.natsResources.stream_dead_letter.retention }}
+  maxAge: {{ .Values.natsResources.stream_dead_letter.maxAge }}
+  maxBytes: {{ .Values.natsResources.stream_dead_letter.maxBytes }}
+  maxMsgs: {{ .Values.natsResources.stream_dead_letter.maxMsgs }}
+  replicas: {{ .Values.natsResources.stream_dead_letter.replicas }}
+  compression: {{ .Values.natsResources.stream_dead_letter.compression }}
+  duplicateWindow: {{ .Values.natsResources.stream_dead_letter.duplicateWindow }}
+{{- end }}
