@@ -99,7 +99,7 @@ those streams.
 
 The monitors are defined in
 [`lfx-monitoring-terraform`](https://github.com/linuxfoundation/lfx-monitoring-terraform)
-(`lfx-v1-sync-helper.tf`), one per environment. The NATS exporter sends the
+(`nats-dlq.tf`), one per environment. The NATS exporter sends the
 JetStream stream metrics, tagged with `stream_name` and `env`. Production
 alerts notify `@webhook-LFX-V2-incidentio`.
 
