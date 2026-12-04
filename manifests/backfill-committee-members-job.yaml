@@ -62,12 +62,19 @@
 #   1. Dry run (default args). Review the per-committee "committee with
 #      unmapped v1 members" lines and the cause_* totals. Members of deleted
 #      committees (cause_deleted_committee) are reported, never imported.
+#      This and every other run without --committee is a full scan (see
+#      "Scoped reads" above); in prod, run it off-hours, once, to pick the
+#      committees, and scope the later runs.
 #   2. Pilot: replace "--dry-run" with
 #      "--relax-committee-settings", "--committee", "<committee sfid>".
 #      Check the committee's members in Self Serve and its v1 audit log.
-#   3. Live run: "--relax-committee-settings" without --committee. Use
-#      "--exclude-project", "<project sfid,...>" to leave projects out.
-#   4. Dry run again: the imported members are no longer listed.
+#   3. Live run: "--relax-committee-settings". In prod, run it in batches
+#      of "--committee", "<committee sfid,...>" from the step 1 report; an
+#      unscoped live run (optionally with "--exclude-project",
+#      "<project sfid,...>") is a full scan. Use it only where that load is
+#      acceptable (e.g. dev).
+#   4. Dry run again, with the same --committee batches in prod: the
+#      imported members are no longer listed.
 #
 # A dry run writes nothing: it opens the same mapping store as a live run (no
 # schema apply; it fails if v1_mappings is missing) and takes no lock. Do not
