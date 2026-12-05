@@ -86,11 +86,23 @@ func setupMemberBackfillTest(t *testing.T) *syncTestHarness {
 	origScan, origList := scanSubjectDataFn, listMappingsWithPrefixFn
 	origReEmit, origLookup := reEmitCommitteeMemberV1ObjectFn, lookupCommitteeMemberMappingFn
 	origOrg, origB2B := memberBackfillLookupOrgFn, memberBackfillIsB2BOrgFn
+	origListSFIDs, origGetObject, origReadRate := memberBackfillListMemberSFIDsFn, memberBackfillGetV1ObjectFn, memberScopedReadRate
 	t.Cleanup(func() {
 		scanSubjectDataFn, listMappingsWithPrefixFn = origScan, origList
 		reEmitCommitteeMemberV1ObjectFn, lookupCommitteeMemberMappingFn = origReEmit, origLookup
 		memberBackfillLookupOrgFn, memberBackfillIsB2BOrgFn = origOrg, origB2B
+		memberBackfillListMemberSFIDsFn, memberBackfillGetV1ObjectFn, memberScopedReadRate = origListSFIDs, origGetObject, origReadRate
 	})
+	// A run without --committee scans; the scoped-read seams must not be used.
+	memberBackfillListMemberSFIDsFn = func(context.Context, []string) ([]string, error) {
+		t.Error("unexpected v1 database member listing")
+		return nil, nil
+	}
+	memberBackfillGetV1ObjectFn = func(context.Context, string) ([]byte, bool, error) {
+		t.Error("unexpected scoped v1-objects read")
+		return nil, false, nil
+	}
+	memberScopedReadRate = rate.Inf
 	fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) {
 		return map[string]any{"enable_voting__c": true, "business_email_required__c": true}, true, nil
 	}
