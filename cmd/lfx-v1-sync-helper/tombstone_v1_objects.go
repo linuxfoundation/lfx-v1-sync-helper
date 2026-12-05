@@ -32,6 +32,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"os"
 	"strconv"
 	"strings"
@@ -673,8 +674,13 @@ func decodeTombstoneValue(raw []byte) (map[string]any, string, error) {
 
 // canonicalTombstoneHash is the sha256 of the decoded map as JSON. Go sorts
 // map keys, so the hash does not depend on the stored encoding or key order.
+// A number that no Go numeric type holds exactly keeps its JSON text.
 func canonicalTombstoneHash(data map[string]any) (string, error) {
-	b, err := json.Marshal(normalizeJSONNumbers(data))
+	norm, err := normalizeJSONNumbers(data, true)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(norm)
 	if err != nil {
 		return "", err
 	}
@@ -682,46 +688,119 @@ func canonicalTombstoneHash(data map[string]any) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// errInexactJSONNumber reports a JSON number that int64, uint64 and float64
+// cannot hold without changing its value. The error never echoes the value.
+var errInexactJSONNumber = errors.New("JSON number cannot be represented exactly")
+
+// maxExactCheckExponent bounds the decimal exponent handed to big.Rat, whose
+// cost grows with it. Larger exponents are treated as inexact.
+const maxExactCheckExponent = 400
+
 // normalizeJSONNumbers replaces json.Number with int64, uint64 or float64, so a value
 // decoded from JSON hashes like the same value decoded from MessagePack and
-// is not encoded as a MessagePack string.
-func normalizeJSONNumbers(v any) any {
+// is not encoded as a MessagePack string. A number none of them holds
+// exactly (e.g. 9007199254740993.0, or a decimal with more significant
+// digits than float64 keeps) is an errInexactJSONNumber, or with keepInexact
+// stays a json.Number.
+func normalizeJSONNumbers(v any, keepInexact bool) (any, error) {
 	switch t := v.(type) {
 	case json.Number:
-		if i, err := t.Int64(); err == nil {
-			return i
+		if n, ok := exactJSONNumber(t); ok {
+			return n, nil
 		}
-		// Integers above MaxInt64 that fit in uint64 would lose precision
-		// as float64.
-		if u, err := strconv.ParseUint(t.String(), 10, 64); err == nil {
-			return u
+		if keepInexact {
+			return t, nil
 		}
-		if f, err := t.Float64(); err == nil {
-			return f
-		}
-		return t.String()
+		return nil, errInexactJSONNumber
 	case map[string]any:
 		out := make(map[string]any, len(t))
 		for k, val := range t {
-			out[k] = normalizeJSONNumbers(val)
+			n, err := normalizeJSONNumbers(val, keepInexact)
+			if err != nil {
+				return nil, fmt.Errorf("field %q: %w", k, err)
+			}
+			out[k] = n
 		}
-		return out
+		return out, nil
 	case []any:
 		out := make([]any, len(t))
 		for i, val := range t {
-			out[i] = normalizeJSONNumbers(val)
+			n, err := normalizeJSONNumbers(val, keepInexact)
+			if err != nil {
+				return nil, fmt.Errorf("index %d: %w", i, err)
+			}
+			out[i] = n
 		}
-		return out
+		return out, nil
 	default:
-		return v
+		return v, nil
 	}
 }
 
+// exactJSONNumber converts n to int64, uint64 or float64 when that keeps its
+// value: an integer literal in range, a float64 whose shortest form has the
+// same value, or an integral decimal or exponent form in int64/uint64 range.
+func exactJSONNumber(n json.Number) (any, bool) {
+	s := n.String()
+	if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return i, true
+	}
+	// Integers above MaxInt64 that fit in uint64 would lose precision
+	// as float64.
+	if u, err := strconv.ParseUint(s, 10, 64); err == nil {
+		return u, true
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || jsonNumberExponent(s) > maxExactCheckExponent {
+		return nil, false
+	}
+	want, ok := new(big.Rat).SetString(s)
+	if !ok {
+		return nil, false
+	}
+	if got, ok := new(big.Rat).SetString(strconv.FormatFloat(f, 'g', -1, 64)); ok && got.Cmp(want) == 0 {
+		return f, true
+	}
+	if want.IsInt() {
+		num := want.Num()
+		if num.IsInt64() {
+			return num.Int64(), true
+		}
+		if num.IsUint64() {
+			return num.Uint64(), true
+		}
+	}
+	return nil, false
+}
+
+// jsonNumberExponent returns the absolute value of the exponent part of a
+// JSON number, or 0 when it has none. An exponent too long to parse counts
+// as out of range.
+func jsonNumberExponent(s string) int {
+	i := strings.IndexAny(s, "eE")
+	if i < 0 {
+		return 0
+	}
+	e, err := strconv.Atoi(strings.TrimPrefix(s[i+1:], "+"))
+	if err != nil {
+		return math.MaxInt
+	}
+	if e < 0 {
+		return -e
+	}
+	return e
+}
+
 // encodeTombstoneValue encodes like handleWALDelete: MessagePack when
-// USE_MSGPACK is set, JSON otherwise.
+// USE_MSGPACK is set, JSON otherwise. MessagePack refuses a number it
+// cannot hold exactly instead of rounding it; JSON keeps the original text.
 func encodeTombstoneValue(data map[string]any, useMsgpack bool) ([]byte, string, error) {
 	if useMsgpack {
-		b, err := msgpack.Marshal(normalizeJSONNumbers(data))
+		norm, err := normalizeJSONNumbers(data, false)
+		if err != nil {
+			return nil, "msgpack", err
+		}
+		b, err := msgpack.Marshal(norm)
 		return b, "msgpack", err
 	}
 	b, err := json.Marshal(data)
@@ -860,6 +939,12 @@ func tombstoneOne(ctx context.Context, run *tombstoneRun, item tombstoneInputIte
 	}
 
 	if run.opts.dryRun {
+		// Encode once so the plan shows a value the live run could not
+		// write (a number MessagePack cannot hold exactly).
+		if _, _, err := encodeTombstoneValue(data, run.opts.useMsgpack); err != nil {
+			out.action, out.err = tombActionEncodeError, err
+			return out, nil
+		}
 		out.action = tombActionWouldWrite
 		return out, nil
 	}

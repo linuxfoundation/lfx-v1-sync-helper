@@ -964,9 +964,9 @@ func TestTombstoneAbsDurationSaturates(t *testing.T) {
 
 func TestTombstoneNormalizeKeepsUint64(t *testing.T) {
 	const big = "9223372036854775809"
-	got := normalizeJSONNumbers(json.Number(big))
+	got, err := normalizeJSONNumbers(json.Number(big), false)
 	u, ok := got.(uint64)
-	if !ok || strconv.FormatUint(u, 10) != big {
+	if err != nil || !ok || strconv.FormatUint(u, 10) != big {
 		t.Fatalf("normalized = %T %v", got, got)
 	}
 	data := map[string]any{"n": json.Number(big)}
@@ -983,4 +983,95 @@ func TestTombstoneNormalizeKeepsUint64(t *testing.T) {
 	if hj != hm || fmt.Sprint(dm["n"]) != big {
 		t.Fatalf("msgpack round trip = %v, hashes equal %t", dm["n"], hj == hm)
 	}
+}
+
+func TestTombstoneNormalizeKeepsIntegralDecimals(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want any
+	}{
+		{"9007199254740993.0", int64(9007199254740993)},
+		{"9.007199254740993e15", int64(9007199254740993)},
+		{"9007199254740993E+0", int64(9007199254740993)},
+		{"1.8446744073709551615e19", uint64(math.MaxUint64)},
+		{"42", int64(42)},
+		{"1.0", float64(1)},
+		{"0.5", 0.5},
+		{"0.1", 0.1},
+		{"1e30", 1e30},
+		{"-2.5e-3", -0.0025},
+	} {
+		got, err := normalizeJSONNumbers(json.Number(tc.in), false)
+		if err != nil || got != tc.want {
+			t.Errorf("%s: got %T %v, err %v; want %T %v", tc.in, got, got, err, tc.want, tc.want)
+		}
+	}
+}
+
+func TestTombstoneNormalizeRejectsInexactNumbers(t *testing.T) {
+	for _, in := range []string{
+		"0.12345678901234567890123",
+		"18446744073709551616.0",
+		"1e400",
+		"1e-100000000",
+	} {
+		if got, err := normalizeJSONNumbers(json.Number(in), false); !errors.Is(err, errInexactJSONNumber) {
+			t.Errorf("%s: got %T %v, err %v; want errInexactJSONNumber", in, got, got, err)
+		}
+		got, err := normalizeJSONNumbers(json.Number(in), true)
+		if err != nil || got != json.Number(in) {
+			t.Errorf("%s keepInexact: got %T %v, err %v", in, got, got, err)
+		}
+	}
+}
+
+// A value MessagePack cannot hold exactly is an encode_error in the dry run,
+// so the plan never lists it as would_write; JSON keeps the original text.
+func TestTombstoneInexactNumberRefusedForMsgpack(t *testing.T) {
+	raw := []byte(`{"sfid":"` + tombSFID1 + `","collaboration_name__c":"c0000000-0000-4000-8000-000000000000","contact_name__c":"0034100000AbCdEAAZ","isdeleted":false,"n":0.12345678901234567890123,"m":9007199254740993.0}`)
+
+	t.Run("msgpack", func(t *testing.T) {
+		h := newTombHarness(t)
+		h.seedRaw(tombSFID1, raw)
+		h.deletedInV1(tombSFID1)
+		_, _, res := h.dryRunMsgpack(tombInputLines(tombSFID1), true, true)
+		if res.counts[tombActionEncodeError] != 1 || res.counts[tombActionWouldWrite] != 0 || !res.failed() {
+			t.Fatalf("result = %v", res.logFields())
+		}
+		if strings.Contains(h.logs.String(), "0.12345678901234567890123") {
+			t.Error("log echoes the field value")
+		}
+	})
+
+	t.Run("json", func(t *testing.T) {
+		h := newTombHarness(t)
+		h.seedRaw(tombSFID1, raw)
+		h.deletedInV1(tombSFID1)
+		in, plan, res := h.dryRunMsgpack(tombInputLines(tombSFID1), true, false)
+		if res.counts[tombActionWouldWrite] != 1 {
+			t.Fatalf("dry run = %v", res.logFields())
+		}
+		res, err := h.liveRun(in, plan, true, nil)
+		if err != nil || res.counts[tombActionWritten] != 1 {
+			t.Fatalf("err=%v %v", err, res.logFields())
+		}
+		out := string(h.kv.data[tombstonePrefix+"."+tombSFID1])
+		if !strings.Contains(out, `"n":0.12345678901234567890123`) || !strings.Contains(out, `"m":9007199254740993.0`) {
+			t.Fatalf("written = %s", out)
+		}
+	})
+
+	t.Run("msgpack integral decimal", func(t *testing.T) {
+		h := newTombHarness(t)
+		h.seedRaw(tombSFID1, []byte(`{"sfid":"`+tombSFID1+`","isdeleted":false,"m":9.007199254740993e15}`))
+		h.deletedInV1(tombSFID1)
+		in, plan, _ := h.dryRunMsgpack(tombInputLines(tombSFID1), true, true)
+		res, err := h.liveRun(in, plan, true, func(o *tombstoneOptions) { o.useMsgpack = true })
+		if err != nil || res.counts[tombActionWritten] != 1 {
+			t.Fatalf("err=%v %v", err, res.logFields())
+		}
+		if got := fmt.Sprint(h.decoded(tombSFID1)["m"]); got != "9007199254740993" {
+			t.Fatalf("m = %s", got)
+		}
+	})
 }
