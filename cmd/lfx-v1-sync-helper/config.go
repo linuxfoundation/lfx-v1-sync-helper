@@ -205,6 +205,21 @@ func LoadMinimalConfig() *Config {
 	}
 }
 
+// LoadTombstoneConfig returns the --tombstone-v1-objects configuration:
+// LoadMinimalConfig plus the v1 platform database DSN (DATABASE_URL, or the
+// discrete V1_DB_* vars) for the absence and audit-log checks, and
+// USE_MSGPACK, which selects the encoding of the rewritten value exactly as
+// it does for handleWALDelete.
+func LoadTombstoneConfig() *Config {
+	c := LoadMinimalConfig()
+	c.DatabaseURL = os.Getenv("DATABASE_URL")
+	if c.DatabaseURL == "" {
+		c.DatabaseURL = buildV1DatabaseDSN()
+	}
+	c.UseMsgpack = parseBooleanEnv("USE_MSGPACK")
+	return c
+}
+
 // parseDurationEnv reads a Go duration string from the named env var.
 // Falls back to def on empty or invalid input, logging a warning on invalid.
 // Also enforces: if both phase and op-timeout are being set, callers should
