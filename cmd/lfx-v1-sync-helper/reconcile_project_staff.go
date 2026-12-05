@@ -490,24 +490,29 @@ func projectStaffRoleIndex(role string) int {
 	return len(projectStaffRoles)
 }
 
-// projectStaffMappingReader is the read-only view of v1-mappings this command
-// uses. It has no write methods, so the command cannot write mappings.
-type projectStaffMappingReader interface {
+// mappingReader is a read-only view of v1-mappings. It has no write methods,
+// so a command holding only a mappingReader cannot write mappings.
+type mappingReader interface {
 	Get(ctx context.Context, key string) (MappingEntry, error)
 }
 
+// projectStaffMappingReader is the read-only view of v1-mappings
+// --reconcile-project-staff-file uses.
+type projectStaffMappingReader = mappingReader
+
 // Injectable for tests.
 var (
-	projectStaffOpenPGPool   = initPGPool
-	projectStaffCheckPGTable = checkV1MappingsTableExists
+	readOnlyMappingOpenPGPool   = initPGPool
+	readOnlyMappingCheckPGTable = checkV1MappingsTableExists
 )
 
-// openProjectStaffMappingReader returns a read-only mapping reader for the
+// openReadOnlyMappingReader returns a read-only mapping reader for the
 // configured V1_MAPPINGS_STORE_MODE: the existing KV bucket for kv and for
 // KV-authoritative dual, and the existing Postgres table for postgres. It
 // never applies schema, never creates a bucket or table, and never starts the
 // dual-store mirror worker. The returned close function releases any pool.
-func openProjectStaffMappingReader(ctx context.Context, cfg *Config, kv jetstream.KeyValue) (projectStaffMappingReader, func(), error) {
+// Used by --reconcile-project-staff-file and --tombstone-v1-objects.
+func openReadOnlyMappingReader(ctx context.Context, cfg *Config, kv jetstream.KeyValue) (mappingReader, func(), error) {
 	switch cfg.V1MappingsStoreMode {
 	case V1MappingsStoreModeKV, V1MappingsStoreModeDual:
 		if kv == nil {
@@ -515,7 +520,7 @@ func openProjectStaffMappingReader(ctx context.Context, cfg *Config, kv jetstrea
 		}
 		return newKVMappingStore(kv), func() {}, nil
 	case V1MappingsStoreModePostgres:
-		pool, err := projectStaffOpenPGPool(ctx, cfg)
+		pool, err := readOnlyMappingOpenPGPool(ctx, cfg)
 		if err != nil {
 			return nil, nil, fmt.Errorf("open v1-mappings Postgres pool: %w", err)
 		}
@@ -524,7 +529,7 @@ func openProjectStaffMappingReader(ctx context.Context, cfg *Config, kv jetstrea
 				pool.Close()
 			}
 		}
-		if err := projectStaffCheckPGTable(ctx, pool); err != nil {
+		if err := readOnlyMappingCheckPGTable(ctx, pool); err != nil {
 			closePool()
 			return nil, nil, err
 		}
@@ -1078,7 +1083,7 @@ func runProjectStaffReconcile(ctx context.Context, in *projectStaffReconcileInpu
 		}
 	}()
 
-	mappings, closeMappings, err := openProjectStaffMappingReader(ctx, cfg, mappingsKV)
+	mappings, closeMappings, err := openReadOnlyMappingReader(ctx, cfg, mappingsKV)
 	if err != nil {
 		logger.With(errKey, err, "mode", string(cfg.V1MappingsStoreMode)).Error("error opening v1-mappings reader for project staff reconciliation")
 		return 1

@@ -1,0 +1,167 @@
+# Copyright The Linux Foundation and each contributor to LFX.
+# SPDX-License-Identifier: MIT
+#
+# One-shot Job that marks stale platform-community__c keys in the v1-objects
+# KV bucket as deleted (lfx-self-serve-ops#2100). Rows hard-deleted in v1
+# before WAL delete handling reached platform.community__c (and three lost to a
+# WAL UPDATE/DELETE race) still have a live KV value, so
+# --backfill-committee-members would import them and recreate removed members.
+# The job writes the same marker handleWALDelete writes (_sdc_deleted_at and
+# _sdc_extracted_at = the input deleted_at in UTC "...Z", _sdc_received_at =
+# now), re-encoded per USE_MSGPACK like handleWALDelete, with a
+# revision-checked KV Update (never Put, never Create).
+#
+# The running deployment reacts to every write: a value with _sdc_deleted_at
+# runs the member delete handler. With no committee_member.sfid.<sfid> mapping
+# that is a logged no-op; with a live mapping it DELETES THE V2 MEMBER (no
+# undo). The job therefore refuses any key with a mapping (live or
+# tombstoned), any key whose platform.community__c row still exists on the v1
+# primary, and (by default) any key without a matching v1 audit-log
+# COMMITTEEMEMBER DELETE within 1s of deleted_at. It writes nothing to the
+# mapping store, v1 or v2, and refuses to run while a committee member
+# backfill holds its lease (backfill.member_settings.lock).
+#
+# One-shot: applied manually via kubectl — NOT managed by ArgoCD.
+#
+# Input: JSONL, one {"sfid": "<record sfid>", "deleted_at": "<v1 delete time>"}
+# per line (SFIDs and timestamps only, no emails), in a ConfigMap:
+#   kubectl --context <ctx> -n v1-sync-helper create configmap tombstone-v1-objects-input \
+#     --from-file=input.jsonl=./input.jsonl
+#
+# Sequence:
+#   1. Dry run (args as shipped). Every key gets one "tombstone plan entry"
+#      log line (action would_write or the skip reason, revision, raw and
+#      canonical sha256, encoding, mapping, v1_row, audit_delete_at,
+#      require_audit_delete, the old _sdc_* timestamps). Save the log:
+#        kubectl --context <ctx> -n v1-sync-helper logs job/tombstone-v1-objects > plan.jsonl
+#   2. Review plan.jsonl per key. Then add it to the ConfigMap (same name):
+#        kubectl --context <ctx> -n v1-sync-helper create configmap tombstone-v1-objects-input \
+#          --from-file=input.jsonl=./input.jsonl --from-file=plan.jsonl=./plan.jsonl \
+#          --dry-run=client -o yaml | kubectl --context <ctx> -n v1-sync-helper apply -f -
+#   3. Live run: replace "--dry-run" with "--tombstone-plan=/input/plan.jsonl".
+#      A key whose revision or canonical hash changed since the plan is skipped
+#      (plan_changed), and a key the plan did not list as would_write is never
+#      written. The run refuses to start if its --require-audit-delete differs
+#      from the plan's (plan_audit_mismatch), or if the input differs. It exits
+#      1 on any error or any outcome the plan did not show. Writes are paced by
+#      --emit-rate (default 2/s); --limit N stops after N writes.
+#   4. Dry run again: every written key reports already_deleted.
+#
+# NEVER set --require-audit-delete=false in prod: it exists only for dev
+# synthetic keys that never existed in v1. A plan made with it is refused by a
+# default live run, and vice versa.
+#
+# The V1_DB_* connection must reach the v1 PRIMARY (the job checks
+# pg_is_in_recovery() and fails otherwise). Every query runs in a READ ONLY
+# transaction.
+#
+# Deploy with:
+#   # A completed Job's pod template is immutable; delete it before re-applying:
+#   kubectl --context lfx-v2-prod -n v1-sync-helper delete job tombstone-v1-objects --ignore-not-found
+#   kubectl --context lfx-v2-prod -n v1-sync-helper apply -f manifests/tombstone-v1-objects-job.yaml
+#
+# Monitor with:
+#   kubectl --context lfx-v2-prod -n v1-sync-helper logs -f job/tombstone-v1-objects
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: tombstone-v1-objects
+  namespace: v1-sync-helper
+  labels:
+    app.kubernetes.io/name: lfx-v1-sync-helper
+    app.kubernetes.io/component: backfill
+spec:
+  ttlSecondsAfterFinished: 3600
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: lfx-v1-sync-helper
+        app.kubernetes.io/component: backfill
+    spec:
+      restartPolicy: Never
+      # SIGTERM stops the run between keys; one write per key, so no key is
+      # left half-written.
+      terminationGracePeriodSeconds: 30
+      serviceAccountName: v1-sync-helper-sa
+      containers:
+        - name: tombstone
+          # XXX: Replace with the image SHA of the release that contains
+          # --tombstone-v1-objects (pin by digest).
+          image: ghcr.io/linuxfoundation/lfx-v1-sync-helper/lfx-v1-sync-helper:latest
+          imagePullPolicy: IfNotPresent
+          args: ["--tombstone-v1-objects", "--tombstone-input=/input/input.jsonl", "--dry-run"]
+          env:
+            - name: NATS_URL
+              value: "nats://lfx-platform-nats.lfx.svc.cluster.local:4222"
+            # Must match the deployment, as handleWALDelete encodes with it.
+            # Check with:
+            #   kubectl --context <ctx> -n v1-sync-helper get deploy lfx-v1-sync-helper-app \
+            #     -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="USE_MSGPACK")].value}'
+            - name: USE_MSGPACK
+              value: "false"
+            # v1 platform database, PRIMARY — absence and audit-log checks.
+            - name: V1_DB_HOST
+              valueFrom:
+                secretKeyRef:
+                  key: host
+                  name: postgres-credentials-ad-hoc
+            - name: V1_DB_USER
+              valueFrom:
+                secretKeyRef:
+                  key: username
+                  name: postgres-credentials-ad-hoc
+            - name: V1_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: password
+                  name: postgres-credentials-ad-hoc
+            - name: V1_DB_NAME
+              value: "sfdc"
+            # v1-mappings store, read only — must match the deployment
+            # (postgres in dev and prod).
+            - name: V1_MAPPINGS_STORE_MODE
+              value: "postgres"
+            - name: V1_MAPPINGS_PGHOST
+              valueFrom:
+                secretKeyRef:
+                  key: host
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGPORT
+              valueFrom:
+                secretKeyRef:
+                  key: port
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGUSER
+              valueFrom:
+                secretKeyRef:
+                  key: username
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: password
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGDATABASE
+              valueFrom:
+                secretKeyRef:
+                  key: dbname
+                  name: v1-sync-helper-secrets
+          volumeMounts:
+            - name: input
+              mountPath: /input
+              readOnly: true
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "10m"
+            limits:
+              memory: "256Mi"
+              cpu: "200m"
+          securityContext:
+            allowPrivilegeEscalation: false
+      volumes:
+        - name: input
+          configMap:
+            name: tombstone-v1-objects-input

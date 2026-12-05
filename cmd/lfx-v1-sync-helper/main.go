@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -107,7 +108,7 @@ func main() {
 	var projectStaffReportPath = flag.String("project-staff-report", "", "new file (must not exist, created 0600) for the identity-redacted project staff report; required for a report-only run (applicable with --reconcile-project-staff-file)")
 	var applyProjectStaff = flag.Bool("apply-project-staff", false, "PATCH v1 for the roles approved in --project-staff-approved-plan (applicable with --reconcile-project-staff-file)")
 	var projectStaffApprovedPlan = flag.String("project-staff-approved-plan", "", "reviewed project staff report with per-role approvals; required with --apply-project-staff")
-	var emitRate = flag.Float64("emit-rate", 2.0, "maximum record re-emits (or v1 PATCHes) per second (applicable with --backfill-projects, --backfill-committees, --backfill-committee-members, --reconcile-committee-member-voting, --repair-committee-member-deletes, and --apply-project-staff)")
+	var emitRate = flag.Float64("emit-rate", 2.0, "maximum record re-emits (or v1 PATCHes) per second (applicable with --backfill-projects, --backfill-committees, --backfill-committee-members, --reconcile-committee-member-voting, --repair-committee-member-deletes, --tombstone-v1-objects, and --apply-project-staff)")
 	var allowFormation = flag.Bool("allow-formation", false, "allow formation-staged projects in the same run as non-formation projects (applicable with --backfill-projects)")
 	var checkSlugs = flag.Bool("check-slugs", false, "skip candidates whose slug already resolves to a v2 project (applicable with --backfill-projects)")
 	var checkCommitteeNames = flag.Bool("check-committee-names", false, "skip candidates whose project UID + name already resolves to a v2 committee via lfx.committee-api.name_to_uid (applicable with --backfill-committees)")
@@ -115,8 +116,13 @@ func main() {
 	var syncUser = flag.String("sync-user", "", "sync profile and alternate emails for a single user by username, then exit")
 	var syncUsersFile = flag.String("sync-users-file", "", "sync profile and alternate emails for each username listed in a file (one per line), then exit")
 	var syncCommittee = flag.String("sync-committee", "", "sync a single committee from v2 to v1 by its v2 UID (repairs a committee with no committee.uid.* mapping at all), then exit")
-	var dryRun = flag.Bool("dry-run", false, "log changes without writing them (applicable with --backfill-*, --reconcile-committee-member-voting, --repair-committee-member-deletes, --sync-user, --sync-users-file, and --sync-committee; rejected with --apply-project-staff)")
-	var backfillLimit = flag.Int("limit", 1000, "maximum number of records to process per backfill run: projects for --backfill-projects, committees for --backfill-committees and --backfill-committee-members (0 = unlimited)")
+	var dryRun = flag.Bool("dry-run", false, "log changes without writing them (applicable with --backfill-*, --reconcile-committee-member-voting, --repair-committee-member-deletes, --tombstone-v1-objects, --sync-user, --sync-users-file, and --sync-committee; rejected with --apply-project-staff)")
+	var backfillLimit = flag.Int("limit", 1000, "maximum number of records to process per backfill run: projects for --backfill-projects, committees for --backfill-committees and --backfill-committee-members, writes for --tombstone-v1-objects (0 = unlimited; --backfill-projects, --backfill-committees, --backfill-committee-members and --tombstone-v1-objects are unlimited unless --limit is passed)")
+	var doTombstoneV1Objects = flag.Bool("tombstone-v1-objects", false, "mark the --tombstone-input platform-community__c keys in v1-objects deleted (the handleWALDelete marker) after checking each has no member mapping and no v1 row; dry run lists the plan, a live run needs it in --tombstone-plan, then exit (lfx-self-serve-ops#2100)")
+	var tombstoneInput = flag.String("tombstone-input", "", "JSONL file, one {\"sfid\": ..., \"deleted_at\": ...} per key (applicable with --tombstone-v1-objects)")
+	var tombstonePrefixFlag = flag.String("tombstone-prefix", tombstonePrefix, "v1-objects key prefix; only platform-community__c is accepted (applicable with --tombstone-v1-objects)")
+	var tombstonePlan = flag.String("tombstone-plan", "", "saved log of the reviewed --tombstone-v1-objects --dry-run; required on a live run (applicable with --tombstone-v1-objects)")
+	var requireAuditDelete = flag.Bool("require-audit-delete", true, "require a v1 audit-log COMMITTEEMEMBER DELETE within 1s of deleted_at; set false only in dev for synthetic keys; a live run must match its plan (applicable with --tombstone-v1-objects)")
 	var auth0Rate = flag.Float64("auth0-rate", defaultAuth0RateLimit, "users per second to pace the --sync-users-file loop")
 
 	flag.Usage = func() {
@@ -167,7 +173,7 @@ func main() {
 		dryRun:           *dryRun,
 		emitRate:         *emitRate,
 	}
-	for _, b := range []bool{*doBackfillACSProject, *doBackfillACSOrg, *doBackfillWorkspaces, *syncUser != "", *syncUsersFile != "", *syncCommittee != "", *doBackfillCommitteeMemberMappings, *doBackfillCommitteeMemberNames, *doReconcileCommitteeMemberVoting, *doRepairCommitteeMemberDeletes, *doBackfillV1MappingsToPG, *doBackfillProjects, *doBackfillFormationLeads, *doBackfillProjectClassifications, *doBackfillCommittees, *doBackfillCommitteeMembers, staffOpts.requested()} {
+	for _, b := range []bool{*doBackfillACSProject, *doBackfillACSOrg, *doBackfillWorkspaces, *syncUser != "", *syncUsersFile != "", *syncCommittee != "", *doBackfillCommitteeMemberMappings, *doBackfillCommitteeMemberNames, *doReconcileCommitteeMemberVoting, *doRepairCommitteeMemberDeletes, *doBackfillV1MappingsToPG, *doBackfillProjects, *doBackfillFormationLeads, *doBackfillProjectClassifications, *doBackfillCommittees, *doBackfillCommitteeMembers, *doTombstoneV1Objects, staffOpts.requested()} {
 		if b {
 			oneShotCount++
 		}
@@ -179,6 +185,38 @@ func main() {
 	if *repairRecords != "" && !*doRepairCommitteeMemberDeletes {
 		fmt.Fprintln(os.Stderr, "error: --records is only valid with --repair-committee-member-deletes")
 		os.Exit(2)
+	}
+
+	if !*doTombstoneV1Objects {
+		if stray := setFlagsAmong([]string{"tombstone-input", "tombstone-prefix", "tombstone-plan", "require-audit-delete"}); len(stray) > 0 {
+			fmt.Fprintf(os.Stderr, "error: %s only valid with --tombstone-v1-objects\n", strings.Join(stray, ", "))
+			os.Exit(2)
+		}
+	}
+
+	// --tombstone-v1-objects validates its input and, on a live run, the
+	// reviewed plan (including plan_audit_mismatch) before any configuration
+	// or connection is loaded, so a refused run touches nothing.
+	var tombRun *tombstoneRun
+	if *doTombstoneV1Objects {
+		tombLimit := 0
+		if limitExplicitlySet {
+			tombLimit = *backfillLimit
+		}
+		var err error
+		tombRun, err = prepareTombstoneV1Objects(tombstoneOptions{
+			inputPath:          *tombstoneInput,
+			planPath:           *tombstonePlan,
+			prefix:             *tombstonePrefixFlag,
+			dryRun:             *dryRun,
+			requireAuditDelete: *requireAuditDelete,
+			emitRate:           *emitRate,
+			limit:              tombLimit,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(2)
+		}
 	}
 
 	// --reconcile-project-staff-file validates its flags, selection file and
@@ -216,7 +254,16 @@ func main() {
 	// platform database but never calls the Auth0 Management API, so it skips
 	// only that client.
 	var err error
-	if *doBackfillCommitteeMemberMappings || *doBackfillV1MappingsToPG || *doBackfillProjects || *doBackfillCommittees {
+	if *doTombstoneV1Objects {
+		// Minimal config plus the v1 database and USE_MSGPACK; no JWT, Goa,
+		// v1 API or Auth0 clients.
+		cfg = LoadTombstoneConfig()
+		tombRun.opts.useMsgpack = cfg.UseMsgpack
+		if err := initV1DB(context.Background(), cfg); err != nil {
+			logger.With(errKey, err).Error("error initializing v1 platform database connection")
+			os.Exit(1)
+		}
+	} else if *doBackfillCommitteeMemberMappings || *doBackfillV1MappingsToPG || *doBackfillProjects || *doBackfillCommittees {
 		cfg = LoadMinimalConfig()
 	} else {
 		cfg, err = LoadConfig()
@@ -434,7 +481,7 @@ func main() {
 	// after every one-shot branch has exited.
 	mappingStore = newKVMappingStore(mappingsKV)
 	closeOneShotStore := func() {}
-	if oneShotCount > 0 && staffInput == nil && !*doBackfillV1MappingsToPG {
+	if oneShotCount > 0 && staffInput == nil && !*doBackfillV1MappingsToPG && !*doTombstoneV1Objects {
 		store, closeStore, err := openOneShotMappingStore(ctx, cfg, mappingsKV)
 		if err != nil {
 			logger.With(errKey, err, "mode", string(cfg.V1MappingsStoreMode)).Error("error initializing v1-mappings store")
@@ -740,6 +787,14 @@ func main() {
 	// initMappingStore, so no schema is applied and no mirror worker starts.
 	if staffInput != nil {
 		os.Exit(runProjectStaffReconcile(ctx, staffInput))
+	}
+
+	// Handle --tombstone-v1-objects: mark stale platform-community__c keys
+	// deleted (lfx-self-serve-ops#2100). It reads mappings through a
+	// read-only reader (no schema, no mirror worker) and writes only
+	// v1-objects keys, then exits.
+	if tombRun != nil {
+		os.Exit(runTombstoneV1ObjectsJob(ctx, tombRun))
 	}
 
 	// Handle --backfill-v1-mappings-to-postgres flag: copy the v1-mappings NATS
