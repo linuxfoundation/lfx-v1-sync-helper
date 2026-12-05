@@ -36,6 +36,15 @@ import (
 //   - dynamodb_publish: never replayed (the event never existed); the record
 //     names the table and keys to re-sync from DynamoDB.
 //
+// A whole-stream run (no --dlq-seq) holds back the records whose republish
+// could overwrite newer state, because the live handlers apply them without an
+// age check: every committee_events record (the v1 PATCH is built from the
+// event snapshot), and every wal or dynamodb delete (WAL DELETE, DynamoDB
+// REMOVE). A wal or dynamodb record whose payload was omitted or cannot be
+// decoded is held back too, since it cannot be told apart from a delete. Held
+// records are counted as needs_review, logged and kept; an operator replays
+// one by listing it with --dlq-seq after checking the current state.
+//
 // A replayed record is deleted from the dead-letter stream, so the stream's
 // message count is the number of open items.
 
@@ -57,8 +66,10 @@ type replayDeadLettersResult struct {
 	superseded      int
 	notReplayable   int
 	missingSource   int
-	skippedLimit    int
-	errors          int
+	// needsReview counts records a whole-stream run held back (see above).
+	needsReview  int
+	skippedLimit int
+	errors       int
 }
 
 func (r replayDeadLettersResult) logFields(dryRun bool) []any {
@@ -66,6 +77,7 @@ func (r replayDeadLettersResult) logFields(dryRun bool) []any {
 		"dry_run", dryRun, "scanned", r.scanned, "selected", r.selected, "replayed", r.replayed,
 		"already_replayed", r.alreadyReplayed,
 		"superseded", r.superseded, "not_replayable", r.notReplayable, "missing_source", r.missingSource,
+		"needs_review", r.needsReview,
 		"skipped_limit", r.skippedLimit, "errors", r.errors,
 	}
 }
@@ -90,6 +102,12 @@ func parseDeadLetterSeqs(s string) ([]uint64, error) {
 		}
 		seen[n] = true
 		seqs = append(seqs, n)
+	}
+	// A non-empty value with no sequence (e.g. ", ," or " ") is a mistyped
+	// scope, not a request for every record: an empty list means the whole
+	// stream.
+	if s != "" && len(seqs) == 0 {
+		return nil, fmt.Errorf("no dead-letter sequence in %q", s)
 	}
 	return seqs, nil
 }
@@ -117,100 +135,61 @@ func replayDeadLetters(ctx context.Context, js replayStreams, objects jetstream.
 	if err != nil {
 		return res, fmt.Errorf("open dead-letter stream: %w", err)
 	}
-	seqs := opts.seqs
-	if len(seqs) == 0 {
+	r := &deadLetterReplayer{js: js, objects: objects, dlq: dlq, opts: opts, res: &res,
+		limiter: rate.NewLimiter(rate.Limit(opts.emitRate), 1)}
+
+	if len(opts.seqs) > 0 {
+		for _, seq := range opts.seqs {
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
+			raw, err := dlq.GetMsg(ctx, seq)
+			if err != nil {
+				res.errors++
+				if errors.Is(err, jetstream.ErrMsgNotFound) {
+					logger.With("dlq_seq", seq).WarnContext(ctx, "dead-letter record not found")
+				} else {
+					logger.With(errKey, err, "dlq_seq", seq).ErrorContext(ctx, "failed to read dead-letter record")
+				}
+				continue
+			}
+			if err := r.process(ctx, seq, raw); err != nil {
+				return res, err
+			}
+		}
+	} else {
 		info, err := dlq.Info(ctx)
 		if err != nil {
 			return res, fmt.Errorf("dead-letter stream info: %w", err)
 		}
-		if info.State.Msgs > 0 {
-			for seq := info.State.FirstSeq; seq <= info.State.LastSeq; seq++ {
-				seqs = append(seqs, seq)
+		// Visit only surviving records: ask for the next message matching the
+		// filter at or after a sequence, bounded by the last sequence at the
+		// start. Replayed records are deleted, so the range is mostly gaps.
+		filter := deadletter.SubjectPrefix + ".>"
+		if opts.source != "" {
+			filter = deadletter.Subject(opts.source)
+		}
+		last := info.State.LastSeq
+		for next := info.State.FirstSeq; info.State.Msgs > 0 && next <= last; {
+			if ctx.Err() != nil {
+				return res, ctx.Err()
 			}
-		}
-	}
-
-	limiter := rate.NewLimiter(rate.Limit(opts.emitRate), 1)
-	for _, seq := range seqs {
-		if ctx.Err() != nil {
-			return res, ctx.Err()
-		}
-		raw, err := dlq.GetMsg(ctx, seq)
-		if err != nil {
+			raw, err := dlq.GetMsg(ctx, next, jetstream.WithGetMsgSubject(filter))
 			if errors.Is(err, jetstream.ErrMsgNotFound) {
-				if len(opts.seqs) > 0 {
-					logger.With("dlq_seq", seq).WarnContext(ctx, "dead-letter record not found")
-					res.errors++
-				}
-				continue
+				break
 			}
-			res.errors++
-			logger.With(errKey, err, "dlq_seq", seq).ErrorContext(ctx, "failed to read dead-letter record")
-			continue
-		}
-		res.scanned++
-		source := deadletter.Source(strings.TrimPrefix(raw.Subject, deadletter.SubjectPrefix+"."))
-		if opts.source != "" && source != opts.source {
-			continue
-		}
-		res.selected++
-		log := logger.With(deadLetterLogFields(seq, source, raw)...)
-		if opts.limit > 0 && res.selected > opts.limit {
-			res.skippedLimit++
-			continue
-		}
-
-		if source == deadletter.SourceDynamoDBPublish {
-			var failure deadletter.PublishFailure
-			if err := json.Unmarshal(raw.Data, &failure); err == nil {
-				log = log.With("table", failure.TableName, "keys", failure.Keys, "sequence_number", failure.SequenceNumber,
-					"event_name", failure.EventName, "keys_omitted", failure.KeysOmitted)
-			}
-			log.InfoContext(ctx, "dead-letter record is not replayable; re-sync the item from DynamoDB (see runbook)")
-			res.notReplayable++
-			continue
-		}
-
-		if opts.dryRun {
-			log.InfoContext(ctx, "[dry-run] would replay dead-letter record")
-			continue
-		}
-		if err := limiter.Wait(ctx); err != nil {
-			return res, err
-		}
-
-		outcome, err := replayDeadLetter(ctx, js, objects, source, raw)
-		if err != nil {
-			res.errors++
-			log.With(errKey, err).ErrorContext(ctx, "failed to replay dead-letter record")
-			continue
-		}
-		switch outcome {
-		case "replayed", "already_replayed":
-			if outcome == "replayed" {
-				res.replayed++
-			} else {
-				res.alreadyReplayed++
-			}
-			if err := dlq.DeleteMsg(ctx, seq); err != nil {
+			if err != nil {
 				res.errors++
-				log.With(errKey, err).ErrorContext(ctx, "replayed dead-letter record but failed to delete it; do not replay it again")
-				continue
+				logger.With(errKey, err, "dlq_seq", next).ErrorContext(ctx, "failed to read dead-letter record; stopping the scan")
+				break
 			}
-			if outcome == "replayed" {
-				log.InfoContext(ctx, "replayed dead-letter record")
-			} else {
-				log.WarnContext(ctx, "dead-letter record was already replayed (republish deduplicated); deleted it")
+			if raw.Sequence > last {
+				break
 			}
-		case "superseded":
-			res.superseded++
-			log.InfoContext(ctx, "dead-letter record is superseded: its key is missing or deleted; kept for review")
-		case "not_replayable":
-			res.notReplayable++
-			log.InfoContext(ctx, "dead-letter record is not replayable automatically; kept for manual reconciliation")
-		case "missing_source":
-			res.missingSource++
-			log.WarnContext(ctx, "dead-letter record has no payload and its source message is gone; kept for manual reconciliation")
+			next = raw.Sequence + 1
+			if err := r.process(ctx, raw.Sequence, raw); err != nil {
+				return res, err
+			}
 		}
 	}
 
@@ -218,6 +197,129 @@ func replayDeadLetters(ctx context.Context, js replayStreams, objects jetstream.
 		return res, fmt.Errorf("%d dead-letter records failed", res.errors)
 	}
 	return res, nil
+}
+
+// deadLetterReplayer holds the state of one --replay-dead-letters run.
+type deadLetterReplayer struct {
+	js      replayStreams
+	objects jetstream.KeyValue
+	dlq     jetstream.Stream
+	opts    replayDeadLettersOptions
+	res     *replayDeadLettersResult
+	limiter *rate.Limiter
+}
+
+// process handles one record. It returns an error only when the run must stop
+// (context cancelled); per-record failures are counted in res.errors.
+func (r *deadLetterReplayer) process(ctx context.Context, seq uint64, raw *jetstream.RawStreamMsg) error {
+	res := r.res
+	res.scanned++
+	source := deadletter.Source(strings.TrimPrefix(raw.Subject, deadletter.SubjectPrefix+"."))
+	if r.opts.source != "" && source != r.opts.source {
+		return nil
+	}
+	res.selected++
+	log := logger.With(deadLetterLogFields(seq, source, raw)...)
+	if r.opts.limit > 0 && res.selected > r.opts.limit {
+		res.skippedLimit++
+		return nil
+	}
+
+	if source == deadletter.SourceDynamoDBPublish {
+		var failure deadletter.PublishFailure
+		if err := json.Unmarshal(raw.Data, &failure); err == nil {
+			log = log.With("table", failure.TableName, "keys", failure.Keys, "sequence_number", failure.SequenceNumber,
+				"event_name", failure.EventName, "keys_omitted", failure.KeysOmitted)
+		}
+		log.InfoContext(ctx, "dead-letter record is not replayable; re-sync the item from DynamoDB (see runbook)")
+		res.notReplayable++
+		return nil
+	}
+
+	if len(r.opts.seqs) == 0 {
+		if why := replayHoldReason(source, raw); why != "" {
+			res.needsReview++
+			log.With("hold_reason", why).InfoContext(ctx, "dead-letter record held back from a whole-stream replay; check the current state, then replay it with --dlq-seq")
+			return nil
+		}
+	}
+
+	if r.opts.dryRun {
+		log.InfoContext(ctx, "[dry-run] would replay dead-letter record")
+		return nil
+	}
+	if err := r.limiter.Wait(ctx); err != nil {
+		return err
+	}
+
+	outcome, err := replayDeadLetter(ctx, r.js, r.objects, source, raw)
+	if err != nil {
+		res.errors++
+		log.With(errKey, err).ErrorContext(ctx, "failed to replay dead-letter record")
+		return nil
+	}
+	switch outcome {
+	case "replayed", "already_replayed":
+		if outcome == "replayed" {
+			res.replayed++
+		} else {
+			res.alreadyReplayed++
+		}
+		if err := r.dlq.DeleteMsg(ctx, seq); err != nil {
+			res.errors++
+			log.With(errKey, err).ErrorContext(ctx, "replayed dead-letter record but failed to delete it; do not replay it again")
+			return nil
+		}
+		if outcome == "replayed" {
+			log.InfoContext(ctx, "replayed dead-letter record")
+		} else {
+			log.WarnContext(ctx, "dead-letter record was already replayed (republish deduplicated); deleted it")
+		}
+	case "superseded":
+		res.superseded++
+		log.InfoContext(ctx, "dead-letter record is superseded: its key is missing or deleted; kept for review")
+	case "not_replayable":
+		res.notReplayable++
+		log.InfoContext(ctx, "dead-letter record is not replayable automatically; kept for manual reconciliation")
+	case "missing_source":
+		res.missingSource++
+		log.WarnContext(ctx, "dead-letter record has no payload and its source message is gone; kept for manual reconciliation")
+	}
+	return nil
+}
+
+// replayHoldReason returns why a whole-stream run must hold raw back, or ""
+// when it may be replayed. The live handlers apply these records without an
+// age check, so an old one could overwrite newer state.
+func replayHoldReason(source deadletter.Source, raw *jetstream.RawStreamMsg) string {
+	switch source {
+	case deadletter.SourceCommitteeEvents:
+		return "committee_event"
+	case deadletter.SourceWAL, deadletter.SourceDynamoDB:
+	default:
+		return ""
+	}
+	if raw.Header.Get(deadletter.HeaderPayloadOmitted) == "true" || len(raw.Data) == 0 {
+		return "payload_omitted"
+	}
+	if source == deadletter.SourceWAL {
+		var event WALEvent
+		if err := json.Unmarshal(raw.Data, &event); err != nil {
+			return "undecodable_payload"
+		}
+		if event.ActionKind() == ActionDelete {
+			return "delete"
+		}
+		return ""
+	}
+	var event DynamoDBStreamEvent
+	if err := json.Unmarshal(raw.Data, &event); err != nil {
+		return "undecodable_payload"
+	}
+	if strings.EqualFold(event.EventName, "REMOVE") {
+		return "delete"
+	}
+	return ""
 }
 
 // replayDeadLetter replays one record. It returns "replayed",

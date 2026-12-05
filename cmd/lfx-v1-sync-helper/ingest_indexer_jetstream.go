@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -55,9 +56,23 @@ func consumeCommitteeEvents(consumer jetstream.Consumer, handler jetstream.Messa
 	}))
 }
 
+// errInvalidIndexingEvent marks a committee-stream event (or its body) that
+// cannot be decoded. It is permanent and dead-lettered (reason invalid_event).
+var errInvalidIndexingEvent = errors.New("invalid indexing event")
+
+// errInvalidIndexingEventID is returned when an event id or uid field that
+// becomes a KV key is not a canonical UUID (lfx-self-serve-ops#1933). It wraps
+// ErrInvalidKey, so it is dead-lettered with reason invalid_key.
+var errInvalidIndexingEventID = fmt.Errorf("%w: indexing event id is not a UUID", ErrInvalidKey)
+
+// invalidIndexingEvent wraps a decode error as errInvalidIndexingEvent.
+func invalidIndexingEvent(err error) error {
+	return fmt.Errorf("%w: %v", errInvalidIndexingEvent, err)
+}
+
 // committeeEventProcessor is a function that processes a single committee-stream event.
-// Nil means success/permanent skip. errCommitteeCreateManual and ErrInvalidKey are
-// permanent and dead-lettered; other errors request redelivery, with a delayed retry
+// Nil means success or an expected skip. errInvalidIndexingEvent, ErrInvalidKey and
+// errCommitteeCreateManual are permanent and dead-lettered; other errors request redelivery, with a delayed retry
 // for tracked creates and eligible settings mapping races, and are dead-lettered
 // once the last delivery fails.
 type committeeEventProcessor func(ctx context.Context, subject string, data []byte) error
@@ -105,6 +120,9 @@ func newCommitteeEventsIngestHandler(committeeProc, memberProc, settingsProc com
 		}
 		var outcome msgOutcome
 		switch {
+		case errors.Is(procErr, errInvalidIndexingEvent):
+			// An undecodable event or body: a redelivery would fail the same way.
+			outcome = permanentOutcome("invalid_event", procErr)
 		case errors.Is(procErr, ErrInvalidKey):
 			// An invalid key is permanent: the key guard rejected it before any
 			// NATS operation, and a redelivery would fail the same way

@@ -16,3 +16,7 @@ https://hub\.meltano\.com/assets/logos/files/docker\.png
 
 # This production-rollout issue exists in a private repository; CI cannot access it.
 ^https://github\.com/linuxfoundation/lfx-v2-argocd/issues/1995$
+
+# Private repositories referenced by docs/dead-letter-runbook.md; CI cannot access them.
+^https://github\.com/linuxfoundation/lfx-self-serve-ops/issues/2019$
+^https://github\.com/linuxfoundation/lfx-monitoring-terraform(/.*)?$

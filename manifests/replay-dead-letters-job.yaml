@@ -15,6 +15,8 @@
 # --dlq-seq <seq,...> and/or --dlq-source <kv|wal|dynamodb|committee_events>.
 # A replayed record is deleted from the dead-letter stream; superseded,
 # not-replayable and missing-source records are kept for manual review.
+# Without --dlq-seq, committee_events records and WAL/DynamoDB deletes are held
+# back (needs_review): check the current state, then list them with --dlq-seq.
 #
 # Credentials: --replay-dead-letters uses LoadMinimalConfig and never opens the
 # v1-mappings store or any API client; it only needs NATS.

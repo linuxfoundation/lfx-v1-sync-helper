@@ -303,7 +303,7 @@ func indexingEventJSON(t *testing.T, objectID string, data map[string]any) []byt
 	return event
 }
 
-func TestIndexingEventsWithInvalidIDsAreSkippedBeforeStore(t *testing.T) {
+func TestIndexingEventsWithInvalidIDsAreRejectedBeforeStore(t *testing.T) {
 	const validUID = "00000000-0000-4000-8000-0000000000c1"
 	for _, tt := range []struct {
 		name    string
@@ -321,8 +321,9 @@ func TestIndexingEventsWithInvalidIDsAreSkippedBeforeStore(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			store := setupPendingMarkerTest(t)
-			if err := tt.proc(t.Context(), tt.subject, indexingEventJSON(t, tt.id, tt.data)); err != nil {
-				t.Fatalf("processor = %v, want nil (permanent skip)", err)
+			// ErrInvalidKey is permanent: the handler dead-letters it.
+			if err := tt.proc(t.Context(), tt.subject, indexingEventJSON(t, tt.id, tt.data)); !errors.Is(err, ErrInvalidKey) {
+				t.Fatalf("processor = %v, want ErrInvalidKey (permanent, dead-lettered)", err)
 			}
 			if calls := store.getCalls + store.putCalls + store.createCalls + store.updateCalls + store.deleteCalls; calls != 0 {
 				t.Fatalf("mapping store called %d times", calls)

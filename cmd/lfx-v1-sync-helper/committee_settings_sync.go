@@ -150,18 +150,22 @@ func processCommitteeSettingsIndexingEvent(ctx context.Context, subject string, 
 	var event indexingEvent
 	if err := json.Unmarshal(data, &event); err != nil {
 		logger.With(errKey, err, "subject", subject).WarnContext(ctx, "invalid committee settings indexing event")
-		return nil
+		return invalidIndexingEvent(err)
 	}
 	if event.ObjectID == "" || (event.Action != "created" && event.Action != "updated") {
 		return nil // Deletion of a committee/settings must not issue a v1 PATCH.
 	}
 	// The object id becomes a KV key; reject a malformed one (lfx-self-serve-ops#1933).
 	if rejectIndexingEventIDs(ctx, subject, event, nil) {
-		return nil
+		return errInvalidIndexingEventID
+	}
+	if len(event.Body) == 0 {
+		return nil // Partial/legacy event: nothing to sync.
 	}
 	var body indexingEventBody
 	if err := json.Unmarshal(event.Body, &body); err != nil {
-		return nil
+		logger.With(errKey, err, "committee_uid", event.ObjectID).WarnContext(ctx, "invalid committee settings indexing event body")
+		return invalidIndexingEvent(err)
 	}
 	if _, ok := body.Data["business_email_required"].(bool); !ok {
 		return nil // Partial/legacy or malformed event: do not infer false.

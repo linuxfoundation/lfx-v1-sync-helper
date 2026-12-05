@@ -347,11 +347,16 @@ func (c *TableConsumer) deadLetterMsg(failure deadletter.PublishFailure) (*nats.
 	if failure.Error != "" {
 		msg.Header.Set(deadletter.HeaderError, failure.Error)
 	}
-	id := failure.SequenceNumber
-	if id == "" {
+	// DynamoDB scopes sequence numbers to a shard, so the shard is part of the
+	// id: two shards' failures must never be deduplicated into one record.
+	var id string
+	switch {
+	case failure.SequenceNumber != "":
+		id = failure.ShardID + ":" + failure.SequenceNumber
+	case failure.EventID != "":
 		id = "event:" + failure.EventID
 	}
-	if id != "event:" {
+	if id != "" {
 		msg.Header.Set(nats.MsgIdHdr, string(deadletter.SourceDynamoDBPublish)+":"+failure.TableName+":"+id)
 	}
 	return msg, nil

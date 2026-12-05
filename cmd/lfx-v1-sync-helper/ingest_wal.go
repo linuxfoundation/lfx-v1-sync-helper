@@ -183,7 +183,10 @@ func walIngestHandler(msg jetstream.Msg) {
 // It implements conditional upsert logic that only updates records if EITHER systemmodstamp
 // OR lastmodifieddate in the new data is later than the existing record. This ensures
 // that only newer changes are propagated while avoiding unnecessary updates.
-// Returns true if the operation should be retried (only for KV revision mismatches), false otherwise.
+// Returns true to retry (a KV revision mismatch or a KV read/write failure; the
+// message is dead-lettered once its retries are exhausted). A permanent failure
+// is flagged with flagPermanentFailure and returns false; false alone means
+// success or an expected skip.
 func handleWALUpsert(ctx context.Context, walEvent *WALEvent) bool {
 	// Extract the SFID using the helper method.
 	sfid, exists := walEvent.GetSFID()
@@ -207,7 +210,7 @@ func handleWALUpsert(ctx context.Context, walEvent *WALEvent) bool {
 	existing, err := v1KV.Get(ctx, key)
 	if err != nil && err != jetstream.ErrKeyNotFound {
 		logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to get existing KV entry")
-		return false
+		return retryTransient(ctx, err)
 	}
 
 	var shouldUpdate bool
@@ -299,6 +302,7 @@ func handleWALUpsert(ctx context.Context, walEvent *WALEvent) bool {
 		}
 		if err != nil {
 			logger.With(errKey, err, "key", key, "use_msgpack", cfg.UseMsgpack).ErrorContext(ctx, "failed to marshal WAL data")
+			flagPermanentFailure(ctx, "encode_failed", err)
 			return false
 		}
 
@@ -308,10 +312,10 @@ func handleWALUpsert(ctx context.Context, walEvent *WALEvent) bool {
 				// Check if this is a revision mismatch (key already exists) that should be retried.
 				if isRevisionMismatchError(err) {
 					logger.With(errKey, err, "key", key).WarnContext(ctx, "KV create failed due to existing key, will retry")
-					return true
+					return retryTransient(ctx, err)
 				}
 				logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to create KV entry from WAL event")
-				return false
+				return retryTransient(ctx, err)
 			}
 			logger.With("key", key, "action", walEvent.Action, "encoding", getEncodingFormat()).InfoContext(ctx, "created KV entry from WAL event")
 		} else {
@@ -320,10 +324,10 @@ func handleWALUpsert(ctx context.Context, walEvent *WALEvent) bool {
 				// Check if this is a revision mismatch that should be retried.
 				if isRevisionMismatchError(err) {
 					logger.With(errKey, err, "key", key, "revision", lastRevision).WarnContext(ctx, "KV revision mismatch, will retry")
-					return true
+					return retryTransient(ctx, err)
 				}
 				logger.With(errKey, err, "key", key, "revision", lastRevision).ErrorContext(ctx, "failed to update KV entry from WAL event")
-				return false
+				return retryTransient(ctx, err)
 			}
 			logger.With("key", key, "action", walEvent.Action, "revision", lastRevision, "encoding", getEncodingFormat()).InfoContext(ctx, "updated KV entry from WAL event")
 		}
@@ -339,7 +343,10 @@ func handleWALUpsert(ctx context.Context, walEvent *WALEvent) bool {
 // It encodes the updated data using the configured format (JSON by default, or MessagePack if cfg.UseMsgpack is true).
 // Instead of removing the record entirely, it adds a "_sdc_deleted_at" timestamp field
 // to maintain an audit trail and allow downstream systems to handle deletion appropriately.
-// Returns true if the operation should be retried (only for KV revision mismatches), false otherwise.
+// Returns true to retry (a KV revision mismatch or a KV read/write failure; the
+// message is dead-lettered once its retries are exhausted). A permanent failure
+// is flagged with flagPermanentFailure and returns false; false alone means
+// success or an expected skip.
 func handleWALDelete(ctx context.Context, walEvent *WALEvent) bool {
 	// Extract the SFID using the helper method (which handles DELETE action correctly).
 	sfid, exists := walEvent.GetSFID()
@@ -383,7 +390,7 @@ func handleWALDelete(ctx context.Context, walEvent *WALEvent) bool {
 		logger.With("key", key, "table", walEvent.Table).InfoContext(ctx, "WAL delete event for untracked key, creating tombstone from DataOld")
 	case err != nil:
 		logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to get existing KV entry for delete")
-		return false
+		return retryTransient(ctx, err)
 	default:
 		lastRevision = existing.Revision()
 		// Parse existing data.
@@ -391,6 +398,7 @@ func handleWALDelete(ctx context.Context, walEvent *WALEvent) bool {
 			// Try msgpack if JSON fails.
 			if msgpackErr := msgpack.Unmarshal(existing.Value(), &existingData); msgpackErr != nil {
 				logger.With(errKey, unmarshalErr, "msgpack_error", msgpackErr, "key", key).ErrorContext(ctx, "failed to unmarshal existing KV entry data for delete")
+				flagPermanentFailure(ctx, "undecodable_stored_value", unmarshalErr)
 				return false
 			}
 		}
@@ -411,6 +419,7 @@ func handleWALDelete(ctx context.Context, walEvent *WALEvent) bool {
 	}
 	if err != nil {
 		logger.With(errKey, err, "key", key, "use_msgpack", cfg.UseMsgpack).ErrorContext(ctx, "failed to marshal deletion marker data")
+		flagPermanentFailure(ctx, "encode_failed", err)
 		return false
 	}
 
@@ -421,19 +430,19 @@ func handleWALDelete(ctx context.Context, walEvent *WALEvent) bool {
 			// Check if this is a revision mismatch (key already exists) that should be retried.
 			if isRevisionMismatchError(err) {
 				logger.With(errKey, err, "key", key).WarnContext(ctx, "KV create failed due to existing key on delete, will retry")
-				return true
+				return retryTransient(ctx, err)
 			}
 			logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to create tombstone KV entry for delete")
-			return false
+			return retryTransient(ctx, err)
 		}
 	} else if _, err := v1KV.Update(ctx, key, dataBytes, lastRevision); err != nil {
 		// Check if this is a revision mismatch that should be retried.
 		if isRevisionMismatchError(err) {
 			logger.With(errKey, err, "key", key, "revision", lastRevision).WarnContext(ctx, "KV revision mismatch on delete, will retry")
-			return true
+			return retryTransient(ctx, err)
 		}
 		logger.With(errKey, err, "key", key, "revision", lastRevision).ErrorContext(ctx, "failed to update KV entry with deletion marker")
-		return false
+		return retryTransient(ctx, err)
 	}
 
 	logger.With("key", key, "encoding", getEncodingFormat()).InfoContext(ctx, "marked KV entry as deleted from WAL event")

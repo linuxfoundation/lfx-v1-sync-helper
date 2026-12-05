@@ -166,7 +166,7 @@ func syncMergedUserProfile(ctx context.Context, key, auth0UserID string, v1Data 
 		if isRetryableAuth0Error(err) {
 			logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID).
 				WarnContext(ctx, "retryable Auth0 error fetching user for profile sync, NACKing for redelivery")
-			return true
+			return retryTransient(ctx, err)
 		}
 		logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID).
 			ErrorContext(ctx, "failed to fetch Auth0 user for profile sync, dropping non-retryable error")
@@ -179,7 +179,7 @@ func syncMergedUserProfile(ctx context.Context, key, auth0UserID string, v1Data 
 		if isRetryableAuth0Error(err) {
 			logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID).
 				WarnContext(ctx, "retryable Auth0 error during profile sync, NACKing for redelivery")
-			return true
+			return retryTransient(ctx, err)
 		}
 		logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID).
 			ErrorContext(ctx, "failed to sync profile to Auth0, dropping non-retryable error")
@@ -252,7 +252,7 @@ func handleAlternateEmailUpdate(ctx context.Context, key string, v1Data map[stri
 		// until a backfill happens to run.
 		logger.With(errKey, err, "key", key, "user_sfid", leadorcontactid).
 			WarnContext(ctx, "failed to determine sole-qualifying-email status, requesting retry")
-		return true
+		return retryTransient(ctx, err)
 	}
 	if sole {
 		logger.With("key", key, "email_sfid", emailSfid, "user_sfid", leadorcontactid).
@@ -339,7 +339,7 @@ func handleAlternateEmailDelete(ctx context.Context, key, emailSfid string, v1Da
 		if isRetryableAuth0Error(err) {
 			logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", emailAddr).
 				WarnContext(syncCtx, "retryable Auth0 error fetching user for unlink, NACKing for redelivery")
-			return true
+			return retryTransient(syncCtx, err)
 		}
 		logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", emailAddr).
 			ErrorContext(syncCtx, "failed to fetch Auth0 user for email unlink, dropping non-retryable error")
@@ -350,7 +350,7 @@ func handleAlternateEmailDelete(ctx context.Context, key, emailSfid string, v1Da
 		if isRetryableAuth0Error(err) {
 			logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", emailAddr).
 				WarnContext(syncCtx, "retryable Auth0 error during unlink, NACKing for redelivery")
-			return true
+			return retryTransient(syncCtx, err)
 		}
 		logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", emailAddr).
 			ErrorContext(syncCtx, "failed to unlink email identity from Auth0, dropping non-retryable error")
@@ -381,7 +381,7 @@ func linkAlternateEmailToAuth0(ctx context.Context, key, userSfid, email string)
 		if isRetryableAuth0Error(err) {
 			logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", email).
 				WarnContext(ctx, "retryable Auth0 error fetching user for link, NACKing for redelivery")
-			return true
+			return retryTransient(ctx, err)
 		}
 		logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", email).
 			ErrorContext(ctx, "failed to fetch Auth0 user for email link, dropping non-retryable error")
@@ -392,7 +392,7 @@ func linkAlternateEmailToAuth0(ctx context.Context, key, userSfid, email string)
 		if isRetryableAuth0Error(err) {
 			logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", email).
 				WarnContext(ctx, "retryable Auth0 error during link, NACKing for redelivery")
-			return true
+			return retryTransient(ctx, err)
 		}
 		logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", email).
 			ErrorContext(ctx, "failed to link email identity to Auth0, dropping non-retryable error")
