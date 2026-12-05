@@ -112,7 +112,7 @@ alerts notify `@webhook-LFX-V2-incidentio`.
 | Monitor | Query (production) | Priority (prod) |
 |---|---|---|
 | Dead-lettered messages | `change(max(last_15m),last_15m):max:nats.jetstream_stream_last_seq{env:production,stream_name:dlq_v1_sync_helper} > 0` | P3 |
-| Dead-letter backlog not cleared for 24h | `min(last_1d):max:nats.jetstream_stream_total_messages{env:production,stream_name:dlq_v1_sync_helper} > 0` | P4 |
+| Dead-letter backlog not cleared for 24h | `min(last_1d):max:nats.jetstream_stream_total_messages{env:production,stream_name:dlq_v1_sync_helper}.rollup(min) > 0` | P4 |
 | Dead-letter publish failed | log alert on `service:lfx-v1-sync-helper status:error "dead-letter publish failed"` | P3 |
 
 The first monitor uses `last_seq`, not the message count: replaying deletes
