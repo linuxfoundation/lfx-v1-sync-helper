@@ -34,17 +34,34 @@ type fakeMsg struct {
 	nakCalls   int
 	nakDelay   time.Duration
 	deliveries uint64
+	headers    nats.Header
+	streamSeq  uint64
+	termed     bool
+	termCalls  int
+	termReason string
+	// noMetadata makes Metadata fail, as for a message not delivered by
+	// JetStream.
+	noMetadata bool
 }
 
 func (m *fakeMsg) Subject() string      { return m.subject }
 func (m *fakeMsg) Data() []byte         { return m.data }
-func (m *fakeMsg) Headers() nats.Header { return nil }
+func (m *fakeMsg) Headers() nats.Header { return m.headers }
 func (m *fakeMsg) Reply() string        { return "" }
 func (m *fakeMsg) Metadata() (*jetstream.MsgMetadata, error) {
-	if m.deliveries == 0 {
-		return nil, nil
+	if m.noMetadata {
+		return nil, jetstream.ErrNotJSMessage
 	}
-	return &jetstream.MsgMetadata{NumDelivered: m.deliveries}, nil
+	deliveries := m.deliveries
+	if deliveries == 0 {
+		deliveries = 1 // an unset count is the first delivery
+	}
+	return &jetstream.MsgMetadata{
+		NumDelivered: deliveries,
+		Stream:       "test_stream",
+		Consumer:     "test-consumer",
+		Sequence:     jetstream.SequencePair{Stream: m.streamSeq, Consumer: deliveries},
+	}, nil
 }
 func (m *fakeMsg) Ack() error {
 	m.acked = true
@@ -59,8 +76,13 @@ func (m *fakeMsg) Nak() error {
 }
 func (m *fakeMsg) NakWithDelay(delay time.Duration) error { m.nakDelay = delay; return m.Nak() }
 func (m *fakeMsg) InProgress() error                      { return nil }
-func (m *fakeMsg) Term() error                            { return nil }
-func (m *fakeMsg) TermWithReason(string) error            { return nil }
+func (m *fakeMsg) Term() error                            { return m.TermWithReason("") }
+func (m *fakeMsg) TermWithReason(reason string) error {
+	m.termed = true
+	m.termCalls++
+	m.termReason = reason
+	return nil
+}
 
 // errProc is a committeeEventProcessor that always returns a transient error.
 func errProc(_ context.Context, _ string, _ []byte) error {
@@ -82,6 +104,9 @@ func TestCommitteeEventsConsumerConfig(t *testing.T) {
 	}
 	if config.DeliverPolicy != jetstream.DeliverNewPolicy || config.AckPolicy != jetstream.AckExplicitPolicy || config.MaxDeliver != 3 || config.MaxAckPending != 100 {
 		t.Fatal("delivery, acknowledgement and retry policies must remain unchanged")
+	}
+	if config.MaxDeliver != jsMaxDeliver {
+		t.Fatal("MaxDeliver must equal jsMaxDeliver, which finishMsg's exhaustion check uses")
 	}
 	wantSubjects := []string{"lfx.committee.>", "lfx.committee_member.>", "lfx.committee_settings.>"}
 	if !reflect.DeepEqual(config.FilterSubjects, wantSubjects) {
@@ -130,8 +155,8 @@ func TestCommitteeEventsIngestHandler_ProcessingBudget(t *testing.T) {
 						if time.Since(started) != 65*time.Second || !errors.Is(processingCtx.Err(), context.DeadlineExceeded) {
 							t.Fatal("processing must stop at the 65-second deadline")
 						}
-						if msg.ackCalls != 0 || msg.nakCalls != 1 || msg.nakDelay != 0 {
-							t.Fatal("deadline failures must NAK once without ACK or mapping-race delay")
+						if msg.ackCalls != 0 || msg.nakCalls != 1 || msg.nakDelay != jsRetryDelay(0) {
+							t.Fatal("deadline failures must NAK once with the standard retry delay, without ACK or mapping-race delay")
 						}
 					} else {
 						if time.Since(started) != 61*time.Second || msg.ackCalls != 1 || msg.nakCalls != 0 {
@@ -219,28 +244,49 @@ func TestCommitteeEventsIngestHandler_MemberSubject_Success(t *testing.T) {
 
 // TestCommitteeEventsIngestHandler_InvalidJSON_ACKs verifies that malformed JSON
 // payloads are ACKed (permanent failure — retrying won't produce valid JSON).
-func TestCommitteeEventsIngestHandler_InvalidJSON_ACKs(t *testing.T) {
+func TestCommitteeEventsIngestHandler_InvalidEventsAreDeadLettered(t *testing.T) {
+	const validUID = "00000000-0000-4000-8000-0000000000c1"
 	tests := []struct {
 		name    string
 		subject string
+		data    []byte
+		reason  string
 	}{
-		{"committee subject", "lfx.committee.created"},
-		{"committee_member subject", "lfx.committee_member.created"},
-		{"committee_settings subject", "lfx.committee_settings.created"},
+		{"committee invalid JSON", "lfx.committee.created", []byte(`not valid json`), "invalid_event"},
+		{"committee_member invalid JSON", "lfx.committee_member.created", []byte(`not valid json`), "invalid_event"},
+		{"committee_settings invalid JSON", "lfx.committee_settings.created", []byte(`not valid json`), "invalid_event"},
+		{"committee invalid body", "lfx.committee.created", []byte(`{"action":"created","object_id":"` + validUID + `","body":"x"}`), "invalid_event"},
+		{"committee_settings invalid body", "lfx.committee_settings.updated", []byte(`{"action":"updated","object_id":"` + validUID + `","body":"x"}`), "invalid_event"},
+		{"committee non-UUID object_id", "lfx.committee.created", []byte(`{"action":"created","object_id":"not-a-uuid"}`), "invalid_key"},
+		{"committee_member non-UUID object_id", "lfx.committee_member.created", []byte(`{"action":"created","object_id":"not-a-uuid"}`), "invalid_key"},
+		{"committee_settings non-UUID object_id", "lfx.committee_settings.updated", []byte(`{"action":"updated","object_id":"not-a-uuid"}`), "invalid_key"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Use the real process functions: invalid JSON returns nil immediately.
+			dlq := useFakeDLQ(t)
+			setupPendingMarkerTest(t)
 			h := newCommitteeEventsIngestHandler(processCommitteeIndexingEvent, processCommitteeMemberIndexingEvent, processCommitteeSettingsIndexingEvent)
-			msg := &fakeMsg{subject: tt.subject, data: []byte(`not valid json`)}
+			msg := &fakeMsg{subject: tt.subject, data: tt.data, deliveries: 1, streamSeq: 7}
 			h(msg)
-			if !msg.acked {
-				t.Errorf("expected ACK for invalid JSON on %s (permanent failure, no retry)", tt.subject)
+			if msg.acked || msg.nacked {
+				t.Fatalf("acked=%v nacked=%v, want a dead letter (permanent, no retry)", msg.acked, msg.nacked)
 			}
-			if msg.nacked {
-				t.Errorf("expected no NAK for invalid JSON on %s", tt.subject)
+			if msg.termReason != tt.reason {
+				t.Fatalf("term reason = %q, want %q", msg.termReason, tt.reason)
+			}
+			if recs := dlq.published(); len(recs) != 1 || recs[0].Subject != "dlq.v1_sync_helper.committee_events" {
+				t.Fatalf("dead-letter records = %v", recs)
 			}
 		})
+	}
+}
+
+// A settings event without a body is a partial/legacy event: an expected skip.
+func TestCommitteeSettingsEventWithoutBodyIsSkipped(t *testing.T) {
+	setupPendingMarkerTest(t)
+	data := []byte(`{"action":"updated","object_id":"00000000-0000-4000-8000-0000000000c1"}`)
+	if err := processCommitteeSettingsIndexingEvent(t.Context(), "lfx.committee_settings.updated", data); err != nil {
+		t.Fatalf("processor = %v, want nil", err)
 	}
 }
 

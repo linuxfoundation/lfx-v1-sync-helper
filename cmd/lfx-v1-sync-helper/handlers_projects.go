@@ -134,7 +134,7 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 	default:
 		logger.With(errKey, mapErr, "sfid", sfid, "slug", slug).
 			ErrorContext(ctx, "transient mapping-store failure resolving project SFID; redelivering to avoid duplicate v2 create")
-		return true
+		return retryTransient(ctx, mapErr)
 	}
 	if existingUID != "" {
 		// Serialize the forward refresh, v2 settings write and durable
@@ -152,7 +152,7 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 	latest, revision, err := readLatestV1ProjectRow(ctx, key)
 	if err != nil {
 		logger.With(errKey, err, "sfid", sfid).ErrorContext(ctx, "failed to refresh v1 project; redelivering")
-		return true
+		return retryTransient(ctx, err)
 	}
 	if latest == nil {
 		return false
@@ -269,7 +269,7 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 		obligation, found, checkErr := formationLeadObligation(ctx, existingUID)
 		if checkErr != nil {
 			logger.With(errKey, checkErr, "sfid", sfid).ErrorContext(ctx, "failed to compare Formation Lead human revisions; redelivering")
-			return true
+			return retryTransient(ctx, checkErr)
 		}
 		if found && obligation.ProcessedHumanRev >= deliveredRev && obligation.ProcessedHumanRev != 0 {
 			deferredHumanLead = false
@@ -387,7 +387,7 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 		payload, err = mapV1DataToProjectUpdateBasePayload(ctx, existingUID, v1Data)
 		if err != nil {
 			logger.With(errKey, err, "sfid", sfid, "slug", slug).ErrorContext(ctx, "failed to map v1 data to update payload")
-			return isTransientStoreErr(err)
+			return retryOrFlagPermanent(ctx, "project_update_payload_invalid", err)
 		}
 
 		// Map v1 data to settings payload. The clear flags record which staff
@@ -397,7 +397,7 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 		settingsPayload, clears, err = mapV1DataToProjectUpdateSettingsPayload(ctx, existingUID, v1Data)
 		if err != nil {
 			logger.With(errKey, err, "sfid", sfid, "slug", slug).ErrorContext(ctx, "failed to map v1 data to settings payload")
-			return isTransientStoreErr(err)
+			return retryOrFlagPermanent(ctx, "project_settings_payload_invalid", err)
 		}
 		if forcePreserveFormationLead {
 			preservePendingFormationLead(settingsPayload, &clears)
@@ -484,17 +484,17 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 			}
 			if markErr := retainUncertainFormationLeadWrite(ctx, existingUID, sfid, sourceRev, baseline); markErr != nil {
 				logger.With(errKey, markErr, "sfid", sfid).ErrorContext(ctx, "failed to retain forward Formation Lead repair obligation; redelivering")
-				return true
+				return retryTransient(ctx, markErr)
 			}
 			logger.With(errKey, err, "sfid", sfid).WarnContext(ctx, "forward Formation Lead write failed; retaining repair obligation and redelivering")
-			return true
+			return retryTransient(ctx, err)
 		}
 		if err != nil && deferredHumanLead {
 			// The human contact exists only in this delivery until the v2
 			// settings write succeeds; never ACK an ETag conflict or a
 			// transient read/write failure before the obligation exists.
 			logger.With(errKey, err, "sfid", sfid).WarnContext(ctx, "deferred human Formation Lead write failed; redelivering")
-			return true
+			return retryTransient(ctx, err)
 		}
 		if err == nil && len(appliedFormationFields) > 0 {
 			// The human value now lives in v2 project settings. Persist only
@@ -504,7 +504,7 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 			if processedVersions != nil {
 				if markErr := markFormationLeadReconcileFields(ctx, existingUID, sfid, sourceRev, processedVersions, appliedFormationFields); markErr != nil {
 					logger.With(errKey, markErr, "sfid", sfid).ErrorContext(ctx, "failed to retain Formation Lead reconciliation obligation; redelivering")
-					return true
+					return retryTransient(ctx, markErr)
 				}
 			} else {
 				// An ordinary legacy/Meltano row has no trustworthy
@@ -525,7 +525,7 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 		payload, err = mapV1DataToProjectCreatePayload(ctx, v1Data)
 		if err != nil {
 			logger.With(errKey, err, "sfid", sfid, "slug", slug).ErrorContext(ctx, "failed to map v1 data to create payload")
-			return isTransientStoreErr(err)
+			return retryOrFlagPermanent(ctx, "project_create_payload_invalid", err)
 		}
 
 		var response *projectservice.ProjectFull
@@ -540,7 +540,8 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 		// updateProject / createProject can bubble a transient
 		// mapping-store failure from the payload mappers'
 		// parent lookups; NACK so it's redelivered rather than lost.
-		return isTransientStoreErr(err)
+		// Anything else is dead-lettered (lfx-self-serve-ops#2019).
+		return retryOrFlagPermanent(ctx, "project_sync_failed", err)
 	}
 
 	// Store the SFID mapping and reverse mapping.
@@ -561,7 +562,7 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 			if versions, ok := formationLeadFieldVersions(v1Data); ok {
 				if markErr := markFormationLeadReconcile(ctx, uid, sfid, sourceRev, versions); markErr != nil {
 					logger.With(errKey, markErr, "sfid", sfid).ErrorContext(ctx, "failed to retain initial Formation Lead processing history; redelivering")
-					return true
+					return retryTransient(ctx, markErr)
 				}
 			}
 		}
@@ -610,7 +611,7 @@ func handleProjectDelete(ctx context.Context, key string, sfid string, v1Princip
 			return false
 		}
 		logger.With(errKey, err, "sfid", sfid, "key", key).ErrorContext(ctx, "failed to get project mapping for deletion")
-		return true // Retry on error.
+		return retryTransient(ctx, err) // Retry on error.
 	}
 
 	existingUID := string(entry.Value)
@@ -638,7 +639,7 @@ func handleProjectDelete(ctx context.Context, key string, sfid string, v1Princip
 		// next v2 API attempt.
 		deletePendingMarker(ctx, markerV1ToV2, markerOpDelete, markerResourceProject, existingUID)
 		logger.With(errKey, err, "project_uid", existingUID, "sfid", sfid, "key", key).ErrorContext(ctx, "failed to delete project")
-		return true // Retry on error.
+		return retryTransient(ctx, err) // Retry on error.
 	}
 
 	// Tombstone mappings after successful deletion.

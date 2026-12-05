@@ -85,7 +85,7 @@ func syncUserSkillsToAuth0(ctx context.Context, key, lfid string) bool {
 	if row, err := lookupMergedUserRowByUsernameFn(ctx, lfid); err != nil {
 		logger.With(errKey, err, "key", key, "lfid", lfid).
 			ErrorContext(ctx, "failed to resolve canonical username for skills sync, retrying")
-		return true
+		return retryTransient(ctx, err)
 	} else if row != nil && row.Username.Valid && row.Username.String != "" {
 		canonicalLfid = row.Username.String
 	}
@@ -94,7 +94,7 @@ func syncUserSkillsToAuth0(ctx context.Context, key, lfid string) bool {
 	if err != nil {
 		logger.With(errKey, err, "key", key, "lfid", lfid).
 			ErrorContext(ctx, "failed to read v1 skills for user, retrying")
-		return true
+		return retryTransient(ctx, err)
 	}
 
 	auth0UserID := mapUsernameToAuthSub(canonicalLfid)
@@ -107,7 +107,7 @@ func syncUserSkillsToAuth0(ctx context.Context, key, lfid string) bool {
 		if isRetryableAuth0Error(err) {
 			logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID).
 				WarnContext(ctx, "retryable Auth0 error fetching user for skills sync, NACKing for redelivery")
-			return true
+			return retryTransient(ctx, err)
 		}
 		logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID).
 			ErrorContext(ctx, "failed to fetch Auth0 user for skills sync, dropping non-retryable error")
@@ -118,7 +118,7 @@ func syncUserSkillsToAuth0(ctx context.Context, key, lfid string) bool {
 		if isRetryableAuth0Error(err) {
 			logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID).
 				WarnContext(ctx, "retryable Auth0 error during skills sync, NACKing for redelivery")
-			return true
+			return retryTransient(ctx, err)
 		}
 		logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID).
 			ErrorContext(ctx, "failed to sync skills to Auth0, dropping non-retryable error")

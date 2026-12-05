@@ -21,6 +21,7 @@ RUN go mod download
 
 # Copy the code into the container
 COPY cmd/lfx-v1-sync-helper/ ./cmd/lfx-v1-sync-helper/
+COPY internal/ ./internal/
 
 # Build the application
 RUN go build -o /go/bin/lfx-v1-sync-helper -trimpath -ldflags="-w -s" ./cmd/lfx-v1-sync-helper

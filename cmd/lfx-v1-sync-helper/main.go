@@ -22,6 +22,8 @@ import (
 	"golang.org/x/time/rate"
 
 	projectconstants "github.com/linuxfoundation/lfx-v2-project-service/pkg/constants"
+
+	"github.com/linuxfoundation/lfx-v1-sync-helper/internal/deadletter"
 )
 
 const (
@@ -117,6 +119,9 @@ func main() {
 	var syncCommittee = flag.String("sync-committee", "", "sync a single committee from v2 to v1 by its v2 UID (repairs a committee with no committee.uid.* mapping at all), then exit")
 	var dryRun = flag.Bool("dry-run", false, "log changes without writing them (applicable with --backfill-*, --reconcile-committee-member-voting, --repair-committee-member-deletes, --sync-user, --sync-users-file, and --sync-committee; rejected with --apply-project-staff)")
 	var backfillLimit = flag.Int("limit", 1000, "maximum number of records to process per backfill run: projects for --backfill-projects, committees for --backfill-committees and --backfill-committee-members (0 = unlimited)")
+	var doReplayDeadLetters = flag.Bool("replay-dead-letters", false, "list the dead-letter stream's records and, on a live run, replay them and delete each replayed record, then exit (lfx-self-serve-ops#2019; see docs/dead-letter-runbook.md)")
+	var dlqSource = flag.String("dlq-source", "", "only dead-letter records from this source: kv, wal, dynamodb, committee_events or dynamodb_publish (applicable with --replay-dead-letters)")
+	var dlqSeqs = flag.String("dlq-seq", "", "comma-separated dead-letter stream sequences to process exclusively (applicable with --replay-dead-letters)")
 	var auth0Rate = flag.Float64("auth0-rate", defaultAuth0RateLimit, "users per second to pace the --sync-users-file loop")
 
 	flag.Usage = func() {
@@ -167,7 +172,7 @@ func main() {
 		dryRun:           *dryRun,
 		emitRate:         *emitRate,
 	}
-	for _, b := range []bool{*doBackfillACSProject, *doBackfillACSOrg, *doBackfillWorkspaces, *syncUser != "", *syncUsersFile != "", *syncCommittee != "", *doBackfillCommitteeMemberMappings, *doBackfillCommitteeMemberNames, *doReconcileCommitteeMemberVoting, *doRepairCommitteeMemberDeletes, *doBackfillV1MappingsToPG, *doBackfillProjects, *doBackfillFormationLeads, *doBackfillProjectClassifications, *doBackfillCommittees, *doBackfillCommitteeMembers, staffOpts.requested()} {
+	for _, b := range []bool{*doBackfillACSProject, *doBackfillACSOrg, *doBackfillWorkspaces, *syncUser != "", *syncUsersFile != "", *syncCommittee != "", *doBackfillCommitteeMemberMappings, *doBackfillCommitteeMemberNames, *doReconcileCommitteeMemberVoting, *doRepairCommitteeMemberDeletes, *doBackfillV1MappingsToPG, *doBackfillProjects, *doBackfillFormationLeads, *doBackfillProjectClassifications, *doBackfillCommittees, *doBackfillCommitteeMembers, *doReplayDeadLetters, staffOpts.requested()} {
 		if b {
 			oneShotCount++
 		}
@@ -175,6 +180,22 @@ func main() {
 	if oneShotCount > 1 {
 		fmt.Fprintln(os.Stderr, "error: one-shot --backfill-*, --reconcile-*, --sync-user, --sync-users-file, and --sync-committee modes are mutually exclusive")
 		os.Exit(2)
+	}
+	if (*dlqSource != "" || *dlqSeqs != "") && !*doReplayDeadLetters {
+		fmt.Fprintln(os.Stderr, "error: --dlq-source and --dlq-seq are only valid with --replay-dead-letters")
+		os.Exit(2)
+	}
+	replayOpts := replayDeadLettersOptions{dryRun: *dryRun, emitRate: *emitRate}
+	if *doReplayDeadLetters {
+		var err error
+		if replayOpts.source, err = parseDeadLetterSource(*dlqSource); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(2)
+		}
+		if replayOpts.seqs, err = parseDeadLetterSeqs(*dlqSeqs); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(2)
+		}
 	}
 	if *repairRecords != "" && !*doRepairCommitteeMemberDeletes {
 		fmt.Fprintln(os.Stderr, "error: --records is only valid with --repair-committee-member-deletes")
@@ -216,7 +237,7 @@ func main() {
 	// platform database but never calls the Auth0 Management API, so it skips
 	// only that client.
 	var err error
-	if *doBackfillCommitteeMemberMappings || *doBackfillV1MappingsToPG || *doBackfillProjects || *doBackfillCommittees {
+	if *doBackfillCommitteeMemberMappings || *doBackfillV1MappingsToPG || *doBackfillProjects || *doBackfillCommittees || *doReplayDeadLetters {
 		cfg = LoadMinimalConfig()
 	} else {
 		cfg, err = LoadConfig()
@@ -434,7 +455,7 @@ func main() {
 	// after every one-shot branch has exited.
 	mappingStore = newKVMappingStore(mappingsKV)
 	closeOneShotStore := func() {}
-	if oneShotCount > 0 && staffInput == nil && !*doBackfillV1MappingsToPG {
+	if oneShotCount > 0 && staffInput == nil && !*doBackfillV1MappingsToPG && !*doReplayDeadLetters {
 		store, closeStore, err := openOneShotMappingStore(ctx, cfg, mappingsKV)
 		if err != nil {
 			logger.With(errKey, err, "mode", string(cfg.V1MappingsStoreMode)).Error("error initializing v1-mappings store")
@@ -448,6 +469,21 @@ func main() {
 	exitOneShot := func(code int) {
 		closeOneShotStore()
 		os.Exit(code)
+	}
+
+	// Handle --replay-dead-letters: inspect, and on a live run replay, the
+	// dead-letter stream. It needs only NATS (no mapping store or API clients).
+	if *doReplayDeadLetters {
+		if limitExplicitlySet {
+			replayOpts.limit = *backfillLimit
+		}
+		result, err := replayDeadLetters(ctx, jsContext, v1KV, replayOpts)
+		logger.With(result.logFields(*dryRun)...).Info("dead-letter replay summary")
+		if err != nil {
+			logger.With(errKey, err).Error("dead-letter replay failed")
+			exitOneShot(1)
+		}
+		exitOneShot(0)
 	}
 
 	// Handle --backfill-acs-project flag: populate v2 project settings from ACS grants, then exit.
@@ -804,6 +840,16 @@ func main() {
 		go runFormationLeadReconciles(ctx)
 	}
 
+	// Dead-letter stream for messages the consumers below cannot process
+	// (lfx-self-serve-ops#2019). The chart creates it through NACK in deployed
+	// environments; EnsureStream only creates it when it is missing (local
+	// runs). A failure is not fatal: dead-letter publishes then fail, and
+	// finishMsg NAKs, or ERROR-logs on the last delivery.
+	if err := deadletter.EnsureStream(ctx, jsContext); err != nil {
+		logger.With(errKey, err, "stream", deadletter.StreamName).Error("error ensuring dead-letter stream; dead-lettered messages will only be logged")
+	}
+	deadLetterPublisher = jsContext
+
 	// Create or get the JetStream pull consumer for v1 objects KV bucket
 	// This replaces the KV Watch() method to enable horizontal scaling
 	consumerName := "v1-sync-helper-kv-consumer"
@@ -815,7 +861,7 @@ func main() {
 		DeliverPolicy: jetstream.DeliverLastPerSubjectPolicy,
 		AckPolicy:     jetstream.AckExplicitPolicy,
 		FilterSubject: "$KV.v1-objects.>",
-		MaxDeliver:    3,
+		MaxDeliver:    jsMaxDeliver,
 		AckWait:       30 * time.Second,
 		MaxAckPending: 1000,
 		Description:   "durable/shared KV bucket watcher for v1-sync-helper pods",
@@ -846,7 +892,7 @@ func main() {
 		DeliverPolicy: jetstream.DeliverAllPolicy,
 		AckPolicy:     jetstream.AckExplicitPolicy,
 		FilterSubject: "wal_listener.*",
-		MaxDeliver:    3,
+		MaxDeliver:    jsMaxDeliver,
 		AckWait:       30 * time.Second,
 		MaxAckPending: 100,
 		Description:   "WAL listener consumer for v1-sync-helper",
@@ -878,7 +924,7 @@ func main() {
 			DeliverPolicy: jetstream.DeliverAllPolicy,
 			AckPolicy:     jetstream.AckExplicitPolicy,
 			FilterSubject: dynamodbStreamName + ".>",
-			MaxDeliver:    3,
+			MaxDeliver:    jsMaxDeliver,
 			AckWait:       30 * time.Second,
 			MaxAckPending: 100,
 			Description:   "DynamoDB stream consumer for v1-sync-helper",

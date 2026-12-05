@@ -8,10 +8,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/linuxfoundation/lfx-v1-sync-helper/internal/deadletter"
 )
 
 const (
@@ -38,7 +41,7 @@ func committeeEventsConsumerConfig() jetstream.ConsumerConfig {
 			"lfx.committee_member.>",
 			"lfx.committee_settings.>",
 		},
-		MaxDeliver:    3,
+		MaxDeliver:    jsMaxDeliver,
 		AckWait:       committeeEventsAckWait,
 		MaxAckPending: 100,
 		Description:   "Indexer committee/committee-member/settings event consumer for v1-sync-helper",
@@ -53,18 +56,34 @@ func consumeCommitteeEvents(consumer jetstream.Consumer, handler jetstream.Messa
 	}))
 }
 
+// errInvalidIndexingEvent marks a committee-stream event (or its body) that
+// cannot be decoded. It is permanent and dead-lettered (reason invalid_event).
+var errInvalidIndexingEvent = errors.New("invalid indexing event")
+
+// errInvalidIndexingEventID is returned when an event id or uid field that
+// becomes a KV key is not a canonical UUID (lfx-self-serve-ops#1933). It wraps
+// ErrInvalidKey, so it is dead-lettered with reason invalid_key.
+var errInvalidIndexingEventID = fmt.Errorf("%w: indexing event id is not a UUID", ErrInvalidKey)
+
+// invalidIndexingEvent wraps a decode error as errInvalidIndexingEvent.
+func invalidIndexingEvent(err error) error {
+	return fmt.Errorf("%w: %v", errInvalidIndexingEvent, err)
+}
+
 // committeeEventProcessor is a function that processes a single committee-stream event.
-// Nil means success/permanent skip. errCommitteeCreateManual surfaces a permanent
-// rejection before ACK; other errors request redelivery, with a delayed retry for
-// tracked creates and eligible settings mapping races.
+// Nil means success or an expected skip. errInvalidIndexingEvent, ErrInvalidKey and
+// errCommitteeCreateManual are permanent and dead-lettered; other errors request redelivery, with a delayed retry
+// for tracked creates and eligible settings mapping races, and are dead-lettered
+// once the last delivery fails.
 type committeeEventProcessor func(ctx context.Context, subject string, data []byte) error
 
 // newCommitteeEventsIngestHandler returns a JetStream message handler for the
 // committee-events stream. committeeProc handles lfx.committee.* subjects;
 // memberProc handles lfx.committee_member.* and settingsProc handles
-// lfx.committee_settings.* subjects. On a transient error the
-// message is NAKed so JetStream redelivers up to MaxDeliver times; on success or
-// a permanent failure the message is ACKed.
+// lfx.committee_settings.* subjects. On success the message is ACKed; on a
+// transient error it is NAKed so JetStream redelivers it, up to MaxDeliver
+// times; a permanent failure, or a transient one on the last delivery, is
+// dead-lettered and terminated (see finishMsg).
 func newCommitteeEventsIngestHandler(committeeProc, memberProc, settingsProc committeeEventProcessor) func(jetstream.Msg) {
 	return func(msg jetstream.Msg) {
 		subject := msg.Subject()
@@ -87,56 +106,46 @@ func newCommitteeEventsIngestHandler(committeeProc, memberProc, settingsProc com
 			logger.With("subject", subject).WarnContext(ctx, "committee-events consumer received unexpected subject, skipping")
 		}
 
-		if procErr != nil {
-			eventLog := logger.With("subject", subject)
-			var identity struct {
-				ObjectID string `json:"object_id"`
-			}
-			if json.Unmarshal(data, &identity) == nil && identity.ObjectID != "" {
-				eventLog = eventLog.With("object_id", identity.ObjectID)
-			}
-			// An invalid key is permanent: the key guard rejected it before any
-			// NATS operation, and a redelivery would fail the same way
-			// (lfx-self-serve-ops#1933).
-			if errors.Is(procErr, ErrInvalidKey) {
-				eventLog.With(errKey, procErr).ErrorContext(ctx, "committee-events message needs an invalid KV key, skipping")
-				if err := msg.Ack(); err != nil {
-					logger.With(errKey, err, "subject", subject).ErrorContext(ctx, "failed to ACK invalid-key event")
-				}
-				return
-			}
-			if errors.Is(procErr, errCommitteeCreateManual) {
-				eventLog.With(errKey, procErr).ErrorContext(ctx, "committee create rejected for manual reconciliation")
-				if err := msg.Ack(); err != nil {
-					logger.With(errKey, err, "subject", subject).ErrorContext(ctx, "failed to ACK manual-reconciliation event")
-				}
-				return
-			}
-			if metadata, err := msg.Metadata(); err == nil && metadata != nil && metadata.NumDelivered >= uint64(committeeEventsConsumerConfig().MaxDeliver) {
-				eventLog.With("stream_sequence", metadata.Sequence.Stream, "deliveries", metadata.NumDelivered).
-					ErrorContext(ctx, "committee-events retries exhausted; manual reconciliation required")
-			}
-			// Log before NAKing so the failure is visible even after MaxDeliver exhausts.
-			eventLog.With(errKey, procErr).WarnContext(ctx, "transient processing error, NAKing committee-events message for retry")
-			// Transient failure: NAK so JetStream redelivers up to MaxDeliver times.
-			var nakErr error
-			if errors.Is(procErr, errCommitteeCreatePending) || (strings.HasPrefix(subject, "lfx.committee_settings.") && errors.Is(procErr, ErrKeyNotFound)) {
-				// Settings can be indexed before a v2-originated committee has been
-				// created in v1. Don't burn all three deliveries while that HTTP
-				// request is in flight (it may use the full processing deadline).
-				nakErr = msg.NakWithDelay(committeeEventsMappingRetryDelay)
-			} else {
-				nakErr = msg.Nak()
-			}
-			if nakErr != nil {
-				logger.With(errKey, nakErr, "subject", subject).ErrorContext(ctx, "failed to NAK committee-events message after processing error")
-			}
+		if procErr == nil {
+			finishMsg(ctx, msg, deadletter.SourceCommitteeEvents, ackOutcome())
 			return
 		}
 
-		if err := msg.Ack(); err != nil {
-			logger.With(errKey, err, "subject", subject).ErrorContext(ctx, "failed to ACK committee-events message")
+		var attrs []any
+		var identity struct {
+			ObjectID string `json:"object_id"`
 		}
+		if json.Unmarshal(data, &identity) == nil && identity.ObjectID != "" {
+			attrs = append(attrs, "object_id", truncateForLog(identity.ObjectID))
+		}
+		var outcome msgOutcome
+		switch {
+		case errors.Is(procErr, errInvalidIndexingEvent):
+			// An undecodable event or body: a redelivery would fail the same way.
+			outcome = permanentOutcome("invalid_event", procErr)
+		case errors.Is(procErr, ErrInvalidKey):
+			// An invalid key is permanent: the key guard rejected it before any
+			// NATS operation, and a redelivery would fail the same way
+			// (lfx-self-serve-ops#1933).
+			outcome = permanentOutcome("invalid_key", procErr)
+		case errors.Is(procErr, errCommitteeCreateManual):
+			// Rejected for manual reconciliation: dead-letter it so the
+			// decision is recorded and alerted on, not only logged.
+			outcome = permanentOutcome("manual_reconciliation", procErr)
+		case errors.Is(procErr, errCommitteeCreatePending) || (strings.HasPrefix(subject, "lfx.committee_settings.") && errors.Is(procErr, ErrKeyNotFound)):
+			// Settings can be indexed before a v2-originated committee has been
+			// created in v1. Don't burn all three deliveries while that HTTP
+			// request is in flight (it may use the full processing deadline).
+			logger.With(errKey, procErr, "subject", subject).With(attrs...).WarnContext(ctx, "committee-events mapping not ready, NAKing for a delayed retry")
+			outcome = retryAfterOutcome(committeeEventsMappingRetryDelay, procErr)
+		default:
+			// Log before NAKing so each failed attempt is visible.
+			logger.With(errKey, procErr, "subject", subject).With(attrs...).WarnContext(ctx, "transient processing error, NAKing committee-events message for retry")
+			outcome = retryOutcome(procErr)
+		}
+		// On the last delivery a retry outcome is dead-lettered (class
+		// "exhausted") instead of being dropped by MaxDeliver.
+		finishMsg(ctx, msg, deadletter.SourceCommitteeEvents, outcome, attrs...)
 	}
 }
 

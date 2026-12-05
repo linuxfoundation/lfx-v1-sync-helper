@@ -6,9 +6,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +20,8 @@ import (
 	dynamostypes "github.com/aws/aws-sdk-go-v2/service/dynamodbstreams/types"
 	nats "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/linuxfoundation/lfx-v1-sync-helper/internal/deadletter"
 )
 
 // maxPublishBackoff caps the delay between retries of a record whose publish
@@ -228,14 +232,24 @@ func (c *TableConsumer) runShardConsumer(ctx context.Context, streamARN string, 
 // handleRecord publishes one record and advances the shard checkpoint past it.
 // Transient publish errors are retried in place with exponential backoff, so
 // records behind it wait rather than being skipped. A record that can never be
-// published (see isPermanentPublishError) is logged at ERROR with enough detail
-// to reconcile it and then skipped, so it cannot stall the shard. It returns
+// published (see isPermanentPublishError) is written to the dead-letter stream
+// (lfx-self-serve-ops#2019) and then skipped, so it cannot stall the shard; the
+// checkpoint only advances once the dead-letter record is stored. It returns
 // false only when ctx is cancelled before the record is handled.
 func (c *TableConsumer) handleRecord(ctx context.Context, log *slog.Logger, checkpointKey string, record dynamostypes.Record) bool {
+	shardID := strings.TrimPrefix(checkpointKey, c.tableName+".")
 	if record.Dynamodb == nil || record.Dynamodb.SequenceNumber == nil {
 		log.With("event_id", aws.ToString(record.EventID), "event_name", string(record.EventName)).
 			Error("skipping DynamoDB stream record without a sequence number")
-		return true
+		failure := deadletter.PublishFailure{
+			TableName: c.tableName, ShardID: shardID,
+			EventID: aws.ToString(record.EventID), EventName: string(record.EventName),
+			Reason: "missing_sequence_number",
+		}
+		if record.Dynamodb != nil {
+			failure.Keys = convertImage(record.Dynamodb.Keys)
+		}
+		return c.deadLetter(ctx, log, failure)
 	}
 	seqNum := *record.Dynamodb.SequenceNumber
 	backoff := c.config.PollInterval
@@ -254,17 +268,23 @@ func (c *TableConsumer) handleRecord(ctx context.Context, log *slog.Logger, chec
 			// record in the shard, including REMOVE events, until it ages out.
 			log.With(errKey, err, "sequence_number", seqNum, "event_id", event.EventID, "event_name", event.EventName,
 				"keys", event.Keys, "images_omitted", event.ImagesOmitted, "encoded_size", size, "max_payload", c.maxPayload).
-				Error("skipping unpublishable DynamoDB stream record; it must be reconciled manually")
+				Error("skipping unpublishable DynamoDB stream record; dead-lettering it for manual reconciliation")
+			if !c.deadLetter(ctx, log, deadletter.PublishFailure{
+				TableName: c.tableName, ShardID: shardID, SequenceNumber: seqNum,
+				EventID: event.EventID, EventName: event.EventName, Keys: event.Keys,
+				ImagesOmitted: event.ImagesOmitted, EncodedSize: size, MaxPayload: c.maxPayload,
+				Reason: "unpublishable_record", Error: deadletter.TruncateError(err),
+			}) {
+				return false
+			}
 		default:
 			if ctx.Err() != nil {
 				return false
 			}
 			log.With(errKey, err, "sequence_number", seqNum, "retry_in", backoff.String()).
 				Error("failed to publish record; retrying")
-			select {
-			case <-ctx.Done():
+			if !sleepCtx(ctx, backoff) {
 				return false
-			case <-time.After(backoff):
 			}
 			backoff = min(backoff*2, maxPublishBackoff)
 			continue
@@ -273,6 +293,81 @@ func (c *TableConsumer) handleRecord(ctx context.Context, log *slog.Logger, chec
 		if _, putErr := c.checkpointKV.Put(ctx, checkpointKey, []byte(seqNum)); putErr != nil {
 			log.With(errKey, putErr, "sequence_number", seqNum).Warn("failed to update checkpoint")
 		}
+		return true
+	}
+}
+
+// deadLetter publishes failure to the dead-letter subject, retrying transient
+// errors with the same backoff as handleRecord, so a record is never skipped
+// without a durable trace. A record whose keys make the dead-letter message
+// itself too large is retried once without them. It returns false only when
+// ctx is cancelled first.
+func (c *TableConsumer) deadLetter(ctx context.Context, log *slog.Logger, failure deadletter.PublishFailure) bool {
+	failure.Time = time.Now().UTC()
+	backoff := c.config.PollInterval
+	for {
+		msg, err := c.deadLetterMsg(failure)
+		if err == nil {
+			_, err = c.js.PublishMsg(ctx, msg)
+		}
+		if err != nil && deadletter.IsMessageTooLarge(err) && len(failure.Keys) > 0 {
+			failure.Keys = nil
+			failure.KeysOmitted = true
+			continue
+		}
+		if err == nil {
+			log.With("sequence_number", failure.SequenceNumber, "event_id", failure.EventID,
+				"dlq_reason", failure.Reason, "dlq_subject", c.config.DLQSubject).
+				Error("DynamoDB stream record dead-lettered")
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		log.With(errKey, err, "sequence_number", failure.SequenceNumber, "retry_in", backoff.String()).
+			Error("failed to dead-letter DynamoDB stream record; retrying")
+		if !sleepCtx(ctx, backoff) {
+			return false
+		}
+		backoff = min(backoff*2, maxPublishBackoff)
+	}
+}
+
+// deadLetterMsg builds the dead-letter message for failure.
+func (c *TableConsumer) deadLetterMsg(failure deadletter.PublishFailure) (*nats.Msg, error) {
+	data, err := json.Marshal(failure)
+	if err != nil {
+		return nil, err
+	}
+	msg := nats.NewMsg(c.config.DLQSubject)
+	msg.Data = data
+	msg.Header.Set(deadletter.HeaderClass, string(deadletter.ClassPermanent))
+	msg.Header.Set(deadletter.HeaderReason, failure.Reason)
+	msg.Header.Set(deadletter.HeaderTime, failure.Time.Format(time.RFC3339Nano))
+	if failure.Error != "" {
+		msg.Header.Set(deadletter.HeaderError, failure.Error)
+	}
+	// DynamoDB scopes sequence numbers to a shard, so the shard is part of the
+	// id: two shards' failures must never be deduplicated into one record.
+	var id string
+	switch {
+	case failure.SequenceNumber != "":
+		id = failure.ShardID + ":" + failure.SequenceNumber
+	case failure.EventID != "":
+		id = "event:" + failure.EventID
+	}
+	if id != "" {
+		msg.Header.Set(nats.MsgIdHdr, string(deadletter.SourceDynamoDBPublish)+":"+failure.TableName+":"+id)
+	}
+	return msg, nil
+}
+
+// sleepCtx waits for d, returning false if ctx is cancelled first.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
 		return true
 	}
 }

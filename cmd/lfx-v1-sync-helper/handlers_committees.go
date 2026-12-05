@@ -181,7 +181,7 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 	default:
 		logger.With(errKey, mapErr, "sfid", sfid).
 			ErrorContext(ctx, "transient mapping-store failure resolving committee SFID; redelivering to avoid duplicate v2 create")
-		return true
+		return retryTransient(ctx, mapErr)
 	}
 
 	// Both base and settings failures can NACK the entire WAL message. Refresh
@@ -191,7 +191,7 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 		latest, exists, readErr := fetchV1CommitteeData(ctx, sfid)
 		if readErr != nil {
 			logger.With(errKey, readErr, "sfid", sfid).ErrorContext(ctx, "failed to refresh committee WAL input; redelivering")
-			return true
+			return retryTransient(ctx, readErr)
 		}
 		if !exists {
 			return false // A superseded upsert must not resurrect a deleted record or mapping.
@@ -213,7 +213,7 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 		// PATCH's body no longer proves what v1 holds (lfx-self-serve-ops#2154).
 		if err := invalidateV1CommitteeWriteConfirmation(ctx, existingUID); err != nil {
 			logger.With(errKey, err, "sfid", sfid).ErrorContext(ctx, "failed to invalidate confirmed v1 committee write; redelivering")
-			return true
+			return retryTransient(ctx, err)
 		}
 	}
 
@@ -271,7 +271,7 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 			default:
 				logger.With(errKey, projErr, "project_sfid", projectSFID, "committee_sfid", sfid).
 					ErrorContext(ctx, "transient mapping-store failure resolving parent project SFID; redelivering")
-				return true
+				return retryTransient(ctx, projErr)
 			}
 		}
 
@@ -350,7 +350,7 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 	if existingUID != "" {
 		if settingsErr := updateCommitteeSettingsFromV1(ctx, existingUID, v1Data, v1Principal); settingsErr != nil {
 			logger.With(errKey, settingsErr, "committee_uid", existingUID).ErrorContext(ctx, "failed to sync committee settings; redelivering")
-			return true
+			return retryTransient(ctx, settingsErr)
 		}
 	}
 
@@ -394,7 +394,7 @@ func handleCommitteeMemberDelete(ctx context.Context, key string, sfid string, v
 			return false
 		}
 		logger.With(errKey, err, "sfid", sfid, "key", key).ErrorContext(ctx, "failed to get committee member mapping for deletion")
-		return true // Retry on error.
+		return retryTransient(ctx, err) // Retry on error.
 	}
 
 	mappingValue := string(entry.Value)
@@ -436,7 +436,7 @@ func handleCommitteeMemberDelete(ctx context.Context, key string, sfid string, v
 		// block.
 		deletePendingMarker(ctx, markerV1ToV2, markerOpDelete, markerResourceCommitteeMember, memberUID)
 		logger.With(errKey, err, "committee_uid", committeeUID, "member_uid", memberUID, "sfid", sfid, "key", key).ErrorContext(ctx, "failed to delete committee member")
-		return true // Retry on error.
+		return retryTransient(ctx, err) // Retry on error.
 	}
 
 	// Tombstone mappings after successful deletion.
@@ -490,7 +490,7 @@ func handleCommitteeDelete(ctx context.Context, key string, sfid string, v1Princ
 			return false
 		}
 		logger.With(errKey, err, "sfid", sfid, "key", key).ErrorContext(ctx, "failed to get committee mapping for deletion")
-		return true // Retry on error.
+		return retryTransient(ctx, err) // Retry on error.
 	}
 
 	existingUID := string(entry.Value)
@@ -516,7 +516,7 @@ func handleCommitteeDelete(ctx context.Context, key string, sfid string, v1Princ
 		// handleProjectDelete for the equivalent block.
 		deletePendingMarker(ctx, markerV1ToV2, markerOpDelete, markerResourceCommittee, existingUID)
 		logger.With(errKey, err, "committee_uid", existingUID, "sfid", sfid, "key", key).ErrorContext(ctx, "failed to delete committee")
-		return true // Retry on error.
+		return retryTransient(ctx, err) // Retry on error.
 	}
 
 	// Tombstone mappings after successful deletion.
@@ -904,7 +904,7 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 	default:
 		logger.With(errKey, committeeLookupErr, "collaboration_sfid", collaborationNameV1, "member_sfid", sfid).
 			ErrorContext(ctx, "transient mapping-store failure resolving parent committee SFID; redelivering")
-		return true
+		return retryTransient(ctx, committeeLookupErr)
 	}
 
 	// Look up committee UID from collaboration_name__c mapping.
@@ -944,7 +944,7 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 	default:
 		logger.With(errKey, memErr, "sfid", sfid).
 			ErrorContext(ctx, "transient mapping-store failure resolving committee member SFID; redelivering to avoid duplicate v2 create")
-		return true
+		return retryTransient(ctx, memErr)
 	}
 
 	var memberUID string
@@ -1009,7 +1009,7 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 		if claimToken, claimErr = claimMemberCreate(ctx, committeeUID, email, sfid); claimErr != nil {
 			logger.With(errKey, claimErr, "sfid", sfid, "committee_uid", committeeUID).
 				ErrorContext(ctx, "failed to write committee member create claim; redelivering")
-			return true
+			return retryTransient(ctx, claimErr)
 		}
 
 		var response *committeeservice.CommitteeMemberFullWithReadonlyAttributes
