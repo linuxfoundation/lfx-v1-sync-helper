@@ -232,7 +232,9 @@ func parseTombstoneInput(raw []byte, prefix string) ([]tombstoneInputItem, error
 		if err := dec.Decode(&in); err != nil {
 			return nil, fmt.Errorf("--tombstone-input line %d: %w", lineNo, err)
 		}
-		if dec.More() {
+		// More reports another array/object element, not end-of-input, so a
+		// stray `]` or `}` would pass it; require EOF instead.
+		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 			return nil, fmt.Errorf("--tombstone-input line %d: trailing data", lineNo)
 		}
 		id := in.SFID

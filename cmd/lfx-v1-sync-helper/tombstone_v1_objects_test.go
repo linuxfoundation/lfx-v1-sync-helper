@@ -855,6 +855,9 @@ func TestTombstoneInputValidation(t *testing.T) {
 		"padded sfid":   `{"sfid":" ` + tombSFID1 + `","deleted_at":"` + tombDelAt + `"}`,
 		"not an id":     `{"sfid":"hello","deleted_at":"` + tombDelAt + `"}`,
 		"empty file":    "\n",
+		"trailing ]":    `{"sfid":"` + tombSFID1 + `","deleted_at":"` + tombDelAt + `"}]`,
+		"trailing }":    `{"sfid":"` + tombSFID1 + `","deleted_at":"` + tombDelAt + `"}}`,
+		"two objects":   `{"sfid":"` + tombSFID1 + `","deleted_at":"` + tombDelAt + `"} {"sfid":"` + tombSFID2 + `","deleted_at":"` + tombDelAt + `"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := prepareTombstoneV1Objects(tombstoneOptions{inputPath: write(content), prefix: tombstonePrefix, dryRun: true})
