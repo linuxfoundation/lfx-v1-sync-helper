@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -906,5 +908,76 @@ func TestLoadTombstoneConfig(t *testing.T) {
 	c := LoadTombstoneConfig()
 	if !c.UseMsgpack || !strings.Contains(c.DatabaseURL, "db.example") {
 		t.Fatalf("config = msgpack %t dsn set %t", c.UseMsgpack, c.DatabaseURL != "")
+	}
+}
+
+func TestTombstoneRechecksAfterPacing(t *testing.T) {
+	t.Run("lease taken during pacing stops before the write", func(t *testing.T) {
+		h := newTombHarness(t)
+		h.seedJSON(tombSFID1, nil)
+		h.deletedInV1(tombSFID1)
+		in, plan, _ := h.dryRun(tombInputLines(tombSFID1), true)
+		tombstoneAfterPaceHook = func(string) {
+			b, _ := json.Marshal(memberBackfillLock{Owner: "pod-1", HeartbeatAt: tombFixedNow})
+			h.store.data[memberBackfillLockKey] = MappingEntry{Value: b, Revision: 1}
+		}
+		t.Cleanup(func() { tombstoneAfterPaceHook = nil })
+		_, err := h.liveRun(in, plan, true, nil)
+		if !errors.Is(err, errTombstoneLockHeld) || h.kv.updateCalls != 0 {
+			t.Fatalf("err=%v updates=%d", err, h.kv.updateCalls)
+		}
+	})
+	t.Run("mapping written during pacing refuses the key", func(t *testing.T) {
+		h := newTombHarness(t)
+		h.seedJSON(tombSFID1, nil)
+		h.deletedInV1(tombSFID1)
+		in, plan, _ := h.dryRun(tombInputLines(tombSFID1), true)
+		tombstoneAfterPaceHook = func(id string) {
+			h.store.data[tombstoneMemberForwardPrefix+id] = MappingEntry{Value: []byte("c:m"), Revision: 1}
+		}
+		t.Cleanup(func() { tombstoneAfterPaceHook = nil })
+		res, err := h.liveRun(in, plan, true, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.counts[tombActionHasMapping] != 1 || res.counts[tombActionWritten] != 0 || !res.failed() || h.kv.updateCalls != 0 {
+			t.Fatalf("result = %v updates=%d", res.logFields(), h.kv.updateCalls)
+		}
+	})
+}
+
+func TestTombstoneAbsDurationSaturates(t *testing.T) {
+	if got := absDuration(time.Duration(math.MinInt64)); got != time.Duration(math.MaxInt64) {
+		t.Fatalf("absDuration(min) = %v", got)
+	}
+	// A deleted_at centuries away from the audit DELETE must not pass the
+	// tolerance check through overflow.
+	audit := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	typo := time.Date(2626, 1, 1, 0, 0, 0, 0, time.UTC)
+	if absDuration(audit.Sub(typo)) <= tombstoneAuditTolerance {
+		t.Fatal("distant timestamp passed the audit tolerance")
+	}
+}
+
+func TestTombstoneNormalizeKeepsUint64(t *testing.T) {
+	const big = "9223372036854775809"
+	got := normalizeJSONNumbers(json.Number(big))
+	u, ok := got.(uint64)
+	if !ok || strconv.FormatUint(u, 10) != big {
+		t.Fatalf("normalized = %T %v", got, got)
+	}
+	data := map[string]any{"n": json.Number(big)}
+	b, _, err := encodeTombstoneValue(data, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dm, _, err := decodeTombstoneValue(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hj, _ := canonicalTombstoneHash(data)
+	hm, _ := canonicalTombstoneHash(dm)
+	if hj != hm || fmt.Sprint(dm["n"]) != big {
+		t.Fatalf("msgpack round trip = %v, hashes equal %t", dm["n"], hj == hm)
 	}
 }

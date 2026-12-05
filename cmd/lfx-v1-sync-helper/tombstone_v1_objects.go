@@ -31,7 +31,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -112,6 +114,9 @@ var (
 	tombstoneV1SnapshotFn  = dbReadTombstoneV1State
 	tombstoneV1IsPrimaryFn = dbV1IsPrimary
 	tombstoneNow           = func() time.Time { return time.Now() }
+	// tombstoneAfterPaceHook runs after the rate-limit wait, before the
+	// final lease and mapping checks.
+	tombstoneAfterPaceHook func(sfid string)
 )
 
 // tombstoneOptions are the parsed flags.
@@ -675,7 +680,7 @@ func canonicalTombstoneHash(data map[string]any) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// normalizeJSONNumbers replaces json.Number with int64 or float64, so a value
+// normalizeJSONNumbers replaces json.Number with int64, uint64 or float64, so a value
 // decoded from JSON hashes like the same value decoded from MessagePack and
 // is not encoded as a MessagePack string.
 func normalizeJSONNumbers(v any) any {
@@ -683,6 +688,11 @@ func normalizeJSONNumbers(v any) any {
 	case json.Number:
 		if i, err := t.Int64(); err == nil {
 			return i
+		}
+		// Integers above MaxInt64 that fit in uint64 would lose precision
+		// as float64.
+		if u, err := strconv.ParseUint(t.String(), 10, 64); err == nil {
+			return u
 		}
 		if f, err := t.Float64(); err == nil {
 			return f
@@ -804,27 +814,8 @@ func tombstoneOne(ctx context.Context, run *tombstoneRun, item tombstoneInputIte
 
 	// Any forward mapping, live or tombstoned, refuses the key: a marker on
 	// a live mapping deletes the v2 member.
-	out.mapping = "absent"
-	for _, mk := range tombstoneMappingKeys(item.sfid) {
-		m, err := reader.Get(ctx, mk)
-		if errors.Is(err, ErrKeyNotFound) {
-			continue
-		}
-		if err != nil {
-			if ctx.Err() != nil {
-				return out, ctx.Err()
-			}
-			out.mapping = "error"
-			out.action, out.err = tombActionMappingCheckError, err
-			return out, nil
-		}
-		if isTombstonedMapping(m.Value) {
-			out.mapping = "tombstoned"
-		} else {
-			out.mapping = "live"
-		}
-		out.action = tombActionHasMapping
-		return out, nil
+	if stop, err := checkTombstoneMapping(ctx, reader, item.sfid, &out); stop || err != nil {
+		return out, err
 	}
 
 	state, err := tombstoneV1SnapshotFn(ctx, item.sfid)
@@ -875,12 +866,6 @@ func tombstoneOne(ctx context.Context, run *tombstoneRun, item tombstoneInputIte
 		return out, nil
 	}
 
-	// A member backfill started since the run began would be re-emitting
-	// these keys.
-	if err := checkMemberBackfillLockFree(ctx, reader); err != nil {
-		return out, err
-	}
-
 	data["_sdc_extracted_at"] = item.deletedAtValue
 	data["_sdc_received_at"] = tombstoneNow().UTC().Format(time.RFC3339)
 	data["_sdc_deleted_at"] = item.deletedAtValue
@@ -894,6 +879,21 @@ func tombstoneOne(ctx context.Context, run *tombstoneRun, item tombstoneInputIte
 		return out, nil
 	}
 	if err := limiter.Wait(ctx); err != nil {
+		return out, err
+	}
+	if tombstoneAfterPaceHook != nil {
+		tombstoneAfterPaceHook(item.sfid)
+	}
+	// Both checks run after pacing, immediately before the write: a member
+	// backfill started since the run began would be re-emitting these keys,
+	// and a live member create could have written a forward mapping while
+	// this key waited. This narrows, but cannot close, the window against a
+	// create already in flight: its mapping write does not change this key's
+	// revision.
+	if err := checkMemberBackfillLockFree(ctx, reader); err != nil {
+		return out, err
+	}
+	if stop, err := checkTombstoneMapping(ctx, reader, item.sfid, &out); stop || err != nil {
 		return out, err
 	}
 	// Revision-checked Update only: never Put, never Create.
@@ -913,11 +913,48 @@ func tombstoneOne(ctx context.Context, run *tombstoneRun, item tombstoneInputIte
 	return out, nil
 }
 
+// absDuration returns |d|. time.Duration's minimum has no positive
+// counterpart (and Time.Sub saturates to it), so it saturates to the maximum
+// instead of overflowing back to a negative value that would pass the audit
+// tolerance check.
 func absDuration(d time.Duration) time.Duration {
+	if d == math.MinInt64 {
+		return math.MaxInt64
+	}
 	if d < 0 {
 		return -d
 	}
 	return d
+}
+
+// checkTombstoneMapping looks up every forward mapping key for id and sets
+// out.mapping. It returns stop=true with out.action set when the key must be
+// refused (any mapping, live or tombstoned, or a lookup error), and a non-nil
+// error only when the run's context ended.
+func checkTombstoneMapping(ctx context.Context, reader mappingReader, id string, out *tombstoneOutcome) (bool, error) {
+	out.mapping = "absent"
+	for _, mk := range tombstoneMappingKeys(id) {
+		m, err := reader.Get(ctx, mk)
+		if errors.Is(err, ErrKeyNotFound) {
+			continue
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return true, ctx.Err()
+			}
+			out.mapping = "error"
+			out.action, out.err = tombActionMappingCheckError, err
+			return true, nil
+		}
+		if isTombstonedMapping(m.Value) {
+			out.mapping = "tombstoned"
+		} else {
+			out.mapping = "live"
+		}
+		out.action = tombActionHasMapping
+		return true, nil
+	}
+	return false, nil
 }
 
 // runTombstoneV1ObjectsJob runs the one-shot after main has connected NATS and
