@@ -90,7 +90,10 @@ func dynamodbIngestHandler(msg jetstream.Msg) {
 // v1-objects KV bucket. If the existing entry has a modified_at field, it is used to
 // skip writes where the stored data is already newer (e.g. from a concurrent batch
 // load). If no timestamp is available the write always proceeds.
-// Returns true only on a KV revision mismatch that warrants a retry.
+// Returns true to retry (a KV revision mismatch or a KV read/write failure; the
+// message is dead-lettered once its retries are exhausted). A permanent failure
+// is flagged with flagPermanentFailure and returns false; false alone means
+// success or an expected skip.
 func handleDynamoDBUpsert(ctx context.Context, event *DynamoDBStreamEvent) bool {
 	if len(event.NewImage) == 0 {
 		logger.With("table", event.TableName, "event_name", event.EventName).
@@ -110,7 +113,7 @@ func handleDynamoDBUpsert(ctx context.Context, event *DynamoDBStreamEvent) bool 
 	existing, err := v1KV.Get(ctx, key)
 	if err != nil && err != jetstream.ErrKeyNotFound {
 		logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to get existing KV entry")
-		return false
+		return retryTransient(ctx, err)
 	}
 
 	var lastRevision uint64
@@ -123,6 +126,7 @@ func handleDynamoDBUpsert(ctx context.Context, event *DynamoDBStreamEvent) bool 
 			if msgpackErr := msgpack.Unmarshal(existing.Value(), &existingData); msgpackErr != nil {
 				logger.With(errKey, unmarshalErr, "msgpack_error", msgpackErr, "key", key).
 					ErrorContext(ctx, "failed to unmarshal existing KV entry")
+				flagPermanentFailure(ctx, "undecodable_stored_value", unmarshalErr)
 				return false
 			}
 		}
@@ -141,6 +145,7 @@ func handleDynamoDBUpsert(ctx context.Context, event *DynamoDBStreamEvent) bool 
 	}
 	if err != nil {
 		logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to marshal DynamoDB event data")
+		flagPermanentFailure(ctx, "encode_failed", err)
 		return false
 	}
 
@@ -148,10 +153,10 @@ func handleDynamoDBUpsert(ctx context.Context, event *DynamoDBStreamEvent) bool 
 		if _, err := v1KV.Create(ctx, key, dataBytes); err != nil {
 			if isRevisionMismatchError(err) {
 				logger.With(errKey, err, "key", key).WarnContext(ctx, "KV create conflict, will retry")
-				return true
+				return retryTransient(ctx, err)
 			}
 			logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to create KV entry from DynamoDB event")
-			return false
+			return retryTransient(ctx, err)
 		}
 		logger.With("key", key, "event_name", event.EventName, "encoding", getEncodingFormat()).
 			InfoContext(ctx, "created KV entry from DynamoDB event")
@@ -160,11 +165,11 @@ func handleDynamoDBUpsert(ctx context.Context, event *DynamoDBStreamEvent) bool 
 			if isRevisionMismatchError(err) {
 				logger.With(errKey, err, "key", key, "revision", lastRevision).
 					WarnContext(ctx, "KV revision mismatch, will retry")
-				return true
+				return retryTransient(ctx, err)
 			}
 			logger.With(errKey, err, "key", key, "revision", lastRevision).
 				ErrorContext(ctx, "failed to update KV entry from DynamoDB event")
-			return false
+			return retryTransient(ctx, err)
 		}
 		logger.With("key", key, "event_name", event.EventName, "revision", lastRevision, "encoding", getEncodingFormat()).
 			InfoContext(ctx, "updated KV entry from DynamoDB event")
@@ -181,7 +186,10 @@ func handleDynamoDBUpsert(ctx context.Context, event *DynamoDBStreamEvent) bool 
 // When the event has no OldImage (the dynamodb-stream-consumer drops it when the event
 // is too large for one NATS message), the currently stored entry is marked deleted
 // instead, so the deletion still reaches v2.
-// Returns true only on an error that warrants a retry.
+// Returns true to retry (a KV revision mismatch or a KV read/write failure; the
+// message is dead-lettered once its retries are exhausted). A permanent failure
+// is flagged with flagPermanentFailure and returns false; false alone means
+// success or an expected skip.
 func handleDynamoDBRemove(ctx context.Context, event *DynamoDBStreamEvent) bool {
 	key := dynamodbKVKey(event.TableName, event.Keys)
 	// Reject a key the sender sized or shaped before any KV operation
@@ -198,7 +206,7 @@ func handleDynamoDBRemove(ctx context.Context, event *DynamoDBStreamEvent) bool 
 		// Retry: without this read the deletion cannot be applied, and a REMOVE
 		// whose old image was omitted depends on it entirely.
 		logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to get existing KV entry for delete, will retry")
-		return true
+		return retryTransient(ctx, err)
 	}
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		existing = nil
@@ -215,6 +223,7 @@ func handleDynamoDBRemove(ctx context.Context, event *DynamoDBStreamEvent) bool 
 			if msgpackErr := msgpack.Unmarshal(existing.Value(), &image); msgpackErr != nil {
 				logger.With(errKey, unmarshalErr, "msgpack_error", msgpackErr, "key", key).
 					ErrorContext(ctx, "failed to unmarshal existing KV entry for delete")
+				flagPermanentFailure(ctx, "undecodable_stored_value", unmarshalErr)
 				return false
 			}
 		}
@@ -243,6 +252,7 @@ func handleDynamoDBRemove(ctx context.Context, event *DynamoDBStreamEvent) bool 
 	}
 	if err != nil {
 		logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to marshal DynamoDB deletion marker data")
+		flagPermanentFailure(ctx, "encode_failed", err)
 		return false
 	}
 
@@ -251,10 +261,10 @@ func handleDynamoDBRemove(ctx context.Context, event *DynamoDBStreamEvent) bool 
 		if _, err := v1KV.Create(ctx, key, dataBytes); err != nil {
 			if isRevisionMismatchError(err) {
 				logger.With(errKey, err, "key", key).WarnContext(ctx, "KV create conflict on delete, will retry")
-				return true
+				return retryTransient(ctx, err)
 			}
 			logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to create KV entry with deletion marker from DynamoDB event")
-			return false
+			return retryTransient(ctx, err)
 		}
 		logger.With("key", key, "encoding", getEncodingFormat()).InfoContext(ctx, "created KV entry with deletion marker from DynamoDB REMOVE event")
 	} else {
@@ -262,10 +272,10 @@ func handleDynamoDBRemove(ctx context.Context, event *DynamoDBStreamEvent) bool 
 		if _, err := v1KV.Update(ctx, key, dataBytes, existing.Revision()); err != nil {
 			if isRevisionMismatchError(err) {
 				logger.With(errKey, err, "key", key, "revision", existing.Revision()).WarnContext(ctx, "KV revision mismatch on delete, will retry")
-				return true
+				return retryTransient(ctx, err)
 			}
 			logger.With(errKey, err, "key", key, "revision", existing.Revision()).ErrorContext(ctx, "failed to update KV entry with deletion marker from DynamoDB event")
-			return false
+			return retryTransient(ctx, err)
 		}
 		logger.With("key", key, "revision", existing.Revision(), "encoding", getEncodingFormat()).InfoContext(ctx, "updated KV entry with deletion marker from DynamoDB REMOVE event")
 	}

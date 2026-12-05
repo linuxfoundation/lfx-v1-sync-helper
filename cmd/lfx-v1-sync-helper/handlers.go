@@ -138,7 +138,7 @@ func handleKVPut(ctx context.Context, entry jetstream.KeyValueEntry) bool {
 		}
 		if err := syncCommitteeReviewFromV1(ctx, v1Data); err != nil {
 			logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to sync v1 committee attestation")
-			return true
+			return retryTransient(ctx, err)
 		}
 		return false
 	case "platform-community__c":
@@ -261,7 +261,7 @@ func handleResourceDelete(ctx context.Context, key string, v1Data map[string]any
 		}
 		if err := syncCommitteeReviewDeletedFromV1(ctx, v1Data); err != nil {
 			logger.With(errKey, err, "key", key).ErrorContext(ctx, "failed to refresh committee review after v1 attestation delete")
-			return true
+			return retryTransient(ctx, err)
 		}
 		return false
 	case "platform-community__c":

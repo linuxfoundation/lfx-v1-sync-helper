@@ -17,10 +17,12 @@ import (
 )
 
 type replayTestEnv struct {
-	js      jetstream.JetStream
-	dlq     jetstream.Stream
-	wal     jetstream.Stream
-	objects jetstream.KeyValue
+	js         jetstream.JetStream
+	dlq        jetstream.Stream
+	wal        jetstream.Stream
+	dynamodb   jetstream.Stream
+	committees jetstream.Stream
+	objects    jetstream.KeyValue
 }
 
 func newReplayTestEnv(t *testing.T) *replayTestEnv {
@@ -38,11 +40,19 @@ func newReplayTestEnv(t *testing.T) *replayTestEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dynamodb, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "dynamodb_streams", Subjects: []string{"dynamodb_streams.>"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	committees, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "committee_events", Subjects: []string{"lfx.committee.>"}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	objects, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: "v1-objects", History: 5})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &replayTestEnv{js: js, dlq: dlq, wal: wal, objects: objects}
+	return &replayTestEnv{js: js, dlq: dlq, wal: wal, dynamodb: dynamodb, committees: committees, objects: objects}
 }
 
 // deadLetter writes a record the way finishMsg would.
@@ -109,13 +119,19 @@ func TestReplayDeadLetters(t *testing.T) {
 	})
 	failure, _ := json.Marshal(deadletter.PublishFailure{TableName: "itx-poll", Reason: "unpublishable_record"})
 	pubSeq := env.deadLetter(t, deadletter.SourceDynamoDBPublish, "", failure, nil)
+	// Records a whole-stream run holds back: deletes and committee events.
+	walDelSeq := env.deadLetter(t, deadletter.SourceWAL, "wal_listener.del", []byte(`{"action":"DELETE","schema":"s","table":"t"}`), nil)
+	dynRemoveSeq := env.deadLetter(t, deadletter.SourceDynamoDB, "dynamodb_streams.t", []byte(`{"event_name":"REMOVE","table_name":"t","keys":{"pk":"a"}}`), nil)
+	dynInsertSeq := env.deadLetter(t, deadletter.SourceDynamoDB, "dynamodb_streams.t", []byte(`{"event_name":"INSERT","table_name":"t","keys":{"pk":"b"}}`), nil)
+	committeeSeq := env.deadLetter(t, deadletter.SourceCommitteeEvents, "lfx.committee.updated", []byte(`{"action":"updated"}`), nil)
+	const total, held = 11, 5 // held: omitted x2, WAL delete, DynamoDB REMOVE, committee event
 
-	// A dry run changes nothing.
+	// A dry run changes nothing and reports the held records.
 	res, err := replayDeadLetters(ctx, env.js, env.objects, replayDeadLettersOptions{dryRun: true, emitRate: 1000})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.selected != 7 || res.replayed != 0 || res.notReplayable != 1 || env.dlqCount(t) != 7 {
+	if res.selected != total || res.replayed != 0 || res.notReplayable != 1 || res.needsReview != held || env.dlqCount(t) != total {
 		t.Fatalf("dry run = %+v, dlq=%d", res, env.dlqCount(t))
 	}
 	if entry, _ := env.objects.Get(ctx, liveKey); entry.Revision() != rev {
@@ -124,16 +140,47 @@ func TestReplayDeadLetters(t *testing.T) {
 
 	// --dlq-source narrows the selection.
 	res, err = replayDeadLetters(ctx, env.js, env.objects, replayDeadLettersOptions{dryRun: true, emitRate: 1000, source: deadletter.SourceWAL})
-	if err != nil || res.selected != 3 {
+	if err != nil || res.selected != 4 || res.scanned != 4 {
 		t.Fatalf("wal-only dry run = %+v, err=%v", res, err)
+	}
+
+	// --limit bounds the records handled.
+	res, err = replayDeadLetters(ctx, env.js, env.objects, replayDeadLettersOptions{dryRun: true, emitRate: 1000, limit: 2})
+	if err != nil || res.selected != total || res.skippedLimit != total-2 {
+		t.Fatalf("limited dry run = %+v, err=%v", res, err)
 	}
 
 	res, err = replayDeadLetters(ctx, env.js, env.objects, replayDeadLettersOptions{emitRate: 1000})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.replayed != 3 || res.superseded != 1 || res.notReplayable != 2 || res.missingSource != 1 || res.errors != 0 {
+	if res.replayed != 3 || res.superseded != 1 || res.notReplayable != 2 || res.missingSource != 0 || res.needsReview != held || res.errors != 0 {
 		t.Fatalf("live run = %+v", res)
+	}
+	// A second whole-stream run visits only the records that are left.
+	res, err = replayDeadLetters(ctx, env.js, env.objects, replayDeadLettersOptions{dryRun: true, emitRate: 1000})
+	if err != nil || res.scanned != total-3 || res.needsReview != held {
+		t.Fatalf("second dry run = %+v, err=%v", res, err)
+	}
+
+	// Held records are replayed only when listed with --dlq-seq.
+	res, err = replayDeadLetters(ctx, env.js, env.objects, replayDeadLettersOptions{emitRate: 1000,
+		seqs: []uint64{omittedSeq, omittedOKSeq, walDelSeq, committeeSeq}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.replayed != 3 || res.missingSource != 1 || res.needsReview != 0 || res.errors != 0 {
+		t.Fatalf("explicit run = %+v", res)
+	}
+	if _, err := env.committees.GetLastMsgForSubject(ctx, "lfx.committee.updated"); err != nil {
+		t.Fatalf("committee event not republished: %v", err)
+	}
+	if _, err := env.wal.GetLastMsgForSubject(ctx, "wal_listener.del"); err != nil {
+		t.Fatalf("WAL delete not republished: %v", err)
+	}
+	last, err := env.dynamodb.GetLastMsgForSubject(ctx, "dynamodb_streams.t")
+	if err != nil || string(last.Data) != `{"event_name":"INSERT","table_name":"t","keys":{"pk":"b"}}` {
+		t.Fatalf("dynamodb republish = %v, %v; want only the INSERT", last, err)
 	}
 
 	// kv: the current value is re-put, not the stale payload.
@@ -145,7 +192,7 @@ func TestReplayDeadLetters(t *testing.T) {
 		t.Fatalf("kv replay wrote revision %d value %s", entry.Revision(), entry.Value())
 	}
 	// wal: the stored payload, then the source payload, are republished.
-	last, err := env.wal.GetLastMsgForSubject(ctx, "wal_listener.example")
+	last, err = env.wal.GetLastMsgForSubject(ctx, "wal_listener.example")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +208,10 @@ func TestReplayDeadLetters(t *testing.T) {
 	}
 
 	// Replayed records are deleted; the rest stay for review.
-	for seq, wantKept := range map[uint64]bool{kvSeq: false, walSeq: false, omittedOKSeq: false, goneSeq: true, delSeq: true, omittedSeq: true, pubSeq: true} {
+	for seq, wantKept := range map[uint64]bool{
+		kvSeq: false, walSeq: false, omittedOKSeq: false, walDelSeq: false, dynInsertSeq: false, committeeSeq: false,
+		goneSeq: true, delSeq: true, omittedSeq: true, pubSeq: true, dynRemoveSeq: true,
+	} {
 		_, err := env.dlq.GetMsg(ctx, seq)
 		if kept := err == nil; kept != wantKept {
 			t.Errorf("dlq seq %d kept = %v (err %v), want %v", seq, kept, err, wantKept)
@@ -219,7 +269,7 @@ func TestParseDeadLetterFlags(t *testing.T) {
 	if err != nil || len(seqs) != 2 || seqs[0] != 3 || seqs[1] != 7 {
 		t.Fatalf("seqs = %v, err = %v", seqs, err)
 	}
-	for _, bad := range []string{"x", "0", "-1"} {
+	for _, bad := range []string{"x", "0", "-1", ", ,", ",", " "} {
 		if _, err := parseDeadLetterSeqs(bad); err == nil {
 			t.Errorf("parseDeadLetterSeqs(%q) must fail", bad)
 		}

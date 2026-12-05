@@ -247,10 +247,14 @@ func buildDeadLetterMsg(msg jetstream.Msg, md *jetstream.MsgMetadata, source dea
 
 // deadLetterFlag lets a handler deep inside the KV, WAL or DynamoDB paths mark
 // the current message as permanently failed without changing its bool "retry"
-// return value. The message-level handler reads it in finishMsg's caller.
+// return value, and record why it asked for a retry. The message-level handler
+// reads it in finishMsg's caller.
 type deadLetterFlag struct {
 	reason string
 	cause  error
+	// transientCause is the error behind the latest retry request. It becomes
+	// the dead-letter record's error when the retries are exhausted.
+	transientCause error
 }
 
 type deadLetterFlagKey struct{}
@@ -274,11 +278,30 @@ func flagPermanentFailure(ctx context.Context, reason string, cause error) {
 	flag.cause = cause
 }
 
+// noteTransientFailure records cause as the reason the message handled by ctx
+// asks for a retry, so an exhausted dead letter carries it (Lfx-Dlq-Error). The
+// latest cause wins. It is a no-op on a context without a flag.
+func noteTransientFailure(ctx context.Context, cause error) {
+	if flag, ok := ctx.Value(deadLetterFlagKey{}).(*deadLetterFlag); ok && cause != nil {
+		flag.transientCause = cause
+	}
+}
+
+// retryTransient records cause (see noteTransientFailure) and returns true, the
+// bool handlers' "retry" value.
+func retryTransient(ctx context.Context, cause error) bool {
+	noteTransientFailure(ctx, cause)
+	return true
+}
+
 // outcome turns a handler's retry decision and the flag into a msgOutcome. A
 // retry takes precedence: if it exhausts, the message is dead-lettered anyway.
 func (f *deadLetterFlag) outcome(shouldRetry bool) msgOutcome {
 	switch {
 	case shouldRetry:
+		if f != nil {
+			return retryOutcome(f.transientCause)
+		}
 		return retryOutcome(nil)
 	case f != nil && f.reason != "":
 		return permanentOutcome(f.reason, f.cause)
@@ -291,7 +314,7 @@ func (f *deadLetterFlag) outcome(shouldRetry bool) msgOutcome {
 // error, and otherwise flags err as a permanent failure and returns false.
 func retryOrFlagPermanent(ctx context.Context, reason string, err error) bool {
 	if isTransientStoreErr(err) {
-		return true
+		return retryTransient(ctx, err)
 	}
 	flagPermanentFailure(ctx, reason, err)
 	return false

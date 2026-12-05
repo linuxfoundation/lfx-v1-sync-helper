@@ -1,7 +1,8 @@
 # Dead-letter handling runbook
 
 Applies to lfx-v1-sync-helper and the dynamodb-stream-consumer. Introduced in
-[lfx-self-serve-ops#2019](https://github.com/linuxfoundation/lfx-self-serve-ops/issues/2019).
+[lfx-self-serve-ops#2019](https://github.com/linuxfoundation/lfx-self-serve-ops/issues/2019)
+(private repository).
 
 A message that a JetStream consumer cannot process is written to the
 `dlq_v1_sync_helper` stream and then terminated. Before this change, such a
@@ -30,17 +31,22 @@ Each message ends in exactly one of these outcomes (see `finishMsg`):
 | Outcome | Action | Examples |
 |---|---|---|
 | Success or expected skip | ACK | Processed; echo of this service's own write; v2-authored record; unknown object type; empty PUT |
-| Transient failure, deliveries left | NAK with delay | Mapping-store outage; v1 or v2 API error marked retryable; KV revision race |
+| Transient failure, deliveries left | NAK with delay | Mapping-store outage; v1 or v2 API error marked retryable; KV revision race; `v1-objects` KV read or write failure (WAL, DynamoDB) |
 | Transient failure on the last delivery | Dead-letter (`exhausted`), then Term | The same failure, three times |
-| Permanent failure | Dead-letter (`permanent`), then Term | Undecodable payload; invalid event; invalid KV key (#1933); invalid reference id; committee create rejected for manual reconciliation; project create or update that failed for a non-transient reason |
+| Permanent failure | Dead-letter (`permanent`), then Term | Undecodable payload or invalid event (all four consumers, including a committee-events body that cannot be decoded); invalid KV key (#1933), including a committee-events id that is not a UUID; invalid reference id; a stored `v1-objects` value that cannot be decoded or a value that cannot be encoded (WAL, DynamoDB); committee create rejected for manual reconciliation; project create or update that failed for a non-transient reason |
 | Unpublishable DynamoDB stream record | Dead-letter (`dynamodb_publish`) before the checkpoint advances | Record larger than the NATS max payload even after dropping images (#1936); record without a sequence number |
 
 To dead-letter a new kind of permanent failure:
 
 - In a committee-events processor, return an error that the handler maps to
-  `permanentOutcome`.
+  `permanentOutcome` (for example one wrapping `errInvalidIndexingEvent` or
+  `ErrInvalidKey`).
 - In the KV, WAL or DynamoDB paths, call `flagPermanentFailure(ctx, "<reason>", err)`
   before returning `false`.
+
+A retry in the KV, WAL or DynamoDB paths should return `retryTransient(ctx, err)`
+rather than a bare `true`, so an `exhausted` record carries the error in
+`Lfx-Dlq-Error`. A bare `false` means success or an expected skip.
 
 Reasons are short snake_case codes. They must not contain identifiers or PII.
 
@@ -99,7 +105,7 @@ those streams.
 
 The monitors are defined in
 [`lfx-monitoring-terraform`](https://github.com/linuxfoundation/lfx-monitoring-terraform)
-(`nats-dlq.tf`), one per environment. The NATS exporter sends the
+(`nats-dlq.tf`, private repository), one per environment. The NATS exporter sends the
 JetStream stream metrics, tagged with `stream_name` and `env`. Production
 alerts notify `@webhook-LFX-V2-incidentio`.
 
@@ -164,8 +170,11 @@ point to bad source data.
 
    ```yaml
    args: ["--replay-dead-letters", "--dlq-seq", "12,13,40", "--dry-run"]
-   # or: ["--replay-dead-letters", "--dlq-source", "committee_events", "--dry-run"]
+   # or: ["--replay-dead-letters", "--dlq-source", "wal", "--dry-run"]
    ```
+
+   A `--dlq-seq` value that names no sequence (for example `", ,"`) is
+   rejected, so a mistyped list cannot widen a run to the whole stream.
 
 3. **Run the replay live** by removing `--dry-run`. Pacing follows `--emit-rate`
    (default 2/s) and `--limit` caps the records processed. The replay depends
@@ -174,9 +183,22 @@ point to bad source data.
    | Source | What replay does | When it is kept for manual review instead |
    |---|---|---|
    | `kv` | Re-PUTs the key's **current** `v1-objects` value with a revision-checked Update, so the consumer processes the latest data, not the stale payload | The key is now missing or deleted (`superseded`); or the record was a DEL/PURGE, which is not replayed because a blind re-delete could remove a newer value |
-   | `wal`, `dynamodb` | Republishes the stored payload (or the source message, if the payload was omitted) to the original subject | Payload omitted and the source message has aged out (`missing_source`) |
-   | `committee_events` | Same as `wal`. **Also reaches every other consumer of that subject**, so check those consumers handle the replay idempotently | Same as `wal` |
+   | `wal`, `dynamodb` | Republishes the stored payload (or the source message, if the payload was omitted) to the original subject | Payload omitted and the source message has aged out (`missing_source`). **Without `--dlq-seq`:** every delete (WAL `DELETE`, DynamoDB `REMOVE`), and every record whose payload was omitted or cannot be decoded (`needs_review`) |
+   | `committee_events` | Same as `wal`. **Also reaches every other consumer of that subject**, so check those consumers handle the replay idempotently | Same as `wal`. **Without `--dlq-seq`:** every record (`needs_review`) |
    | `dynamodb_publish` | Never replayed | Always. Re-sync the item from DynamoDB: correct the oversized item at the source, or run the Meltano DynamoDB backfill for the table |
+
+   **Held-back records (`needs_review`).** A run without `--dlq-seq` does not
+   replay records that could overwrite newer state, because the live handlers
+   apply them without comparing their age: a committee event's v1 PATCH is
+   built from the event snapshot (an old rename would revert a newer one), and
+   a WAL delete or DynamoDB `REMOVE` would mark a recreated item deleted. Each
+   is logged (`dead-letter record held back from a whole-stream replay`, with
+   `hold_reason` `committee_event`, `delete`, `payload_omitted` or
+   `undecodable_payload`), counted in `needs_review`, and kept in the stream.
+   For each one, check the current state in v1 and v2 (and DynamoDB). If the
+   record is still the latest change, replay it by listing it:
+   `["--replay-dead-letters", "--dlq-seq", "<seq>"]`. If it is superseded,
+   purge it (step 4).
 
    Each replayed record is deleted from the stream. If an earlier run
    republished a record but could not delete it, the source stream

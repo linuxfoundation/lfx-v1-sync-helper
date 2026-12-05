@@ -649,3 +649,37 @@ func TestHandleRecordCancelledDuringBackoff(t *testing.T) {
 		t.Errorf("checkpoint was written: err = %v", err)
 	}
 }
+
+func TestDeadLetterMsgIDIncludesShard(t *testing.T) {
+	c := &TableConsumer{config: &Config{DLQSubject: deadletter.Subject(deadletter.SourceDynamoDBPublish)}}
+	ids := map[string]bool{}
+	for _, shard := range []string{"shardId-0001", "shardId-0002"} {
+		msg, err := c.deadLetterMsg(deadletter.PublishFailure{TableName: "t", ShardID: shard, SequenceNumber: "100", Reason: "unpublishable_record"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := msg.Header.Get(nats.MsgIdHdr)
+		if want := "dynamodb_publish:t:" + shard + ":100"; id != want {
+			t.Fatalf("Nats-Msg-Id = %q, want %q", id, want)
+		}
+		ids[id] = true
+	}
+	if len(ids) != 2 {
+		t.Fatalf("same sequence number in two shards produced %d distinct ids, want 2", len(ids))
+	}
+
+	msg, err := c.deadLetterMsg(deadletter.PublishFailure{TableName: "t", ShardID: "s", EventID: "e1", Reason: "missing_sequence_number"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id := msg.Header.Get(nats.MsgIdHdr); id != "dynamodb_publish:t:event:e1" {
+		t.Fatalf("Nats-Msg-Id without sequence = %q", id)
+	}
+	msg, err = c.deadLetterMsg(deadletter.PublishFailure{TableName: "t", Reason: "missing_sequence_number"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id := msg.Header.Get(nats.MsgIdHdr); id != "" {
+		t.Fatalf("Nats-Msg-Id without sequence or event id = %q, want none", id)
+	}
+}
