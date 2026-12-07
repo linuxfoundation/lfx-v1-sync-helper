@@ -788,16 +788,16 @@ func TestReconcileProjectStaff(t *testing.T) {
 	})
 
 	t.Run("mapping reader follows the store mode without DDL", func(t *testing.T) {
-		origOpen, origCheck := projectStaffOpenPGPool, projectStaffCheckPGTable
-		t.Cleanup(func() { projectStaffOpenPGPool, projectStaffCheckPGTable = origOpen, origCheck })
+		origOpen, origCheck := readOnlyMappingOpenPGPool, readOnlyMappingCheckPGTable
+		t.Cleanup(func() { readOnlyMappingOpenPGPool, readOnlyMappingCheckPGTable = origOpen, origCheck })
 		var opened, checked int
 		tableErr := error(nil)
-		projectStaffOpenPGPool = func(context.Context, *Config) (*pgxpool.Pool, error) { opened++; return nil, nil }
-		projectStaffCheckPGTable = func(context.Context, *pgxpool.Pool) error { checked++; return tableErr }
+		readOnlyMappingOpenPGPool = func(context.Context, *Config) (*pgxpool.Pool, error) { opened++; return nil, nil }
+		readOnlyMappingCheckPGTable = func(context.Context, *pgxpool.Pool) error { checked++; return tableErr }
 
 		kv := newFakeKV()
 		for _, mode := range []V1MappingsStoreMode{V1MappingsStoreModeKV, V1MappingsStoreModeDual} {
-			reader, closeFn, err := openProjectStaffMappingReader(t.Context(), &Config{V1MappingsStoreMode: mode}, kv)
+			reader, closeFn, err := openReadOnlyMappingReader(t.Context(), &Config{V1MappingsStoreMode: mode}, kv)
 			if err != nil {
 				t.Fatalf("%s: %v", mode, err)
 			}
@@ -810,7 +810,7 @@ func TestReconcileProjectStaff(t *testing.T) {
 			t.Fatalf("kv/dual opened Postgres %d times, want 0", opened)
 		}
 
-		reader, closeFn, err := openProjectStaffMappingReader(t.Context(), &Config{V1MappingsStoreMode: V1MappingsStoreModePostgres}, kv)
+		reader, closeFn, err := openReadOnlyMappingReader(t.Context(), &Config{V1MappingsStoreMode: V1MappingsStoreModePostgres}, kv)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -820,10 +820,10 @@ func TestReconcileProjectStaff(t *testing.T) {
 		}
 
 		tableErr = errors.New("v1-mappings table v1_mappings does not exist")
-		if _, _, err := openProjectStaffMappingReader(t.Context(), &Config{V1MappingsStoreMode: V1MappingsStoreModePostgres}, kv); err == nil {
+		if _, _, err := openReadOnlyMappingReader(t.Context(), &Config{V1MappingsStoreMode: V1MappingsStoreModePostgres}, kv); err == nil {
 			t.Error("a missing table must fail instead of being created")
 		}
-		if _, _, err := openProjectStaffMappingReader(t.Context(), &Config{V1MappingsStoreMode: "bogus"}, kv); err == nil {
+		if _, _, err := openReadOnlyMappingReader(t.Context(), &Config{V1MappingsStoreMode: "bogus"}, kv); err == nil {
 			t.Error("an invalid mode must fail")
 		}
 		if len(kv.data) != 0 {
