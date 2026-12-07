@@ -616,8 +616,15 @@ func main() {
 			}
 			exitOneShot(0)
 		}
+		// --committee reads only those committees' rows (member record
+		// SFIDs from the v1 database, then direct v1-objects Gets); without
+		// it the whole platform-community__c keyspace is scanned.
+		memberSource := memberSourceScan
+		if len(opts.committees) > 0 {
+			memberSource = memberSourceV1DB
+		}
 		logger.With(
-			"dry_run", *dryRun, "relax_committee_settings", *relaxCommitteeSettings, "committees", opts.committees,
+			"dry_run", *dryRun, "relax_committee_settings", *relaxCommitteeSettings, "committees", opts.committees, "member_source", memberSource,
 			"exclude_projects", opts.excludeProjects, "limit", memberLimit, "emit_rate", *emitRate, "settle_timeout", *settleTimeout,
 			"v1_mappings_store_mode", cfg.V1MappingsStoreMode,
 		).Info("starting committee member backfill")

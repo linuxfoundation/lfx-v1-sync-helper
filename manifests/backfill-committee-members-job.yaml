@@ -32,6 +32,13 @@
 # with restore_note=committee_deleted); it tries every hold and starts no new
 # committee if any restore failed.
 #
+# Scoped reads: with "--committee", the Job lists those committees'
+# non-deleted member records from the v1 database (V1_DB_* below) and reads
+# only their v1-objects keys (member_source=v1_db in the summary). Without it,
+# it scans every platform-community__c key. That full scan loaded NATS enough
+# in prod (2026-12-04) that the deployment missed heartbeats and dropped WAL
+# and DynamoDB events, so in prod pass "--committee" whenever possible.
+#
 # Mapping store: this Job reads and writes the same v1-mappings backend as the
 # deployment (member mappings it waits for, and the holds the deployment's
 # guards read). dev and prod run V1_MAPPINGS_STORE_MODE=postgres (lfx-v2-argocd
@@ -55,12 +62,19 @@
 #   1. Dry run (default args). Review the per-committee "committee with
 #      unmapped v1 members" lines and the cause_* totals. Members of deleted
 #      committees (cause_deleted_committee) are reported, never imported.
+#      This and every other run without --committee is a full scan (see
+#      "Scoped reads" above); in prod, run it off-hours, once, to pick the
+#      committees, and scope the later runs.
 #   2. Pilot: replace "--dry-run" with
 #      "--relax-committee-settings", "--committee", "<committee sfid>".
 #      Check the committee's members in Self Serve and its v1 audit log.
-#   3. Live run: "--relax-committee-settings" without --committee. Use
-#      "--exclude-project", "<project sfid,...>" to leave projects out.
-#   4. Dry run again: the imported members are no longer listed.
+#   3. Live run: "--relax-committee-settings". In prod, run it in batches
+#      of "--committee", "<committee sfid,...>" from the step 1 report; an
+#      unscoped live run (optionally with "--exclude-project",
+#      "<project sfid,...>") is a full scan. Use it only where that load is
+#      acceptable (e.g. dev).
+#   4. Dry run again, with the same --committee batches in prod: the
+#      imported members are no longer listed.
 #
 # A dry run writes nothing: it opens the same mapping store as a live run (no
 # schema apply; it fails if v1_mappings is missing) and takes no lock. Do not
@@ -253,8 +267,9 @@ spec:
               memory: "128Mi"
               cpu: "10m"
             limits:
-              # Holds every platform-community__c record and member mapping in
-              # memory for the join.
+              # An unscoped run (no --committee) holds every
+              # platform-community__c record and member mapping in memory for
+              # the join.
               memory: "2Gi"
               cpu: "200m"
           securityContext:
