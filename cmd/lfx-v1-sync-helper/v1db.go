@@ -93,6 +93,17 @@ func initV1DB(ctx context.Context, cfg *Config) error {
 		pool.Close()
 		return fmt.Errorf("failed to ping v1 platform database: %w", err)
 	}
+	if cfg.CommitteeReviewSyncEnabled {
+		var standby bool
+		if err := pool.QueryRow(ctx, "SELECT pg_is_in_recovery()").Scan(&standby); err != nil {
+			pool.Close()
+			return fmt.Errorf("failed to verify primary v1 committee review source: %w", err)
+		}
+		if standby {
+			pool.Close()
+			return errors.New("committee review sync requires a primary v1 database read source")
+		}
+	}
 
 	// Wrap the pgx pool as a *sql.DB for bun.
 	sqlDB := stdlib.OpenDBFromPool(pool)

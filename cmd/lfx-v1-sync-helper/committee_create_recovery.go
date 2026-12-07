@@ -273,7 +273,13 @@ func completeLiveCommitteeCreate(ctx context.Context, uid, projectSFID, id, name
 			return err
 		}
 	}
-	return checkCommitteeCreatePayload(ctx, uid, projectSFID, attempt.Fingerprint)
+	if err := checkCommitteeCreatePayload(ctx, uid, projectSFID, attempt.Fingerprint); err != nil {
+		return err
+	}
+	// A v1 attestation can exhaust its deliveries before this mapping exists,
+	// and the service-authored committee WAL echo is skipped. Errors redeliver
+	// the create event, which completes the mapping and this import again.
+	return runCommitteeReviewReconcile(ctx, id, true)
 }
 
 func createOrRecoverCommittee(ctx context.Context, uid, projectSFID string, payload projectServiceCommitteeCreate) error {

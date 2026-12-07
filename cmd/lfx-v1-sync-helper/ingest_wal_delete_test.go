@@ -178,3 +178,50 @@ func TestHandleWALDelete_UpdatesExistingEntry(t *testing.T) {
 		t.Errorf("expected existing lfid to be preserved, got %v", got["lfid"])
 	}
 }
+
+// TestHandleWALDelete_CommitteeAuditTombstoneUsesDataOld confirms a review
+// tombstone carries the deleted row from DataOld, not an older KV copy, so the
+// delete handler compares V2 with the reviewer and time that were removed.
+func TestHandleWALDelete_CommitteeAuditTombstoneUsesDataOld(t *testing.T) {
+	origCfg, origKV := cfg, v1KV
+	cfg = &Config{}
+	fake := newFakeKV()
+	v1KV = fake
+	defer func() {
+		cfg = origCfg
+		v1KV = origKV
+	}()
+
+	key := "platform-committee_audit.review-1"
+	stale, _ := json.Marshal(map[string]interface{}{
+		"id": "review-1", "committee_id": "committee-sfid", "username": "first-last",
+		"created_date": "2026-01-01T00:00:00Z", "_sdc_extracted_at": "2026-01-01T00:00:00Z",
+	})
+	fake.data[key] = stale
+	fake.rev[key] = 1
+
+	event := &WALEvent{
+		Schema:     "platform",
+		Table:      "committee_audit",
+		Action:     "DELETE",
+		CommitTime: "2026-01-03T00:00:00Z",
+		DataOld: map[string]interface{}{
+			"id": "review-1", "committee_id": "committee-sfid", "username": "other-user",
+			"created_date": "2026-01-02T00:00:00Z",
+		},
+	}
+
+	if handleWALDelete(context.Background(), event) {
+		t.Fatal("expected no retry")
+	}
+	var got map[string]interface{}
+	if err := json.Unmarshal(fake.data[key], &got); err != nil {
+		t.Fatalf("failed to unmarshal tombstone: %v", err)
+	}
+	if got["username"] != "other-user" || got["created_date"] != "2026-01-02T00:00:00Z" {
+		t.Errorf("tombstone = %v, want the deleted row from DataOld", got)
+	}
+	if got["_sdc_deleted_at"] != "2026-01-03T00:00:00Z" {
+		t.Errorf("tombstone _sdc_deleted_at = %v, want commit time", got["_sdc_deleted_at"])
+	}
+}

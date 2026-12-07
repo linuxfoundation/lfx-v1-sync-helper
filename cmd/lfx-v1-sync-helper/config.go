@@ -90,6 +90,9 @@ type Config struct {
 	// unscoped outstanding attempts have been reconciled. Fresh dispatch is
 	// always name-fenced; this default-false rollout gate is not proof by itself.
 	CommitteeScopedAdoptionEnabled bool
+	// Opt-in until the legacy POST auth contract, historical drift, and
+	// per-environment WAL/catalog wiring have been verified.
+	CommitteeReviewSyncEnabled bool
 
 	// Postgres connection settings — used by the v1-mappings Postgres store
 	// introduced in LFXV2-2985 and its backfill/migration job. These are
@@ -292,6 +295,7 @@ func LoadConfig() (*Config, error) {
 		V2ToV1ProjectStaffSyncEnabled:    parseBooleanEnv("V2_TO_V1_PROJECT_STAFF_SYNC_ENABLED"),
 		CommitteeSkipMemberNotifications: parseBooleanEnvWithDefault("COMMITTEE_SKIP_MEMBER_NOTIFICATIONS", true),
 		CommitteeScopedAdoptionEnabled:   parseBooleanEnv("COMMITTEE_SCOPED_ADOPTION_ENABLED"),
+		CommitteeReviewSyncEnabled:       parseBooleanEnv("COMMITTEE_REVIEW_SYNC_ENABLED"),
 		DynamoDBStreamName:               os.Getenv("DYNAMODB_STREAM_NAME"),
 		NATSFetchMaxWait:                 parseDurationEnv("NATS_FETCH_MAX_WAIT", defaultNATSFetchMaxWait),
 		V1MappingsDatabaseURL:            os.Getenv("V1_MAPPINGS_DATABASE_URL"),
