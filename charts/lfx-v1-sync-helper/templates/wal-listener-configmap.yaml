@@ -42,4 +42,8 @@ data:
       type: {{ .Values.walListener.config.publisher.type }}
       address: {{ .Values.walListener.config.publisher.address | quote }}
       topic: {{ .Values.walListener.config.publisher.topic | quote }}
+    {{- if .Values.walListener.metrics.enabled }}
+    monitoring:
+      promAddr: {{ printf ":%v" .Values.walListener.metrics.port | quote }}
+    {{- end }}
 {{- end }}
