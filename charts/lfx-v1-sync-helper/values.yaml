@@ -516,6 +516,16 @@ walListener:
     limits:
       memory: "512Mi"
       cpu: "500m"
+  # metrics serves wal-listener's Prometheus metrics (published_events_total,
+  # problematic_events_total, filter_skipped_events_total) and annotates the pod so
+  # the Datadog agent scrapes them with its OpenMetrics check. Off by default.
+  metrics:
+    # enabled turns on the endpoint (monitoring.promAddr) and the Datadog annotation
+    enabled: false
+    # port is the port the endpoint listens on
+    port: 2112
+    # datadogNamespace is the prefix of the metric names in Datadog
+    datadogNamespace: wal_listener
 
 # meltano is the configuration for Meltano ETL CronJobs
 meltano:
