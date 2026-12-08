@@ -427,14 +427,19 @@ eligible event arriving before its committee mapping uses the existing delayed
 retry instead of exhausting the three deliveries immediately. A newer V2
 review calls the existing v1
 `POST /v1/projects/{projectID}/committees/{committeeID}/committee-audit` with
-the reviewer's **active verified v1 email**. The v1 endpoint stamps its own
+the reviewer's LF username in the body (`{"Username": ...}`). The gateway sends
+no `X-EMAIL` for an M2M token, so v1 accepts a body `Username` only from a
+client in its `COMMITTEE_AUDIT_ATTEST_CLIENTS` allowlist, and records the
+reviewer's primary active verified email. The v1 endpoint stamps its own
 current time, and the ensuing v1 event brings that time back to V2 so the two
 systems converge. The endpoint may also turn on the legacy `is_audit` flag.
 It does not accept an idempotency key: a fresh v1 read avoids ordinary retry
 duplicates, but an ambiguous POST or concurrent in-flight
 requests can still produce duplicate attestation rows. Do not enable until
-the gateway's M2M authorization and trusted `X-EMAIL`/`X-USERNAME`/`X-ACL`
-header behavior for this endpoint has been verified in the target environment.
+project-management has the delegated attestation support deployed and the
+helper's `<client-id>@clients` username is in that environment's
+`COMMITTEE_AUDIT_ATTEST_CLIENTS`, and the helper's M2M ACL has been verified to
+authorize the project.
 Confirm the v1 database session timezone for the timezone-less `created_date`
 column before interpreting it as UTC in a deployed backfill.
 If the V2 review time is ahead of the helper's clock, the domain-event consumer

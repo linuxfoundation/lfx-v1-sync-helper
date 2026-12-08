@@ -334,7 +334,7 @@ func TestSyncCommitteeReviewToV1(t *testing.T) {
 		{name: "future review time", currentAt: sptr(time.Now().Add(time.Hour).Format(time.RFC3339)), currentBy: sptr("first-last"), wantError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			origFetch, origResolve, origCreate, origSettings := fetchLatestV1CommitteeReview, resolveV1ReviewerEmail, createV1CommitteeReview, fetchCommitteeSettings
+			origFetch, origCreate, origSettings := fetchLatestV1CommitteeReview, createV1CommitteeReview, fetchCommitteeSettings
 			fetchLatestV1CommitteeReview = func(context.Context, string) (*v1CommitteeReview, error) { return tc.latest, nil }
 			fetchCommitteeSettings = func(_ context.Context, uid string) (*committeeservice.CommitteeSettingsWithReadonlyAttributes, string, error) {
 				if uid != "committee-uid" {
@@ -346,17 +346,16 @@ func TestSyncCommitteeReviewToV1(t *testing.T) {
 				}
 				return fresh, "42", nil
 			}
-			resolveV1ReviewerEmail = func(context.Context, string) (string, error) { return "first.last@example.com", nil }
 			var posts int
-			createV1CommitteeReview = func(_ context.Context, project, committee, username, email string) error {
+			createV1CommitteeReview = func(_ context.Context, project, committee, username string) error {
 				posts++
-				if project != "project-sfid" || committee != "committee-sfid" || username != *tc.currentBy || email != "first.last@example.com" {
+				if project != "project-sfid" || committee != "committee-sfid" || username != *tc.currentBy {
 					t.Errorf("unexpected attestation arguments")
 				}
 				return nil
 			}
 			t.Cleanup(func() {
-				fetchLatestV1CommitteeReview, resolveV1ReviewerEmail, createV1CommitteeReview, fetchCommitteeSettings = origFetch, origResolve, origCreate, origSettings
+				fetchLatestV1CommitteeReview, createV1CommitteeReview, fetchCommitteeSettings = origFetch, origCreate, origSettings
 			})
 			current := &committeeservice.CommitteeSettingsWithReadonlyAttributes{LastReviewedAt: tc.currentAt, LastReviewedBy: tc.currentBy}
 			err := syncCommitteeReviewToV1(t.Context(), "committee-uid", "project-sfid", "committee-sfid", current)
@@ -720,31 +719,51 @@ func TestRunCommitteeReviewReconcile(t *testing.T) {
 }
 
 func TestCreateV1CommitteeReview(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/project-service/v1/projects/project-sfid/committees/committee-sfid/committee-audit" ||
-			r.Header.Get("X-EMAIL") != "first.last@example.com" || r.Header.Get("X-USERNAME") != "first-last" {
-			t.Errorf("unexpected attestation request: %s %s", r.Method, r.URL.Path)
-		}
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		if body["Email"] != "first.last@example.com" {
-			t.Errorf("unexpected body: %v", body)
-		}
-		w.WriteHeader(http.StatusCreated)
-	}))
-	defer srv.Close()
-	base, err := url.Parse(srv.URL + "/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	origCfg, origClient := cfg, v1HTTPClient
-	cfg = &Config{LFXAPIGateway: base}
-	v1HTTPClient = srv.Client()
-	t.Cleanup(func() { cfg, v1HTTPClient = origCfg, origClient })
-	if err := createV1CommitteeReview(t.Context(), "project-sfid", "committee-sfid", "first-last", "first.last@example.com"); err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name      string
+		status    int
+		response  string
+		wantError string
+	}{
+		{name: "created", status: http.StatusCreated},
+		{name: "rejected", status: http.StatusForbidden, response: `{"Message":"client not allowed"}`, wantError: `status 403: {"Message":"client not allowed"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/project-service/v1/projects/project-sfid/committees/committee-sfid/committee-audit" {
+					t.Errorf("unexpected attestation request: %s %s", r.Method, r.URL.Path)
+				}
+				// The gateway strips these for M2M tokens; the reviewer travels in the body.
+				if r.Header.Get("X-EMAIL") != "" || r.Header.Get("X-USERNAME") != "" {
+					t.Errorf("unexpected identity headers: %v", r.Header)
+				}
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if len(body) != 1 || body["Username"] != "first-last" {
+					t.Errorf("unexpected body: %v", body)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.response))
+			}))
+			defer srv.Close()
+			base, err := url.Parse(srv.URL + "/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			origCfg, origClient := cfg, v1HTTPClient
+			cfg = &Config{LFXAPIGateway: base}
+			v1HTTPClient = srv.Client()
+			t.Cleanup(func() { cfg, v1HTTPClient = origCfg, origClient })
+			err = createV1CommitteeReview(t.Context(), "project-sfid", "committee-sfid", "first-last")
+			if tc.wantError == "" && err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("createV1CommitteeReview() error = %v, want %q", err, tc.wantError)
+			}
+		})
 	}
 }
 
@@ -757,16 +776,15 @@ func TestCommitteeSettingsReviewEvent(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(settingsResponse(true))
 	})
-	origFetch, origResolve, origCreate := fetchLatestV1CommitteeReview, resolveV1ReviewerEmail, createV1CommitteeReview
+	origFetch, origCreate := fetchLatestV1CommitteeReview, createV1CommitteeReview
 	fetchLatestV1CommitteeReview = func(context.Context, string) (*v1CommitteeReview, error) { return nil, nil }
-	resolveV1ReviewerEmail = func(context.Context, string) (string, error) { return "first.last@example.com", nil }
 	var posts int
-	createV1CommitteeReview = func(_ context.Context, _, _, _, _ string) error {
+	createV1CommitteeReview = func(_ context.Context, _, _, _ string) error {
 		posts++
 		return nil
 	}
 	t.Cleanup(func() {
-		fetchLatestV1CommitteeReview, resolveV1ReviewerEmail, createV1CommitteeReview = origFetch, origResolve, origCreate
+		fetchLatestV1CommitteeReview, createV1CommitteeReview = origFetch, origCreate
 	})
 	msg := &fakeMsg{
 		subject: "lfx.committee-api.committee_review.recorded",

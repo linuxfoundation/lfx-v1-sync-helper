@@ -14,7 +14,6 @@ import (
 	"hash/fnv"
 	"io"
 	"net/http"
-	"net/mail"
 	"strings"
 	"sync"
 	"time"
@@ -505,50 +504,15 @@ func writeV2CommitteeReview(ctx context.Context, committeeSFID, uid string, curr
 	return nil
 }
 
-// Resolve a verified, active v1 email for the LF username. The legacy POST
-// validates X-EMAIL against a verified email on the v1 user; a name or an
-// unverified primary email is not enough to attest on their behalf.
-var resolveV1ReviewerEmail = func(ctx context.Context, username string) (string, error) {
-	row, err := dbLookupMergedUserRowByUsername(ctx, username)
-	if err != nil {
-		return "", err
-	}
-	if row == nil {
-		return "", fmt.Errorf("reviewer username has no v1 user")
-	}
-	emails, err := dbGetAlternateEmailsForUser(ctx, row.SFID)
-	if err != nil {
-		return "", err
-	}
-	var fallback string
-	for i := range emails {
-		email := &emails[i]
-		if !emailRowIsActive(email) || email.EmailAddress.String == "" || !email.IsVerified.Valid || !email.IsVerified.Bool {
-			continue
-		}
-		if email.IsPrimary.Valid && email.IsPrimary.Bool {
-			return email.EmailAddress.String, nil
-		}
-		if fallback == "" {
-			fallback = email.EmailAddress.String
-		}
-	}
-	if fallback == "" {
-		return "", fmt.Errorf("reviewer has no active verified v1 email")
-	}
-	return fallback, nil
-}
-
-// The v1 endpoint is a user attestation, not a committee PATCH. It resolves
-// the reviewer from X-EMAIL and stamps created_date on the server. The v1
-// review event then brings that authoritative timestamp back into v2.
-var createV1CommitteeReview = func(ctx context.Context, projectSFID, committeeSFID, username, email string) error {
-	address, err := mail.ParseAddress(email)
-	if err != nil || address.Address != email {
-		return fmt.Errorf("reviewer email is invalid")
-	}
+// The v1 endpoint is a user attestation, not a committee PATCH. The gateway
+// sends no X-EMAIL for an M2M token, so the helper names the reviewer in the
+// body; v1 accepts that only from a client in its
+// COMMITTEE_AUDIT_ATTEST_CLIENTS allowlist and records the reviewer's primary
+// active verified email. v1 stamps created_date on the server, and the v1
+// review event brings that authoritative timestamp back into v2.
+var createV1CommitteeReview = func(ctx context.Context, projectSFID, committeeSFID, username string) error {
 	apiURL := fmt.Sprintf("%sproject-service/v1/projects/%s/committees/%s/committee-audit", cfg.LFXAPIGateway.String(), projectSFID, committeeSFID)
-	body, err := json.Marshal(map[string]string{"Email": email})
+	body, err := json.Marshal(map[string]string{"Username": username})
 	if err != nil {
 		return err
 	}
@@ -557,15 +521,14 @@ var createV1CommitteeReview = func(ctx context.Context, projectSFID, committeeSF
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-EMAIL", email)
-	req.Header.Set("X-USERNAME", username)
 	resp, err := v1HTTPClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("posting v1 committee attestation: %w", err)
 	}
 	defer resp.Body.Close() //nolint:errcheck
 	if resp.StatusCode != http.StatusCreated {
-		return fmt.Errorf("v1 committee attestation returned status %d", resp.StatusCode)
+		detail, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("v1 committee attestation returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(detail)))
 	}
 	_, err = io.Copy(io.Discard, resp.Body)
 	return err
@@ -601,10 +564,6 @@ func syncCommitteeReviewToV1(ctx context.Context, uid, projectSFID, committeeSFI
 			return fmt.Errorf("conflicting committee review identities at the same instant")
 		}
 	}
-	email, err := resolveV1ReviewerEmail(ctx, username)
-	if err != nil {
-		return err
-	}
 	// v1 stamps its own later time, so a POST for a superseded V2 review would
 	// echo back as newer than the human review that replaced it. Revalidate
 	// immediately before dispatch; the POST round trip remains a known window.
@@ -615,7 +574,7 @@ func syncCommitteeReviewToV1(ctx context.Context, uid, projectSFID, committeeSFI
 	if stringPtrToString(fresh.LastReviewedAt) != *current.LastReviewedAt || stringPtrToString(fresh.LastReviewedBy) != username {
 		return nil
 	}
-	return createV1CommitteeReview(ctx, projectSFID, committeeSFID, username, email)
+	return createV1CommitteeReview(ctx, projectSFID, committeeSFID, username)
 }
 
 // Only the committee service's durable, review-action-marked handoff can
