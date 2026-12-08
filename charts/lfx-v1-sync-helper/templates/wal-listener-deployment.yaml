@@ -31,6 +31,23 @@ spec:
       labels:
         app: {{ .Chart.Name }}
         component: wal-listener
+      {{- if .Values.walListener.metrics.enabled }}
+      annotations:
+        # The container name must match the annotation key (wal-listener).
+        ad.datadoghq.com/wal-listener.checks: |
+          {
+            "openmetrics": {
+              "init_config": {},
+              "instances": [
+                {
+                  "openmetrics_endpoint": "http://%%host%%:{{ .Values.walListener.metrics.port }}/metrics",
+                  "namespace": {{ .Values.walListener.metrics.datadogNamespace | quote }},
+                  "metrics": [".*"]
+                }
+              ]
+            }
+          }
+      {{- end }}
     spec:
       serviceAccountName: {{ .Values.serviceAccount.name | default .Chart.Name }}
       containers:
@@ -43,6 +60,11 @@ spec:
             - name: http
               containerPort: {{ .Values.walListener.config.listener.serverPort }}
               protocol: TCP
+            {{- if .Values.walListener.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.walListener.metrics.port }}
+              protocol: TCP
+            {{- end }}
           env:
             - name: WAL_DATABASE_HOST
               valueFrom:

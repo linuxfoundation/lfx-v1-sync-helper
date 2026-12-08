@@ -195,6 +195,9 @@ The chart includes an optional PostgreSQL WAL (Write-Ahead Log) listener compone
 | `walListener.config.database.secret.name` | `v1-platform-db-credentials`                   | Secret containing database credentials |
 | `walListener.config.publisher.address`    | `lfx-platform-nats.lfx.svc.cluster.local:4222` | NATS server address                    |
 | `walListener.config.publisher.topic`      | `wal_listener`                                 | NATS topic for publishing changes      |
+| `walListener.metrics.enabled`             | `false`                                        | Serve Prometheus metrics and annotate the pod for the Datadog OpenMetrics check |
+| `walListener.metrics.port`                | `2112`                                         | Port of the metrics endpoint           |
+| `walListener.metrics.datadogNamespace`    | `wal_listener`                                 | Metric name prefix in Datadog          |
 
 The WAL listener monitors the following PostgreSQL tables by default (matching the meltano.yml tap-postgres configuration):
 - `collaboration__c` (platform schema)
