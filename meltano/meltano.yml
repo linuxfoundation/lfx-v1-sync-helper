@@ -28,6 +28,7 @@ plugins:
         - salesforce-project__c.*
         - salesforce-alternate_email__c.*
         - salesforce-merged_user.*
+        - salesforce-user_skills.*
         - salesforce_b2b-Account.*
         - salesforce_b2b-Asset.*
         - salesforce_b2b-Product2.*
@@ -50,6 +51,9 @@ plugins:
           replication-key: updated_at
         salesforce-project__c:
           replication-key: systemmodstamp
+        salesforce-user_skills:
+          # No lastmodifieddate; created_at (insert time) is the only timestamp.
+          replication-key: created_at
         salesforce_b2b-Account:
           replication-key: SystemModstamp
         salesforce_b2b-Asset:
