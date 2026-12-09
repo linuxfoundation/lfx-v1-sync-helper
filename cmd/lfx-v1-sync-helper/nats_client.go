@@ -198,3 +198,101 @@ func lookupNamesFromAuthService(ctx context.Context, username string) (firstName
 	}
 	return parseAuthServiceResponse(resp.Data)
 }
+
+// authServiceUserAccountReadSubject reads one account by user ID
+// (lfx-v2-auth-service docs/subjects/user_account.md).
+const authServiceUserAccountReadSubject = "lfx.auth-service.user_account.read"
+
+// userAccountReadTimeout must exceed the auth service's 10-second reply bound,
+// which includes its wait for a rate-limit token.
+const userAccountReadTimeout = 12 * time.Second
+
+// errAuthServiceInvalidRequest is the auth service's "invalid request" reply:
+// the user ID breaks the request rules, so a retry cannot succeed.
+var errAuthServiceInvalidRequest = errors.New("auth service: invalid request")
+
+// v2Account is the part of a v2 account the identity handlers compare with v1.
+type v2Account struct {
+	// Verified maps each verified address, lowercased, to the address as the
+	// identity provider stores it.
+	Verified map[string]string
+	// Primary is the primary address, lowercased; empty when there is none.
+	Primary string
+}
+
+// userAccountReadReply mirrors lfx-v2-auth-service pkg/api.UserAccountReadResponse,
+// limited to the fields used here.
+type userAccountReadReply struct {
+	Success bool   `json:"success"`
+	Error   string `json:"error"`
+	Data    *struct {
+		Emails []struct {
+			Email    string `json:"email"`
+			Primary  bool   `json:"primary"`
+			Verified bool   `json:"verified"`
+		} `json:"emails"`
+	} `json:"data"`
+}
+
+// parseUserAccountReadResponse decodes a user_account.read reply. It returns
+// errAuthServiceUserNotFound for "user not found", errAuthServiceInvalidRequest
+// (wrapped with errIdentityPermanent) for "invalid request", and a plain error
+// for "user account read is unavailable", other failures and malformed replies.
+func parseUserAccountReadResponse(data []byte) (v2Account, error) {
+	var reply userAccountReadReply
+	if err := json.Unmarshal(data, &reply); err != nil {
+		return v2Account{}, fmt.Errorf("decoding user_account.read reply: %w", err)
+	}
+	if !reply.Success {
+		switch strings.TrimSpace(reply.Error) {
+		case "user not found":
+			return v2Account{}, errAuthServiceUserNotFound
+		case "invalid request":
+			return v2Account{}, fmt.Errorf("%w: %w", errIdentityPermanent, errAuthServiceInvalidRequest)
+		case "":
+			return v2Account{}, errors.New("user_account.read returned success=false")
+		default:
+			return v2Account{}, fmt.Errorf("user_account.read failed: %s", reply.Error)
+		}
+	}
+	if reply.Data == nil {
+		return v2Account{}, errors.New("user_account.read reply has no data")
+	}
+	account := v2Account{Verified: make(map[string]string, len(reply.Data.Emails))}
+	for _, e := range reply.Data.Emails {
+		address := strings.TrimSpace(e.Email)
+		if address == "" {
+			continue
+		}
+		key := strings.ToLower(address)
+		if e.Verified {
+			account.Verified[key] = address
+		}
+		if e.Primary && account.Primary == "" {
+			account.Primary = key
+		}
+	}
+	return account, nil
+}
+
+// requestV2UserAccount reads a user's current v2 emails from the auth service
+// by user ID (the identity event's user.sub).
+func requestV2UserAccount(ctx context.Context, sub string) (v2Account, error) {
+	requestCtx, cancel := context.WithTimeout(ctx, userAccountReadTimeout)
+	defer cancel()
+
+	payload, err := json.Marshal(struct {
+		UserID string `json:"user_id"`
+	}{UserID: sub})
+	if err != nil {
+		return v2Account{}, fmt.Errorf("marshal user_account.read request: %w", err)
+	}
+	resp, err := natsConn.RequestWithContext(requestCtx, authServiceUserAccountReadSubject, payload)
+	if err != nil {
+		return v2Account{}, fmt.Errorf("user_account.read request: %w", err)
+	}
+	return parseUserAccountReadResponse(resp.Data)
+}
+
+// readV2UserAccount is injectable for tests.
+var readV2UserAccount = requestV2UserAccount

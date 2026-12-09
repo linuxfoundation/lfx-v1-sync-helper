@@ -130,3 +130,59 @@ func TestParseSlugResponse_SlugInError(t *testing.T) {
 		})
 	}
 }
+
+func TestReadV2UserAccountParse(t *testing.T) {
+	t.Run("success with mixed verified flags", func(t *testing.T) {
+		account, err := parseUserAccountReadResponse([]byte(`{"success":true,"data":{"username":"jdoe","emails":[
+			{"email":"JDoe@Example.test","primary":true,"verified":true},
+			{"email":"j.doe@example.test","primary":false,"verified":false},
+			{"email":"work@example.test","primary":false,"verified":true}],"logins":[]}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if account.Primary != "jdoe@example.test" {
+			t.Fatalf("primary = %q", account.Primary)
+		}
+		if len(account.Verified) != 2 || account.Verified["jdoe@example.test"] != "JDoe@Example.test" || account.Verified["work@example.test"] == "" {
+			t.Fatalf("verified = %v", account.Verified)
+		}
+		if _, ok := account.Verified["j.doe@example.test"]; ok {
+			t.Fatal("an unverified address must not be in the verified set")
+		}
+	})
+	t.Run("no emails", func(t *testing.T) {
+		account, err := parseUserAccountReadResponse([]byte(`{"success":true,"data":{"emails":[],"logins":[]}}`))
+		if err != nil || account.Primary != "" || len(account.Verified) != 0 {
+			t.Fatalf("got %+v, %v", account, err)
+		}
+	})
+	t.Run("not found", func(t *testing.T) {
+		_, err := parseUserAccountReadResponse([]byte(`{"success":false,"error":"user not found"}`))
+		if !errors.Is(err, errAuthServiceUserNotFound) {
+			t.Fatalf("err = %v, want errAuthServiceUserNotFound", err)
+		}
+	})
+	t.Run("invalid request is permanent", func(t *testing.T) {
+		_, err := parseUserAccountReadResponse([]byte(`{"success":false,"error":"invalid request"}`))
+		if !errors.Is(err, errIdentityPermanent) || !errors.Is(err, errAuthServiceInvalidRequest) {
+			t.Fatalf("err = %v, want permanent invalid request", err)
+		}
+	})
+	t.Run("unavailable is transient", func(t *testing.T) {
+		_, err := parseUserAccountReadResponse([]byte(`{"success":false,"error":"user account read is unavailable"}`))
+		if err == nil || errors.Is(err, errIdentityPermanent) || errors.Is(err, errAuthServiceUserNotFound) {
+			t.Fatalf("err = %v, want a transient error", err)
+		}
+	})
+	t.Run("success without data", func(t *testing.T) {
+		if _, err := parseUserAccountReadResponse([]byte(`{"success":true}`)); err == nil {
+			t.Fatal("want an error for a success reply without data")
+		}
+	})
+	t.Run("malformed JSON", func(t *testing.T) {
+		_, err := parseUserAccountReadResponse([]byte(`{"success":`))
+		if err == nil || errors.Is(err, errIdentityPermanent) {
+			t.Fatalf("err = %v, want a transient decode error", err)
+		}
+	})
+}

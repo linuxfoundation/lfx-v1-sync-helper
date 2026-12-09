@@ -142,3 +142,31 @@ spec:
   replicas: {{ .Values.natsResources.stream_wal_listener.replicas }}
   compression: {{ .Values.natsResources.stream_wal_listener.compression }}
 {{- end }}
+---
+{{- if .Values.natsResources.identity_events_consumers.creation }}
+{{- $ic := .Values.natsResources.identity_events_consumers }}
+{{- range $ic.consumers }}
+---
+apiVersion: jetstream.nats.io/v1beta2
+kind: Consumer
+metadata:
+  name: {{ .name }}
+  namespace: lfx
+  {{- if $ic.keep }}
+  annotations:
+    "helm.sh/resource-policy": keep
+  {{- end }}
+  labels:
+    app.kubernetes.io/name: {{ $.Chart.Name }}
+spec:
+  streamName: {{ $ic.streamName }}
+  durableName: {{ .name }}
+  filterSubject: {{ .filterSubject }}
+  deliverPolicy: {{ $ic.deliverPolicy }}
+  ackPolicy: {{ $ic.ackPolicy }}
+  ackWait: {{ $ic.ackWait }}
+  maxDeliver: {{ $ic.maxDeliver }}
+  maxAckPending: {{ $ic.maxAckPending }}
+  description: "lfx-v1-sync-helper v1 email write-back ({{ .filterSubject }})"
+{{- end }}
+{{- end }}

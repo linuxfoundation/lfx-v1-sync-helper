@@ -94,6 +94,16 @@ type Config struct {
 	// per-environment WAL/catalog wiring have been verified.
 	CommitteeReviewSyncEnabled bool
 
+	// Identity-event v1 email write-back (lfx-self-serve-ops#2073). Each flag
+	// starts the durable identity_events consumer for one
+	// lfx-events.identity.* subject. While a flag is false that consumer is
+	// not bound, so its durable keeps its position and the events wait in
+	// the stream (7-day retention) until the flag is turned on. Default: false.
+	IdentityEmailAddedSyncEnabled   bool // IDENTITY_EMAIL_ADDED_SYNC_ENABLED
+	IdentityEmailRemovedSyncEnabled bool // IDENTITY_EMAIL_REMOVED_SYNC_ENABLED
+	IdentityPrimaryEmailSyncEnabled bool // IDENTITY_PRIMARY_EMAIL_SYNC_ENABLED
+	IdentityMeetingEmailSyncEnabled bool // IDENTITY_MEETING_EMAIL_SYNC_ENABLED
+
 	// Postgres connection settings — used by the v1-mappings Postgres store
 	// introduced in LFXV2-2985 and its backfill/migration job. These are
 	// intentionally NAMED SEPARATELY from the top-level DatabaseURL /
@@ -296,6 +306,10 @@ func LoadConfig() (*Config, error) {
 		CommitteeSkipMemberNotifications: parseBooleanEnvWithDefault("COMMITTEE_SKIP_MEMBER_NOTIFICATIONS", true),
 		CommitteeScopedAdoptionEnabled:   parseBooleanEnv("COMMITTEE_SCOPED_ADOPTION_ENABLED"),
 		CommitteeReviewSyncEnabled:       parseBooleanEnv("COMMITTEE_REVIEW_SYNC_ENABLED"),
+		IdentityEmailAddedSyncEnabled:    parseBooleanEnv("IDENTITY_EMAIL_ADDED_SYNC_ENABLED"),
+		IdentityEmailRemovedSyncEnabled:  parseBooleanEnv("IDENTITY_EMAIL_REMOVED_SYNC_ENABLED"),
+		IdentityPrimaryEmailSyncEnabled:  parseBooleanEnv("IDENTITY_PRIMARY_EMAIL_SYNC_ENABLED"),
+		IdentityMeetingEmailSyncEnabled:  parseBooleanEnv("IDENTITY_MEETING_EMAIL_SYNC_ENABLED"),
 		DynamoDBStreamName:               os.Getenv("DYNAMODB_STREAM_NAME"),
 		NATSFetchMaxWait:                 parseDurationEnv("NATS_FETCH_MAX_WAIT", defaultNATSFetchMaxWait),
 		V1MappingsDatabaseURL:            os.Getenv("V1_MAPPINGS_DATABASE_URL"),
