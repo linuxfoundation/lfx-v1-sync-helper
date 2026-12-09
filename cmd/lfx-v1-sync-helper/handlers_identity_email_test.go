@@ -262,15 +262,90 @@ func TestEmailRemovedStaleWhenVerifiedInV2Again(t *testing.T) {
 	}
 }
 
-func TestEmailRemovedRetriesWhileStillPrimary(t *testing.T) {
-	v1 := &fakeIdentityV1{emails: []v1UserEmail{row("a2g1", "jdoe@example.test", true, true, true)}}
+// v1 and v2 disagree on the primary (v1 X, v2 Y) and the user removes X. No
+// primary_email_changed is published, so the removal itself must move the v1
+// primary to Y before deactivating X instead of waiting for an event.
+func TestEmailRemovedMovesPrimaryToV2PrimaryFirst(t *testing.T) {
+	v1 := &fakeIdentityV1{emails: []v1UserEmail{row("a2g1", "jdoe@example.test", true, true, true), row("a2g2", "new@example.test", false, true, true)}}
 	installIdentityStubs(t, v1, v2With("new@example.test", "new@example.test"), identityTestUserSFID)
-	err := processEmailRemoved(context.Background(), identityTestEvent(t, identityEmailData{Email: "jdoe@example.test"}))
-	if !errors.Is(err, errIdentityRetryLater) {
-		t.Fatalf("err = %v, want errIdentityRetryLater", err)
+	evt := identityTestEvent(t, identityEmailData{Email: "jdoe@example.test"})
+	if err := processEmailRemoved(context.Background(), evt); err != nil {
+		t.Fatal(err)
 	}
-	if len(v1.writes) != 0 {
-		t.Fatalf("writes = %v", v1.writes)
+	if p := v1.primaries(); len(p) != 1 || p[0] != "new@example.test" {
+		t.Fatalf("primaries = %v, want only the v2 primary", p)
+	}
+	if old := v1.find("jdoe@example.test"); old.Active || old.IsPrimary {
+		t.Fatalf("removed row = %+v, want inactive and non-primary", old)
+	}
+	want := []string{"patch-by-sfid:a2g2", "patch-by-sfid:a2g1", "patch-by-sfid:a2g1"}
+	if fmt.Sprint(v1.writes) != fmt.Sprint(want) {
+		t.Fatalf("writes = %v, want promote, demote, deactivate %v", v1.writes, want)
+	}
+	if err := processEmailRemoved(context.Background(), evt); err != nil {
+		t.Fatal(err)
+	}
+	if len(v1.writes) != len(want) {
+		t.Fatalf("replay must not write: %v", v1.writes)
+	}
+}
+
+func TestEmailRemovedInsertsMissingV2PrimaryFirst(t *testing.T) {
+	v1 := &fakeIdentityV1{emails: []v1UserEmail{row("a2g1", "jdoe@example.test", true, true, true)}}
+	installIdentityStubs(t, v1, v2With("new@example.test", "New@example.test"), identityTestUserSFID)
+	if err := processEmailRemoved(context.Background(), identityTestEvent(t, identityEmailData{Email: "jdoe@example.test"})); err != nil {
+		t.Fatal(err)
+	}
+	n := v1.find("new@example.test")
+	if n == nil || !n.IsPrimary || !n.Active || !n.IsVerified {
+		t.Fatalf("v2 primary row = %+v, want active, verified primary", n)
+	}
+	if old := v1.find("jdoe@example.test"); old.Active || old.IsPrimary {
+		t.Fatalf("removed row = %+v, want inactive and non-primary", old)
+	}
+	if v1.writes[0] != "patch-emails" || len(v1.writes) != 4 {
+		t.Fatalf("writes = %v, want insert, promote, demote, deactivate", v1.writes)
+	}
+}
+
+func TestEmailRemovedRetriesWhileV2HasNoVerifiedPrimary(t *testing.T) {
+	for name, v2 := range map[string]*v2Account{
+		"no v2 primary":         v2With("", "other@example.test"),
+		"unverified v2 primary": v2With("new@example.test", "other@example.test"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			v1 := &fakeIdentityV1{emails: []v1UserEmail{row("a2g1", "jdoe@example.test", true, true, true)}}
+			installIdentityStubs(t, v1, v2, identityTestUserSFID)
+			err := processEmailRemoved(context.Background(), identityTestEvent(t, identityEmailData{Email: "jdoe@example.test"}))
+			if !errors.Is(err, errIdentityRetryLater) {
+				t.Fatalf("err = %v, want errIdentityRetryLater", err)
+			}
+			if len(v1.writes) != 0 {
+				t.Fatalf("writes = %v", v1.writes)
+			}
+		})
+	}
+}
+
+func TestEmailRemovedRetriesWhenMovingPrimaryFails(t *testing.T) {
+	v1 := &fakeIdentityV1{
+		emails:     []v1UserEmail{row("a2g1", "jdoe@example.test", true, true, true), row("a2g2", "new@example.test", false, true, true)},
+		failBySFID: map[string]error{"a2g1": errors.New("user-service returned status 503")},
+	}
+	installIdentityStubs(t, v1, v2With("new@example.test", "new@example.test"), identityTestUserSFID)
+	evt := identityTestEvent(t, identityEmailData{Email: "jdoe@example.test"})
+	if err := processEmailRemoved(context.Background(), evt); err == nil || errors.Is(err, errIdentityPermanent) {
+		t.Fatalf("a failed demote must be retried: %v", err)
+	}
+	if !v1.find("jdoe@example.test").Active {
+		t.Fatal("the removed row must stay active until the primary has moved")
+	}
+	delete(v1.failBySFID, "a2g1")
+	if err := processEmailRemoved(context.Background(), evt); err != nil {
+		t.Fatal(err)
+	}
+	if p := v1.primaries(); len(p) != 1 || p[0] != "new@example.test" || v1.find("jdoe@example.test").Active {
+		t.Fatalf("primaries = %v, removed row = %+v", p, v1.find("jdoe@example.test"))
 	}
 }
 

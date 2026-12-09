@@ -41,10 +41,6 @@ const (
 	// so JetStream does not redeliver while a handler is still running. It
 	// covers the wait for the per-user lock as well as the handler.
 	identityEventsProcessingTimeout = 25 * time.Second
-
-	// identityEventsDefaultMaxDeliver is used when the bound consumer's
-	// MaxDeliver is not known (tests). It matches the chart value.
-	identityEventsDefaultMaxDeliver = 5
 )
 
 // identityRetryDelays are the NakWithDelay delays for the first, second and
@@ -282,11 +278,9 @@ func startIdentityEventConsumers(ctx context.Context, js jetstream.JetStream, c 
 			specLog.With("filters", filters).Error("identity event consumer is not filtered to its subject; handler not started")
 			continue
 		}
-		maxDeliver := identityEventsDefaultMaxDeliver
-		if info != nil {
-			maxDeliver = info.Config.MaxDeliver
-		}
-		handler := newIdentityEventsIngestHandler(map[string]identityEventProcessor{spec.subject: spec.proc}, maxDeliver)
+		// identityConsumerFilters returns no filter for a nil info, so info is
+		// set here. Retries are bounded by the durable's own MaxDeliver.
+		handler := newIdentityEventsIngestHandler(map[string]identityEventProcessor{spec.subject: spec.proc}, info.Config.MaxDeliver)
 		consumerName := spec.consumer
 		consumeCtx, err := consumer.Consume(handler, jetstream.PullMaxMessages(1), jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
 			logger.With(errKey, err, "consumer", consumerName).Error("identity event consumer error encountered")

@@ -276,3 +276,101 @@ func TestIdentityEventConsumerFilters(t *testing.T) {
 		t.Fatalf("multi filter: %v", got)
 	}
 }
+
+// startIdentityEventConsumers against a real broker: a paused handler's
+// durable is not bound and keeps its events, a durable filtered to another
+// subject or missing is skipped, and an enabled handler's retries are bounded
+// by its durable's MaxDeliver.
+func TestStartIdentityEventConsumersBindsOnlyEnabledMatchingDurables(t *testing.T) {
+	url := startCommitteeEventsTestBroker(t)
+	js := connectCommitteeEventsTestClient(t, url)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := js.CreateStream(ctx, jetstream.StreamConfig{
+		Name: identityEventsStreamName, Subjects: []string{"lfx-events.identity.>"}, Storage: jetstream.MemoryStorage,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	durable := func(name, filter string, maxDeliver int) {
+		t.Helper()
+		if _, err := js.CreateConsumer(ctx, identityEventsStreamName, jetstream.ConsumerConfig{
+			Durable: name, FilterSubject: filter, DeliverPolicy: jetstream.DeliverNewPolicy, AckPolicy: jetstream.AckExplicitPolicy,
+			AckWait: 30 * time.Second, MaxDeliver: maxDeliver, MaxAckPending: 1,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// MaxDeliver 1: a failed first delivery is terminated at once, where the
+	// chart's 5 would NAK it for a retry in 2s.
+	durable(identityConsumerEmailAdded, identitySubjectEmailAdded, 1)
+	durable(identityConsumerEmailRemoved, identitySubjectEmailRemoved, 5)
+	durable(identityConsumerPrimaryEmailChanged, identitySubjectEmailAdded, 5) // wrong filter
+	// The meeting durable is never created, so binding it fails.
+
+	var resolveCalls atomic.Int32
+	origResolve := resolveV1UserSFIDByUsernameFn
+	t.Cleanup(func() { resolveV1UserSFIDByUsernameFn = origResolve })
+	resolveV1UserSFIDByUsernameFn = func(context.Context, string) (string, error) {
+		resolveCalls.Add(1)
+		return "", errors.New("v1 database unavailable")
+	}
+
+	for _, subject := range []string{identitySubjectEmailAdded, identitySubjectEmailRemoved, identitySubjectPrimaryEmailChanged} {
+		if _, err := js.Publish(ctx, subject, []byte(testIdentityEnvelope)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	started := startIdentityEventConsumers(ctx, js, &Config{
+		IdentityEmailAddedSyncEnabled:   true,
+		IdentityEmailRemovedSyncEnabled: false,
+		IdentityPrimaryEmailSyncEnabled: true,
+		IdentityMeetingEmailSyncEnabled: true,
+	})
+	t.Cleanup(func() {
+		for _, c := range started {
+			c.Stop()
+		}
+	})
+	if len(started) != 1 {
+		t.Fatalf("started %d consumers, want only the email_added one", len(started))
+	}
+
+	info := func(name string) *jetstream.ConsumerInfo {
+		t.Helper()
+		c, err := js.Consumer(ctx, identityEventsStreamName, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		i, err := c.Info(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return i
+	}
+
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for {
+		added := info(identityConsumerEmailAdded)
+		if added.Delivered.Consumer == 1 && added.NumAckPending == 0 && added.AckFloor.Consumer == 1 {
+			if added.NumRedelivered != 0 {
+				t.Fatalf("email_added redelivered %d times, want termination on delivery 1", added.NumRedelivered)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("email_added was not terminated on its first delivery: delivered=%d ack_pending=%d ack_floor=%d",
+				added.Delivered.Consumer, added.NumAckPending, added.AckFloor.Consumer)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := resolveCalls.Load(); n != 1 {
+		t.Fatalf("processor ran %d times, want 1", n)
+	}
+
+	for _, name := range []string{identityConsumerEmailRemoved, identityConsumerPrimaryEmailChanged} {
+		if i := info(name); i.Delivered.Consumer != 0 || i.NumPending != 1 {
+			t.Fatalf("%s: delivered=%d pending=%d, want its event left in the stream", name, i.Delivered.Consumer, i.NumPending)
+		}
+	}
+}

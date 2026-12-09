@@ -608,7 +608,7 @@ Each event type has its own durable NACK `Consumer`, defined in this chart (`nat
 | Flag | Consumer | Filter subject | v1 change |
 | --- | --- | --- | --- |
 | `IDENTITY_EMAIL_ADDED_SYNC_ENABLED` | `v1-sync-helper-identity-email-added` | `lfx-events.identity.email_added` | Inserts or reactivates the alternate email (active, verified) |
-| `IDENTITY_EMAIL_REMOVED_SYNC_ENABLED` | `v1-sync-helper-identity-email-removed` | `lfx-events.identity.email_removed` | Deactivates the alternate email |
+| `IDENTITY_EMAIL_REMOVED_SYNC_ENABLED` | `v1-sync-helper-identity-email-removed` | `lfx-events.identity.email_removed` | Deactivates the alternate email; if it is still the v1 primary, first moves the v1 primary to the v2 primary |
 | `IDENTITY_PRIMARY_EMAIL_SYNC_ENABLED` | `v1-sync-helper-identity-primary-email-changed` | `lfx-events.identity.primary_email_changed` | Promotes the new primary and demotes every other primary row |
 | `IDENTITY_MEETING_EMAIL_SYNC_ENABLED` | `v1-sync-helper-identity-meeting-email-changed` | `lfx-events.identity.meeting_email_changed` | Sets, changes or deletes the `Meeting` email preference |
 
@@ -620,7 +620,7 @@ Each consumer delivers one event at a time (`maxAckPending: 1`), in stream order
 
 1. Deploy with all four flags `"false"`. The consumers are created with `deliverPolicy: new`, so they start at the first event published after they exist; earlier drift is not replayed.
 2. Enable the remove, primary and meeting handlers.
-3. Enable the add handler only at the Self Serve cutover (lfx-self-serve-ops#2145), when Self Serve stops writing v1 emails itself. Until then both would add the same row.
+3. Enable the add handler only at the Self Serve cutover (lfx-self-serve-ops#2145), when Self Serve stops writing v1 emails itself. Until then both would add the same row. The add consumer then works through every `email_added` event since step 1, so pause the meeting handler first and enable it again once the add consumer has no pending events. A meeting change waits for its address's v1 row and is terminated after five deliveries (about 72s).
 
 **Go-live prerequisites:** the auth service publishes the identity events in the environment (lfx-v2-auth-service PR #132); this service's NATS user may consume the `identity_events` stream (lfx-self-serve-ops#1184); and the v1 user-service authorizes this service's M2M client for the email and preference routes.
 

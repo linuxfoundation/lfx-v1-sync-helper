@@ -153,9 +153,12 @@ func processEmailAdded(ctx context.Context, evt identityEvent) error {
 
 // processEmailRemoved applies lfx-events.identity.email_removed: the v1 row
 // is deactivated (Active false). It is stale when v2 holds the address as
-// verified again. A row that is still primary in v1 means the
-// primary_email_changed that precedes the removal has not been applied yet,
-// so the event is retried later.
+// verified again. A row that is still primary in v1 cannot be deactivated
+// first: the v1 primary is moved to v2's current primary (as
+// processPrimaryEmailChanged does), then the row is deactivated. This does
+// not wait for a primary_email_changed event, which may lag, be paused, or
+// never come (v1 and v2 already disagreed on the primary before the removal).
+// The event is retried later only when v2 has no verified primary to move to.
 func processEmailRemoved(ctx context.Context, evt identityEvent) error {
 	log := identityHandlerLog(evt, "email_removed")
 	email, err := decodeIdentityEmail(evt)
@@ -187,7 +190,20 @@ func processEmailRemoved(ctx context.Context, evt identityEvent) error {
 		return nil
 	}
 	if row.IsPrimary {
-		return fmt.Errorf("%w: removed address is still primary in v1; waiting for the primary change", errIdentityRetryLater)
+		// The removed address is not verified in v2 (checked above), so a
+		// verified v2 primary is always another address.
+		v2Primary := account.Verified[account.Primary]
+		if account.Primary == "" || v2Primary == "" {
+			return fmt.Errorf("%w: removed address is still primary in v1 and v2 has no verified primary", errIdentityRetryLater)
+		}
+		primaryRow, demoted, err := convergeV1Primary(ctx, sfid, emails, v2Primary, log)
+		if err != nil {
+			return fmt.Errorf("move the v1 primary before removal: %w", err)
+		}
+		if primaryRow == nil {
+			return nil
+		}
+		log.With("email_sfid", primaryRow.ID, "demoted", demoted).InfoContext(ctx, "v1 primary moved to the v2 primary before removal")
 	}
 	if err := patchV1UserEmailBySFID(ctx, sfid, row.ID, v1EmailPatch{
 		EmailAddress: row.EmailAddress,
@@ -245,22 +261,41 @@ func processPrimaryEmailChanged(ctx context.Context, evt identityEvent) error {
 		return nil
 	}
 
-	// Step 1: insert the new address. PATCH /emails cannot set the primary,
-	// so the row is promoted by its SFID below.
+	newRow, demoted, err := convergeV1Primary(ctx, sfid, emails, newEmail, log)
+	if err != nil || newRow == nil {
+		return err
+	}
+	log.With("email_sfid", newRow.ID, "demoted", demoted).InfoContext(ctx, "primary address changed in v1")
+	return nil
+}
+
+// convergeV1Primary makes address the only primary v1 row, given the user's
+// current v1 rows (emails), in the steps processPrimaryEmailChanged describes:
+// insert the address if missing, promote it by its SFID, then demote every
+// other primary row by its SFID. It returns the primary row and the number of
+// rows demoted. A nil row with a nil error means the v1 user is gone (404,
+// already logged): the caller ACKs the event.
+func convergeV1Primary(ctx context.Context, sfid string, emails []v1UserEmail, address string, log *slog.Logger) (*v1UserEmail, int, error) {
+	newRow := findV1Email(emails, address)
+
+	// Step 1: insert the address. PATCH /emails cannot set the primary, so
+	// the row is promoted by its SFID below.
 	if newRow == nil {
 		if err := patchV1UserEmails(ctx, sfid, []v1EmailPatch{{
-			EmailAddress: newEmail,
+			EmailAddress: address,
 			Active:       boolPtr(true),
 			IsVerified:   boolPtr(true),
 		}}); err != nil {
-			return fmt.Errorf("insert new primary address in v1: %w", err)
+			return nil, 0, fmt.Errorf("insert new primary address in v1: %w", err)
 		}
+		var ok bool
+		var err error
 		emails, ok, err = readIdentityV1Emails(ctx, sfid, log)
 		if err != nil || !ok {
-			return err
+			return nil, 0, err
 		}
-		if newRow = findV1Email(emails, newEmail); newRow == nil {
-			return errors.New("new primary address not found in v1 after insert")
+		if newRow = findV1Email(emails, address); newRow == nil {
+			return nil, 0, errors.New("new primary address not found in v1 after insert")
 		}
 	}
 
@@ -272,7 +307,7 @@ func processPrimaryEmailChanged(ctx context.Context, evt identityEvent) error {
 			Active:       boolPtr(true),
 			IsVerified:   boolPtr(true),
 		}); err != nil {
-			return fmt.Errorf("promote new primary address in v1: %w", err)
+			return nil, 0, fmt.Errorf("promote new primary address in v1: %w", err)
 		}
 	}
 
@@ -287,12 +322,11 @@ func processPrimaryEmailChanged(ctx context.Context, evt identityEvent) error {
 			EmailAddress: row.EmailAddress,
 			IsPrimary:    boolPtr(false),
 		}); err != nil {
-			return fmt.Errorf("demote previous primary address in v1: %w", err)
+			return nil, 0, fmt.Errorf("demote previous primary address in v1: %w", err)
 		}
 		demoted++
 	}
-	log.With("email_sfid", newRow.ID, "demoted", demoted).InfoContext(ctx, "primary address changed in v1")
-	return nil
+	return newRow, demoted, nil
 }
 
 // countV1Primaries counts the rows flagged primary.
