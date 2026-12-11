@@ -126,6 +126,10 @@ LIMIT 1`, userSfid).Scan(qCtx, &pref.Address, &pref.IsActive, &pref.IsDeleted)
 // getMeetingEmailPreferenceFn is injectable for tests.
 var getMeetingEmailPreferenceFn = dbGetMeetingEmailPreference
 
+// lookupMeetingEmailUserRowFn reads the resolved v1 user's merged_user row for
+// its stored username. Injectable for tests.
+var lookupMeetingEmailUserRowFn = dbLookupMergedUserRowBySFID
+
 // auth0EmailConnection is the Auth0 connection of linked passwordless e-mail
 // identities.
 const auth0EmailConnection = "email"
@@ -247,6 +251,17 @@ func migrateMeetingEmailForUser(ctx context.Context, username string, dryRun boo
 	if skip, ok := v1MeetingEmailSkip(pref, found); ok {
 		row.Outcome = skip
 		return row, nil
+	}
+
+	// The v1 lookup ignores case but mapUsernameToAuthSub does not, so derive
+	// the Auth0 ID from the stored username, as the skills sync does. A blank
+	// stored username keeps the listed one.
+	v1User, err := lookupMeetingEmailUserRowFn(ctx, userSfid)
+	if err != nil {
+		return row, fmt.Errorf("reading v1 username: %w", err)
+	}
+	if v1User != nil && v1User.Username.Valid && v1User.Username.String != "" {
+		row.Auth0UserID = mapUsernameToAuthSub(v1User.Username.String)
 	}
 
 	user, err := fetchAuth0User(ctx, row.Auth0UserID)

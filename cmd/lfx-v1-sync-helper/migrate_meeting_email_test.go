@@ -254,9 +254,9 @@ const meetingEmailFixtureUsers = "writer\nblocked\n# comment\n\nalready\ndiffers
 
 func setupMeetingEmailMigration(t *testing.T) *meetingEmailMigrationFixture {
 	t.Helper()
-	origResolve, origPref, origUsers, origLimiter, origLogger := resolveUniqueUserSFIDByUsernameFn, getMeetingEmailPreferenceFn, auth0Users, auth0RateLimiter, logger
+	origResolve, origPref, origUserRow, origUsers, origLimiter, origLogger := resolveUniqueUserSFIDByUsernameFn, getMeetingEmailPreferenceFn, lookupMeetingEmailUserRowFn, auth0Users, auth0RateLimiter, logger
 	t.Cleanup(func() {
-		resolveUniqueUserSFIDByUsernameFn, getMeetingEmailPreferenceFn, auth0Users, auth0RateLimiter, logger = origResolve, origPref, origUsers, origLimiter, origLogger
+		resolveUniqueUserSFIDByUsernameFn, getMeetingEmailPreferenceFn, lookupMeetingEmailUserRowFn, auth0Users, auth0RateLimiter, logger = origResolve, origPref, origUserRow, origUsers, origLimiter, origLogger
 	})
 	auth0RateLimiter = rate.NewLimiter(rate.Inf, 1)
 
@@ -292,6 +292,11 @@ func setupMeetingEmailMigration(t *testing.T) *meetingEmailMigrationFixture {
 		default:
 			return livePref(strings.ToUpper(username[:1]) + username[1:] + "@Example.ORG"), true, nil
 		}
+	}
+
+	// The stored v1 username is the listed one, so Auth0 IDs are unchanged.
+	lookupMeetingEmailUserRowFn = func(_ context.Context, userSfid string) (*mergedUserRow, error) {
+		return &mergedUserRow{SFID: userSfid, Username: sql.NullString{String: strings.TrimPrefix(userSfid, "sfid-"), Valid: true}}, nil
 	}
 
 	sub := mapUsernameToAuthSub
@@ -424,6 +429,63 @@ func TestMigrateMeetingEmailsFromFileLive(t *testing.T) {
 	// The Auth0 rejection of updateerr echoes an address; only its status is logged.
 	if !strings.Contains(logged, "Auth0 status 429") {
 		t.Errorf("log lacks the Auth0 update status:\n%s", logged)
+	}
+}
+
+// TestMigrateMeetingEmailForUserStoredUsername checks that the Auth0 ID comes
+// from the stored v1 username, since the v1 lookup ignores case and the Auth0
+// ID does not.
+func TestMigrateMeetingEmailForUserStoredUsername(t *testing.T) {
+	cases := []struct {
+		name       string
+		stored     sql.NullString
+		lookupErr  error
+		wantID     string
+		wantErr    bool
+		wantUpdate bool
+	}{
+		{name: "stored casing", stored: sql.NullString{String: "Alice", Valid: true}, wantID: "auth0|Alice", wantUpdate: true},
+		{name: "blank stored username keeps the listed one", stored: sql.NullString{}, wantID: "auth0|alice", wantUpdate: true},
+		{name: "lookup error fails the user", lookupErr: errors.New("synthetic merged_user failure"), wantID: "auth0|alice", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := setupMeetingEmailMigration(t)
+			lookupMeetingEmailUserRowFn = func(_ context.Context, userSfid string) (*mergedUserRow, error) {
+				if userSfid != "sfid-alice" {
+					t.Errorf("merged_user lookup for %q, want sfid-alice", userSfid)
+				}
+				if tc.lookupErr != nil {
+					return nil, tc.lookupErr
+				}
+				return &mergedUserRow{SFID: userSfid, Username: tc.stored}, nil
+			}
+			for _, id := range []string{"auth0|Alice", "auth0|alice"} {
+				u := meetingEmailAuth0User("alice@example.org", true, nil)
+				u.ID = auth0.String(id)
+				fx.auth0.users[id] = u
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), syncUserTimeout)
+			defer cancel()
+			row, err := migrateMeetingEmailForUser(ctx, "alice", false)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if row.Username != "alice" || row.Auth0UserID != tc.wantID {
+				t.Errorf("row = (%s, %s), want (alice, %s)", row.Username, row.Auth0UserID, tc.wantID)
+			}
+			wantUpdates := ""
+			if tc.wantUpdate {
+				wantUpdates = tc.wantID
+				if row.Outcome != meetingEmailWritten {
+					t.Errorf("outcome = %s, want %s", row.Outcome, meetingEmailWritten)
+				}
+			}
+			if got := strings.Join(fx.auth0.updateIDs, ","); got != wantUpdates {
+				t.Errorf("Update targets = %q, want %q", got, wantUpdates)
+			}
+		})
 	}
 }
 
