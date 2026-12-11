@@ -454,6 +454,20 @@ func TestPrimaryEmailChangedStaleWhenV2PrimaryDiffers(t *testing.T) {
 	}
 }
 
+func TestPrimaryEmailChangedStaleWhenV2PrimaryUnverified(t *testing.T) {
+	v1 := &fakeIdentityV1{emails: []v1UserEmail{row("a2g1", "old@example.test", true, true, true), row("a2g2", "new@example.test", false, false, false)}}
+	installIdentityStubs(t, v1, v2With("new@example.test", "old@example.test"), identityTestUserSFID)
+	if err := processPrimaryEmailChanged(context.Background(), identityTestEvent(t, identityEmailChangeData{OldEmail: "old@example.test", NewEmail: "new@example.test"})); err != nil {
+		t.Fatal(err)
+	}
+	if len(v1.writes) != 0 {
+		t.Fatalf("an unverified v2 primary must not be written to v1: %v", v1.writes)
+	}
+	if n := v1.find("new@example.test"); n.IsVerified || n.Active || n.IsPrimary {
+		t.Fatalf("new row = %+v, want unchanged", n)
+	}
+}
+
 func TestPrimaryEmailChangedMalformedData(t *testing.T) {
 	installIdentityStubs(t, &fakeIdentityV1{}, v2With(""), identityTestUserSFID)
 	if err := processPrimaryEmailChanged(context.Background(), identityTestEvent(t, identityEmailChangeData{OldEmail: "old@example.test"})); !errors.Is(err, errIdentityMalformed) {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -160,7 +161,7 @@ func TestV1UserEmailsStatusMapping(t *testing.T) {
 				if errors.Is(err, errV1UserServiceNotFound) != tt.wantNotFound {
 					t.Fatalf("not found = %v, want %v (%v)", errors.Is(err, errV1UserServiceNotFound), tt.wantNotFound, err)
 				}
-				if containsEmail(err.Error()) {
+				if strings.Contains(err.Error(), "@") {
 					t.Fatal("errors must not carry the response body")
 				}
 			})
@@ -176,13 +177,4 @@ func TestV1UserEmailsEscapesPathSegments(t *testing.T) {
 	if got := requests()[0].path; got != "/user-service/v1/users/a%2Fb" {
 		t.Fatalf("path = %s", got)
 	}
-}
-
-func containsEmail(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] == '@' {
-			return true
-		}
-	}
-	return false
 }

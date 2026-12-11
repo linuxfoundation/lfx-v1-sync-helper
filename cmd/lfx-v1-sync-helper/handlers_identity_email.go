@@ -216,7 +216,9 @@ func processEmailRemoved(ctx context.Context, evt identityEvent) error {
 }
 
 // processPrimaryEmailChanged applies lfx-events.identity.primary_email_changed.
-// It is stale when v2's primary is no longer new_email. The v1 user-service
+// It is stale when v2's primary is no longer new_email, or when v2 does not
+// hold new_email as verified: the steps below mark the v1 row verified, so an
+// unverified v2 primary is never written. The v1 user-service
 // has no route that moves the primary in one write (PATCH /emails keeps every
 // stored primary flag), so v1 is converged in steps:
 //  1. insert new_email as an active, verified row if v1 has none;
@@ -246,8 +248,13 @@ func processPrimaryEmailChanged(ctx context.Context, evt identityEvent) error {
 	if err != nil || !ok {
 		return err
 	}
-	if account.Primary != strings.ToLower(newEmail) {
+	newKey := strings.ToLower(newEmail)
+	if account.Primary != newKey {
 		log.InfoContext(ctx, "v2 primary is no longer the new address, skipping as stale")
+		return nil
+	}
+	if _, verified := account.Verified[newKey]; !verified {
+		log.InfoContext(ctx, "new primary address is not verified in v2, skipping as stale")
 		return nil
 	}
 

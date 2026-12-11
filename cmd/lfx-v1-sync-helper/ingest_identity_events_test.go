@@ -200,6 +200,68 @@ func TestIdentityEventHandlerSerializesPerUser(t *testing.T) {
 	}
 }
 
+// heartbeatIdentityMsg counts InProgress calls on an identity test message.
+type heartbeatIdentityMsg struct {
+	*identityTestMsg
+	inProgress atomic.Int32
+}
+
+func (m *heartbeatIdentityMsg) InProgress() error {
+	m.inProgress.Add(1)
+	return nil
+}
+
+// TestIdentityEventHandlerHeartbeatsDuringLockWaitAndProcessing checks that a
+// delivery blocked on the per-user lock, and then on a slow processor, keeps
+// sending InProgress so it does not outlive AckWait, and that the heartbeat
+// has stopped by the time the message is ACKed.
+func TestIdentityEventHandlerHeartbeatsDuringLockWaitAndProcessing(t *testing.T) {
+	origInterval := kvConsumerHeartbeatInterval
+	kvConsumerHeartbeatInterval = 5 * time.Millisecond
+	t.Cleanup(func() { kvConsumerHeartbeatInterval = origInterval })
+
+	msg := &heartbeatIdentityMsg{identityTestMsg: newIdentityTestMsg(identitySubjectEmailAdded, testIdentityEnvelope, 1)}
+	waitForHeartbeats := func(min int32) int32 {
+		deadline := time.Now().Add(2 * time.Second)
+		for msg.inProgress.Load() < min && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		return msg.inProgress.Load()
+	}
+
+	var duringProc int32
+	handler := newIdentityEventsIngestHandler(identityProcs(func(context.Context, identityEvent) error {
+		before := msg.inProgress.Load()
+		duringProc = waitForHeartbeats(before+2) - before
+		return nil
+	}), 5)
+
+	unlock := identityUserLocks.Lock("auth0|identitytest")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handler(msg)
+	}()
+	if got := waitForHeartbeats(2); got < 2 {
+		unlock()
+		t.Fatalf("InProgress called %d times while waiting for the lock, want at least 2", got)
+	}
+	unlock()
+	<-done
+
+	if duringProc < 2 {
+		t.Fatalf("InProgress called %d times during processing, want at least 2", duringProc)
+	}
+	if !msg.acked || msg.nacked || msg.termed {
+		t.Fatalf("want ACK only, got acked=%v nacked=%v termed=%v", msg.acked, msg.nacked, msg.termed)
+	}
+	atAck := msg.inProgress.Load()
+	time.Sleep(50 * time.Millisecond)
+	if got := msg.inProgress.Load(); got != atAck {
+		t.Fatalf("InProgress called %d times after ACK, want 0", got-atAck)
+	}
+}
+
 func TestIdentityEventHandlerAllowsDifferentUsersConcurrently(t *testing.T) {
 	release := make(chan struct{})
 	started := make(chan string, 2)

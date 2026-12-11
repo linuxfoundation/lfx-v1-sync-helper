@@ -149,8 +149,10 @@ func newIdentityEventsIngestHandler(procs map[string]identityEventProcessor, max
 		subject := msg.Subject()
 		eventLog := logger.With("subject", subject, "msg_id", identityMsgID(msg))
 
-		// The deadline starts before the lock wait, so the whole delivery
-		// stays inside AckWait.
+		// The deadline starts before the lock wait. It cannot interrupt the
+		// lock wait itself or an Auth0 token fetch (bounded separately by
+		// v1TokenFetchTimeout), so an InProgress heartbeat below keeps the
+		// delivery from outliving AckWait and being redelivered mid-flight.
 		ctx, cancel := context.WithTimeout(context.Background(), identityEventsProcessingTimeout)
 		defer cancel()
 
@@ -169,16 +171,25 @@ func newIdentityEventsIngestHandler(procs map[string]identityEventProcessor, max
 		}
 		eventLog = eventLog.With("user", redactIdentitySub(evt.User.Sub))
 
-		unlock := identityUserLocks.Lock(evt.User.Sub)
-		defer unlock()
+		// The per-user lock is held until the ACK/NAK/Term below.
+		unlock := func() {}
+		defer func() { unlock() }()
 
+		// The heartbeat covers the lock wait and the processor, and has
+		// stopped (stopHeartbeat waits for its goroutine) before the
+		// ACK/NAK/Term below, as in kvMessageHandler.
 		var procErr error
-		if ctx.Err() != nil {
-			// The lock wait used the whole deadline; try again later.
-			procErr = fmt.Errorf("waiting for the per-user lock: %w", ctx.Err())
-		} else {
+		stopHeartbeat := startInProgressHeartbeat(msg, subject)
+		func() {
+			defer stopHeartbeat()
+			unlock = identityUserLocks.Lock(evt.User.Sub)
+			if ctx.Err() != nil {
+				// The lock wait used the whole deadline; try again later.
+				procErr = fmt.Errorf("waiting for the per-user lock: %w", ctx.Err())
+				return
+			}
 			procErr = proc(ctx, evt)
-		}
+		}()
 
 		switch {
 		case procErr == nil:
