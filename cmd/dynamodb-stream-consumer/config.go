@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/linuxfoundation/lfx-v1-sync-helper/internal/deadletter"
 )
 
 // Config holds all configuration values for the dynamodb-stream-consumer service.
@@ -24,6 +26,11 @@ type Config struct {
 
 	// Checkpoint KV bucket name
 	CheckpointBucket string
+
+	// DLQSubject is where a record that cannot be published is dead-lettered
+	// (default: dlq.v1_sync_helper.dynamodb_publish; lfx-self-serve-ops#2019).
+	// It must be captured by the dead-letter stream.
+	DLQSubject string
 
 	// AWS configuration
 	AWSRegion     string
@@ -76,6 +83,7 @@ func LoadConfig() (*Config, error) {
 		NATSStreamName:       os.Getenv("NATS_STREAM_NAME"),
 		NATSSubjectPrefix:    os.Getenv("NATS_SUBJECT_PREFIX"),
 		CheckpointBucket:     os.Getenv("CHECKPOINT_BUCKET"),
+		DLQSubject:           os.Getenv("DLQ_SUBJECT"),
 		AWSRegion:            os.Getenv("AWS_REGION"),
 		AssumeRoleARN:        os.Getenv("AWS_ASSUME_ROLE_ARN"),
 		Tables:               tables,
@@ -98,6 +106,14 @@ func LoadConfig() (*Config, error) {
 	}
 	if cfg.CheckpointBucket == "" {
 		cfg.CheckpointBucket = "dynamodb-stream-checkpoints"
+	}
+	if cfg.DLQSubject == "" {
+		cfg.DLQSubject = deadletter.Subject(deadletter.SourceDynamoDBPublish)
+	}
+	// The dead-letter stream only captures dlq.v1_sync_helper.>; a subject
+	// outside it would make every dead-letter publish fail and stall its shard.
+	if err := validateDLQSubject(cfg.DLQSubject); err != nil {
+		return nil, err
 	}
 	if cfg.AWSRegion == "" {
 		cfg.AWSRegion = "us-west-2"
@@ -130,4 +146,19 @@ func parseIntEnv(envVar string, defaultVal int) int {
 		return defaultVal
 	}
 	return v
+}
+
+// validateDLQSubject checks that subject is a literal subject the dead-letter
+// stream captures (deadletter.SubjectPrefix + ".>").
+func validateDLQSubject(subject string) error {
+	rest, ok := strings.CutPrefix(subject, deadletter.SubjectPrefix+".")
+	if !ok || rest == "" {
+		return fmt.Errorf("DLQ_SUBJECT %q must be under %s.>", subject, deadletter.SubjectPrefix)
+	}
+	for _, token := range strings.Split(rest, ".") {
+		if token == "" || token == "*" || token == ">" || strings.ContainsAny(token, " \t\r\n") {
+			return fmt.Errorf("DLQ_SUBJECT %q must be a literal NATS subject", subject)
+		}
+	}
+	return nil
 }

@@ -59,11 +59,20 @@ images the sync-helper does not read:
 Dropped images are listed in the event's `images_omitted` field and logged at
 WARN. If the event still does not fit (an `INSERT`/`MODIFY` whose `new_image`
 alone is too large), the consumer logs an ERROR,
-`skipping unpublishable DynamoDB stream record; it must be reconciled manually`,
+`skipping unpublishable DynamoDB stream record; dead-lettering it for manual reconciliation`,
 with `table`, `shard_id`, `sequence_number`, `event_id`, `event_name`, `keys`,
-`encoded_size` and `max_payload`, then advances the checkpoint. Alert on this
-message. There is no dead-letter store: the log is the record of what was
-skipped.
+`encoded_size` and `max_payload`. It then publishes a metadata-only record (a
+`deadletter.PublishFailure`: table, shard, sequence number, event id and name,
+keys, reason and error, never the images) to `DLQ_SUBJECT`
+(`dlq.v1_sync_helper.dynamodb_publish` by default, reason
+`unpublishable_record`). A record without a sequence number is dead-lettered the
+same way (reason `missing_sequence_number`) and not checkpointed.
+
+The checkpoint advances only after the dead-letter publish succeeds. A failed
+dead-letter publish is retried with the same backoff, so a missing dead-letter
+stream stalls the shard rather than losing the record. Dead-letter records are
+never replayed automatically; re-sync the item from DynamoDB. See
+[the dead-letter runbook](../../docs/dead-letter-runbook.md).
 
 ### Deduplication
 
@@ -74,7 +83,10 @@ duplicates on the NATS side.
 
 ## NATS resources
 
-The service creates both resources on startup if they do not already exist.
+The service creates these three resources on startup if they do not already
+exist. The dead-letter stream is shared with the sync-helper, which also
+creates it; in deployed environments the Helm chart owns it
+(`natsResources.stream_dead_letter`).
 
 ### JetStream stream
 
@@ -113,6 +125,22 @@ Pre-create with the NATS CLI:
 ```bash
 nats kv add dynamodb-stream-checkpoints --history 1 --storage file
 ```
+
+### JetStream stream (dead letters)
+
+| Setting | Value |
+|---|---|
+| Name | `dlq_v1_sync_helper` |
+| Subjects | `dlq.v1_sync_helper.>` |
+| Retention | Limits |
+| Max age | 30 days |
+| Duplicate window | 2 minutes |
+| Storage | File |
+| Compression | S2 |
+
+Each dead-letter record carries a `Nats-Msg-Id` of
+`dynamodb_publish:<table>:<shard>:<sequence number>`, so a restart that
+re-publishes the same failure is deduplicated.
 
 ## Event format
 
@@ -162,6 +190,7 @@ All configuration is via environment variables.
 | `NATS_STREAM_NAME` | `dynamodb_streams` | JetStream stream name |
 | `NATS_SUBJECT_PREFIX` | `dynamodb_streams` | Subject prefix |
 | `CHECKPOINT_BUCKET` | `dynamodb-stream-checkpoints` | NATS KV bucket for checkpoints |
+| `DLQ_SUBJECT` | `dlq.v1_sync_helper.dynamodb_publish` | Subject for dead-lettered records. Must be a literal subject (no wildcards) under `dlq.v1_sync_helper.>`; the service refuses to start otherwise |
 | `START_FROM_LATEST` | `false` | If `true`, new shards start from `LATEST` instead of `TRIM_HORIZON` |
 | `POLL_INTERVAL_MS` | `1000` | Milliseconds to wait between polls when a shard is caught up |
 | `SHARD_REFRESH_INTERVAL_SEC` | `10` | Seconds between shard discovery runs per table |

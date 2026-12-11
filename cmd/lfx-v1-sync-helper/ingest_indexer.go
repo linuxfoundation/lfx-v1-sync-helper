@@ -43,11 +43,11 @@ func processCommitteeIndexingEvent(ctx context.Context, subject string, data []b
 	var event indexingEvent
 	if err := json.Unmarshal(data, &event); err != nil {
 		logger.With(errKey, err, "subject", subject).ErrorContext(ctx, "failed to unmarshal committee indexing event")
-		return nil // permanent: bad payload, retrying won't help
+		return invalidIndexingEvent(err) // permanent: bad payload, retrying won't help
 	}
 	// ids become KV keys; reject malformed ones before any lookup (lfx-self-serve-ops#1933).
 	if rejectIndexingEventIDs(ctx, subject, event, nil) {
-		return nil // permanent
+		return errInvalidIndexingEventID // permanent
 	}
 
 	logger.With(
@@ -61,11 +61,11 @@ func processCommitteeIndexingEvent(ctx context.Context, subject string, data []b
 		if err := json.Unmarshal(event.Body, &body); err != nil {
 			logger.With(errKey, err, "committee_uid", event.ObjectID).
 				ErrorContext(ctx, "failed to unmarshal committee event body, skipping")
-			return nil // permanent
+			return invalidIndexingEvent(err) // permanent
 		}
 	}
 	if rejectIndexingEventIDs(ctx, subject, event, body.Data, "project_uid", "parent_uid") {
-		return nil // permanent
+		return errInvalidIndexingEventID // permanent
 	}
 
 	switch event.Action {
@@ -180,11 +180,11 @@ func processCommitteeMemberIndexingEvent(ctx context.Context, subject string, da
 	var event indexingEvent
 	if err := json.Unmarshal(data, &event); err != nil {
 		logger.With(errKey, err, "subject", subject).ErrorContext(ctx, "failed to unmarshal committee member indexing event")
-		return nil // permanent: bad payload, retrying won't help
+		return invalidIndexingEvent(err) // permanent: bad payload, retrying won't help
 	}
 	// ids become KV keys; reject malformed ones before any lookup (lfx-self-serve-ops#1933).
 	if rejectIndexingEventIDs(ctx, subject, event, nil) {
-		return nil // permanent
+		return errInvalidIndexingEventID // permanent
 	}
 
 	logger.With(
@@ -197,11 +197,12 @@ func processCommitteeMemberIndexingEvent(ctx context.Context, subject string, da
 	if len(event.Body) > 0 {
 		if err := json.Unmarshal(event.Body, &body); err != nil {
 			logger.With(errKey, err, "member_uid", event.ObjectID).
-				WarnContext(ctx, "failed to unmarshal committee member event body, proceeding without body data")
+				ErrorContext(ctx, "failed to unmarshal committee member event body, skipping")
+			return invalidIndexingEvent(err) // permanent
 		}
 	}
 	if rejectIndexingEventIDs(ctx, subject, event, body.Data, "committee_uid") {
-		return nil // permanent
+		return errInvalidIndexingEventID // permanent
 	}
 
 	switch event.Action {

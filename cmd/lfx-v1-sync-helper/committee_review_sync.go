@@ -600,7 +600,7 @@ func processCommitteeReviewEvent(ctx context.Context, data []byte) error {
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(data, &event); err != nil {
-		return fmt.Errorf("decoding committee review event: %w", err)
+		return invalidIndexingEvent(fmt.Errorf("decoding committee review event: %w", err))
 	}
 	if event.EventType != "committee_settings.updated" || event.Data.CommitteeUID == "" ||
 		event.Data.UpdatedBy == "" || strings.HasSuffix(event.Data.UpdatedBy, "@clients") ||

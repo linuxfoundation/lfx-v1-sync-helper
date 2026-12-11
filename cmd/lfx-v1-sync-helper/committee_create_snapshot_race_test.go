@@ -120,14 +120,15 @@ func TestCommitteeDispatchSnapshotRecheckDoesNotHideConflicts(t *testing.T) {
 				}
 				return read(ctx, project, name)
 			}
+			useFakeDLQ(t)
 			msg := &fakeMsg{subject: "lfx.committee.created", data: event, deliveries: 2}
 			newCommitteeEventsIngestHandler(processCommitteeIndexingEvent, processCommitteeMemberIndexingEvent, processCommitteeSettingsIndexingEvent)(msg)
 			if kind == "read unavailable" {
 				if msg.nakCalls != 1 || msg.ackCalls != 0 {
 					t.Fatalf("unavailable recheck must retry: %+v", msg)
 				}
-			} else if msg.ackCalls != 1 || msg.nakCalls != 0 {
-				t.Fatalf("genuine/identity conflict must remain manual: %+v", msg)
+			} else if msg.ackCalls != 0 || msg.nakCalls != 0 || msg.termReason != "manual_reconciliation" {
+				t.Fatalf("genuine/identity conflict must remain manual (dead-lettered): %+v", msg)
 			}
 			if len(h.recordedRequests()) != 0 {
 				t.Fatal("candidate/recheck allowed POST")

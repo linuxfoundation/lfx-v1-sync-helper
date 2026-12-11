@@ -1,0 +1,77 @@
+# Copyright The Linux Foundation and each contributor to LFX.
+# SPDX-License-Identifier: MIT
+#
+# One-shot Job to inspect and replay the dead-letter stream
+# (dlq_v1_sync_helper, lfx-self-serve-ops#2019). Follow
+# docs/dead-letter-runbook.md: fix the cause of the failures before a live
+# replay, or the replayed messages are dead-lettered again.
+#
+# One-shot: this manifest is applied manually via kubectl apply — it is NOT
+# managed by argocd and runs on demand only.
+#
+# Dry run: args below default to --dry-run, which logs every selected record
+# (subject, stream sequence, class, reason, error; never the payload) and
+# writes nothing. For the live run, remove --dry-run and narrow the run with
+# --dlq-seq <seq,...> and/or --dlq-source <kv|wal|dynamodb|committee_events>.
+# A replayed record is deleted from the dead-letter stream; superseded,
+# not-replayable and missing-source records are kept for manual review.
+# Without --dlq-seq, committee_events records, WAL/DynamoDB deletes and
+# DynamoDB upserts without a parseable known timestamp are held back
+# (needs_review): check the current state, then list them with --dlq-seq.
+#
+# Credentials: --replay-dead-letters uses LoadMinimalConfig and never opens the
+# v1-mappings store or any API client; it only needs NATS.
+#
+# Deploy with:
+#   kubectl --context lfx-v2-prod -n v1-sync-helper apply -f manifests/replay-dead-letters-job.yaml
+#
+# Monitor:
+#   kubectl --context lfx-v2-prod -n v1-sync-helper logs -f --timestamps=true job/replay-dead-letters
+#
+# Clean up (auto-cleans after 1h via ttlSecondsAfterFinished):
+#   kubectl --context lfx-v2-prod -n v1-sync-helper delete job replay-dead-letters
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: replay-dead-letters
+  namespace: v1-sync-helper
+  labels:
+    app.kubernetes.io/name: lfx-v1-sync-helper
+    app.kubernetes.io/component: replay
+spec:
+  ttlSecondsAfterFinished: 3600
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: lfx-v1-sync-helper
+        app.kubernetes.io/component: replay
+    spec:
+      restartPolicy: Never
+      serviceAccountName: v1-sync-helper-sa
+      containers:
+        - name: replay
+          # XXX: Replace with the image SHA for the release you want to run against.
+          # Find the current prod image with:
+          #   kubectl --context lfx-v2-prod -n v1-sync-helper get deployment \
+          #     -o jsonpath='{.items[0].spec.template.spec.containers[0].image}'
+          image: ghcr.io/linuxfoundation/lfx-v1-sync-helper/lfx-v1-sync-helper:latest
+          imagePullPolicy: Always
+          args: ["--replay-dead-letters", "--dry-run"]
+          env:
+            - name: NATS_URL
+              value: "nats://lfx-platform-nats.lfx.svc.cluster.local:4222"
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "10m"
+            limits:
+              memory: "256Mi"
+              cpu: "200m"
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL

@@ -21,6 +21,7 @@ RUN go mod download
 
 # Copy the code into the container
 COPY cmd/dynamodb-stream-consumer/ ./cmd/dynamodb-stream-consumer/
+COPY internal/ ./internal/
 
 # Build the application
 RUN go build -o /go/bin/dynamodb-stream-consumer -trimpath -ldflags="-w -s" ./cmd/dynamodb-stream-consumer
