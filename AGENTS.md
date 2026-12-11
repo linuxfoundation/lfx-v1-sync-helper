@@ -711,9 +711,9 @@ Runs `syncSingleUser` for each username listed in a newline-delimited file (blan
 
 ### `--migrate-meeting-email-file <path> --meeting-email-report <path> [--dry-run]` (`migrate_meeting_email.go`) — lfx-self-serve-ops#2368
 
-One-time copy of each listed user's v1 meeting-invitation e-mail preference into the Auth0 profile as `user_metadata.meeting_email` (a lower-cased bare address). The v2 store of the preference (#2128) lives on the Auth0 user. The auth-service user replica (#2278, lfx-v2-auth-service#132) must find existing values on its first load; otherwise it emits a `meeting_email_changed` event per user, the #2073 consumer writes v1 for each, and ITX re-registers that user's registrants on every future meeting.
+One-time copy of each listed user's v1 meeting-invitation e-mail preference into the Auth0 profile as `user_metadata.meeting_email` (a lower-cased bare address). The v2 store of the preference (#2128) lives on the Auth0 user. The auth-service user replica (#2278, lfx-v2-auth-service#132) publishes no events for a user its backfill loads for the first time (`--silent`, the backfill default), so values written before then are absorbed. Once the replica holds a user, a write by this migration is an Auth0 update that adds `meeting_email`: the replica emits `meeting_email_changed`, the #2073 consumer writes v1, and ITX re-registers that user's registrants on every future meeting.
 
-- **Ordering:** run in each environment **before** the #2278 replica is enabled there. Dry run first; Eric reviews the skip report with Support; then the live run.
+- **Ordering:** in each environment, finish every live run, re-runs included, **before** the #2278 replica (its backfill or its stream consumer) is enabled there; each user written after that emits an event. Dry run first; Eric reviews the skip report with Support; then the live run.
 - **Input:** the operator builds the username list (no full-population walk, as for `--sync-users-file`). Parsed by `readUsernames`, paced by `auth0RateLimiter` (`--auth0-rate`), each user bounded by `syncUserTimeout`. Writes go straight to the Auth0 Management API.
 - **Per user** (`migrateMeetingEmailForUser`):
   1. Resolve the v1 user with the strict `resolveUniqueUserSFIDByUsernameFn`: none → `v1_user_not_found`, two live users → `v1_user_ambiguous`.

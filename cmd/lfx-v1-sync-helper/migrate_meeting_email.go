@@ -11,10 +11,12 @@ package main
 // For each username in the file, the user's newest v1 preference of type
 // meeting is copied to Auth0 user_metadata.meeting_email as a lower-cased bare
 // address, when that address is active in v1 and verified on the Auth0
-// account. The v2 store of the preference (#2128) lives on the Auth0 user, and
-// the auth-service user replica (#2278) must find existing values there on its
-// first load; otherwise it emits a meeting_email_changed event per user. So run
-// this in each environment before the replica is enabled there.
+// account. The v2 store of the preference (#2128) lives on the Auth0 user. The
+// auth-service user replica (#2278) emits no events for a user its silent
+// backfill loads for the first time, but once it holds a user, a write made
+// here is an Auth0 update that adds meeting_email and emits a
+// meeting_email_changed event. So finish every live run (re-runs included) in
+// each environment before the replica is enabled there.
 //
 // Actionable skips are written to a new 0600 CSV report for Support. Log lines
 // carry the username, the outcome and the Auth0 user ID, never an address.

@@ -199,7 +199,7 @@ backfill to reconcile a stale NATS bucket with the active Postgres store.
 
 **Meeting-invitation preference migration (`--migrate-meeting-email-file`):**
 
-Copies each listed user's v1 meeting-invitation e-mail preference into Auth0 `user_metadata.meeting_email` (lfx-self-serve-ops#2368). Run it in each environment **before** the auth-service user replica (#2278) is enabled there; otherwise the replica's first load emits a change event per user. Only addresses that are active in v1 and verified on the Auth0 account are written; an existing different value is never overwritten. Requires full service credentials (v1 platform database and Auth0 Management API).
+Copies each listed user's v1 meeting-invitation e-mail preference into Auth0 `user_metadata.meeting_email` (lfx-self-serve-ops#2368). Run it, including every live re-run, in each environment **before** the auth-service user replica (#2278) is enabled there. The replica's backfill loads users silently (its `--silent` default), but once the replica holds a user, an Auth0 write that adds `meeting_email` is a change and emits a `meeting_email_changed` event, which leads to a v1 write and ITX re-registration for that user. Only addresses that are active in v1 and verified on the Auth0 account are written; an existing different value is never overwritten. Requires full service credentials (v1 platform database and Auth0 Management API).
 
 1. Build the username list (one per line; blank and `#` lines are ignored).
 2. Dry run with a new report path (the file must not exist; it is created 0600):
