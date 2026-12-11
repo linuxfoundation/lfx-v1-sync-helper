@@ -115,15 +115,17 @@ func main() {
 	var forceBackfill = flag.Bool("force", false, "bypass the minimum-mappings safety floor (applicable with --backfill-projects and --backfill-committees), or abandon a settings hold whose v2 settings are unreadable or differ from its recorded originals (applicable with --abandon-hold)")
 	var syncUser = flag.String("sync-user", "", "sync profile and alternate emails for a single user by username, then exit")
 	var syncUsersFile = flag.String("sync-users-file", "", "sync profile and alternate emails for each username listed in a file (one per line), then exit")
+	var migrateMeetingEmailFile = flag.String("migrate-meeting-email-file", "", "copy each listed user's v1 meeting-invitation e-mail preference to Auth0 user_metadata.meeting_email (one username per line), then exit; run before the auth-service user replica is enabled (lfx-self-serve-ops#2368)")
+	var meetingEmailReport = flag.String("meeting-email-report", "", "new file (must not exist, created 0600) for the CSV skip report; required with --migrate-meeting-email-file")
 	var syncCommittee = flag.String("sync-committee", "", "sync a single committee from v2 to v1 by its v2 UID (repairs a committee with no committee.uid.* mapping at all), then exit")
-	var dryRun = flag.Bool("dry-run", false, "log changes without writing them (applicable with --backfill-*, --reconcile-committee-member-voting, --repair-committee-member-deletes, --tombstone-v1-objects, --sync-user, --sync-users-file, and --sync-committee; rejected with --apply-project-staff)")
+	var dryRun = flag.Bool("dry-run", false, "log changes without writing them (applicable with --backfill-*, --reconcile-committee-member-voting, --repair-committee-member-deletes, --tombstone-v1-objects, --sync-user, --sync-users-file, --migrate-meeting-email-file, and --sync-committee; rejected with --apply-project-staff)")
 	var backfillLimit = flag.Int("limit", 1000, "maximum number of records to process per backfill run: projects for --backfill-projects, committees for --backfill-committees and --backfill-committee-members, writes for --tombstone-v1-objects (0 = unlimited; --backfill-projects, --backfill-committees, --backfill-committee-members and --tombstone-v1-objects are unlimited unless --limit is passed)")
 	var doTombstoneV1Objects = flag.Bool("tombstone-v1-objects", false, "mark the --tombstone-input platform-community__c keys in v1-objects deleted (the handleWALDelete marker) after checking each has no member mapping and no v1 row; dry run lists the plan, a live run needs it in --tombstone-plan, then exit (lfx-self-serve-ops#2100)")
 	var tombstoneInput = flag.String("tombstone-input", "", "JSONL file, one {\"sfid\": ..., \"deleted_at\": ...} per key (applicable with --tombstone-v1-objects)")
 	var tombstonePrefixFlag = flag.String("tombstone-prefix", tombstonePrefix, "v1-objects key prefix; only platform-community__c is accepted (applicable with --tombstone-v1-objects)")
 	var tombstonePlan = flag.String("tombstone-plan", "", "saved log of the reviewed --tombstone-v1-objects --dry-run; required on a live run (applicable with --tombstone-v1-objects)")
 	var requireAuditDelete = flag.Bool("require-audit-delete", true, "require a v1 audit-log COMMITTEEMEMBER DELETE within 1s of deleted_at; set false only in dev for synthetic keys; a live run must match its plan (applicable with --tombstone-v1-objects)")
-	var auth0Rate = flag.Float64("auth0-rate", defaultAuth0RateLimit, "users per second to pace the --sync-users-file loop")
+	var auth0Rate = flag.Float64("auth0-rate", defaultAuth0RateLimit, "users per second to pace the --sync-users-file and --migrate-meeting-email-file loops")
 
 	flag.Usage = func() {
 		flag.PrintDefaults()
@@ -173,17 +175,26 @@ func main() {
 		dryRun:           *dryRun,
 		emitRate:         *emitRate,
 	}
-	for _, b := range []bool{*doBackfillACSProject, *doBackfillACSOrg, *doBackfillWorkspaces, *syncUser != "", *syncUsersFile != "", *syncCommittee != "", *doBackfillCommitteeMemberMappings, *doBackfillCommitteeMemberNames, *doReconcileCommitteeMemberVoting, *doRepairCommitteeMemberDeletes, *doBackfillV1MappingsToPG, *doBackfillProjects, *doBackfillFormationLeads, *doBackfillProjectClassifications, *doBackfillCommittees, *doBackfillCommitteeMembers, *doTombstoneV1Objects, staffOpts.requested()} {
+	for _, b := range []bool{*doBackfillACSProject, *doBackfillACSOrg, *doBackfillWorkspaces, *syncUser != "", *syncUsersFile != "", *migrateMeetingEmailFile != "", *syncCommittee != "", *doBackfillCommitteeMemberMappings, *doBackfillCommitteeMemberNames, *doReconcileCommitteeMemberVoting, *doRepairCommitteeMemberDeletes, *doBackfillV1MappingsToPG, *doBackfillProjects, *doBackfillFormationLeads, *doBackfillProjectClassifications, *doBackfillCommittees, *doBackfillCommitteeMembers, *doTombstoneV1Objects, staffOpts.requested()} {
 		if b {
 			oneShotCount++
 		}
 	}
 	if oneShotCount > 1 {
-		fmt.Fprintln(os.Stderr, "error: one-shot --backfill-*, --reconcile-*, --sync-user, --sync-users-file, and --sync-committee modes are mutually exclusive")
+		fmt.Fprintln(os.Stderr, "error: one-shot --backfill-*, --reconcile-*, --sync-user, --sync-users-file, --migrate-meeting-email-file, and --sync-committee modes are mutually exclusive")
 		os.Exit(2)
 	}
 	if *repairRecords != "" && !*doRepairCommitteeMemberDeletes {
 		fmt.Fprintln(os.Stderr, "error: --records is only valid with --repair-committee-member-deletes")
+		os.Exit(2)
+	}
+
+	if *migrateMeetingEmailFile == "" && *meetingEmailReport != "" {
+		fmt.Fprintln(os.Stderr, "error: --meeting-email-report only valid with --migrate-meeting-email-file")
+		os.Exit(2)
+	}
+	if *migrateMeetingEmailFile != "" && *meetingEmailReport == "" {
+		fmt.Fprintln(os.Stderr, "error: --migrate-meeting-email-file requires --meeting-email-report")
 		os.Exit(2)
 	}
 
@@ -671,6 +682,23 @@ func main() {
 			"users_failed", result.failed,
 		).Info("batch user sync completed")
 		if result.failed > 0 {
+			exitOneShot(1)
+		}
+		exitOneShot(0)
+	}
+
+	// Handle --migrate-meeting-email-file: copy the v1 meeting-invitation
+	// preference to Auth0 for a file of usernames, then exit.
+	if *migrateMeetingEmailFile != "" {
+		logger.With("file", *migrateMeetingEmailFile, "report", *meetingEmailReport, "dry_run", *dryRun, "auth0_rate", *auth0Rate).
+			Info("starting meeting email migration from file")
+		res, err := migrateMeetingEmailsFromFile(ctx, *migrateMeetingEmailFile, *meetingEmailReport, *dryRun)
+		logger.With(res.logFields()...).With("dry_run", *dryRun).Info("meeting email migration summary")
+		if err != nil {
+			logger.With(errKey, err).Error("error during meeting email migration")
+			exitOneShot(1)
+		}
+		if res.failed > 0 {
 			exitOneShot(1)
 		}
 		exitOneShot(0)
