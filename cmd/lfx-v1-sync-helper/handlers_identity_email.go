@@ -227,7 +227,10 @@ func processEmailRemoved(ctx context.Context, evt identityEvent) error {
 // unverified v2 primary is never written. The v1 user-service
 // has no route that moves the primary in one write (PATCH /emails keeps every
 // stored primary flag), so v1 is converged in steps:
-//  1. insert new_email as an active, verified row if v1 has none;
+//  1. insert new_email as an active, verified row if v1 has none. v1
+//     rejects that insert unless the result holds exactly one primary, so
+//     extra primary rows are first demoted by their SFID down to one, and
+//     with no primary row the address is inserted as primary;
 //  2. promote the new row (IsPrimary, Active and IsVerified true) by its SFID;
 //  3. demote every other primary row by its SFID. The old address stays active.
 //
@@ -291,11 +294,26 @@ func processPrimaryEmailChanged(ctx context.Context, evt identityEvent) error {
 func convergeV1Primary(ctx context.Context, sfid string, emails []v1UserEmail, address string, log *slog.Logger) (*v1UserEmail, int, error) {
 	newRow := findV1Email(emails, address)
 
-	// Step 1: insert the address. PATCH /emails cannot set the primary, so
-	// the row is promoted by its SFID below.
+	// Step 1: insert the address. PATCH /emails checks that the stored rows
+	// plus the payload hold exactly one primary, and keeps the stored primary
+	// flag of every stored address. So v1 must hold exactly one primary row
+	// before the insert, unless the address is inserted as the only primary.
 	if newRow == nil {
+		var insertAsPrimary *bool
+		switch primaries := countV1Primaries(emails); {
+		case primaries == 0:
+			// A new address keeps the IsPrimary it is sent with.
+			insertAsPrimary = boolPtr(true)
+		case primaries > 1:
+			// An earlier change stopped between promote and demote. Keep one
+			// primary until the address is promoted, and demote the rest.
+			if err := demoteExtraV1Primaries(ctx, sfid, emails); err != nil {
+				return nil, 0, err
+			}
+		}
 		if err := patchV1UserEmails(ctx, sfid, []v1EmailPatch{{
 			EmailAddress: address,
+			IsPrimary:    insertAsPrimary,
 			Active:       boolPtr(true),
 			IsVerified:   boolPtr(true),
 		}}); err != nil {
@@ -340,6 +358,29 @@ func convergeV1Primary(ctx context.Context, sfid string, emails []v1UserEmail, a
 		demoted++
 	}
 	return newRow, demoted, nil
+}
+
+// demoteExtraV1Primaries demotes, by SFID, every primary row after the first,
+// so v1 holds exactly one primary and accepts a PATCH /emails insert.
+func demoteExtraV1Primaries(ctx context.Context, sfid string, emails []v1UserEmail) error {
+	kept := false
+	for i := range emails {
+		row := &emails[i]
+		if !row.IsPrimary {
+			continue
+		}
+		if !kept {
+			kept = true
+			continue
+		}
+		if err := patchV1UserEmailBySFID(ctx, sfid, row.ID, v1EmailPatch{
+			EmailAddress: row.EmailAddress,
+			IsPrimary:    boolPtr(false),
+		}); err != nil {
+			return fmt.Errorf("demote extra primary address in v1 before insert: %w", err)
+		}
+	}
+	return nil
 }
 
 // countV1Primaries counts the rows flagged primary.

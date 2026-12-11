@@ -15,7 +15,9 @@ import (
 // fakeIdentityV1 is an in-memory v1 user for the identity handler tests. Its
 // PATCH /emails keeps every stored primary flag, as user-service does for
 // non-/me callers (setPrimaryEmailStatuses), so a test cannot pass by
-// "swapping" the primary through that route.
+// "swapping" the primary through that route. A new address keeps the
+// IsPrimary it is sent with, and the write is rejected with a 400 unless the
+// stored rows plus the payload hold exactly one primary (validateEmailsCount).
 type fakeIdentityV1 struct {
 	emails      []v1UserEmail
 	writes      []string
@@ -59,12 +61,27 @@ func installIdentityStubs(t *testing.T, v1 *fakeIdentityV1, v2 *v2Account, v1SFI
 		return append([]v1UserEmail(nil), v1.emails...), nil
 	}
 	patchV1UserEmails = func(_ context.Context, _ string, patches []v1EmailPatch) error {
+		primaries := 0
+		for _, e := range v1.emails {
+			if e.IsPrimary {
+				primaries++
+			}
+		}
+		for _, p := range patches {
+			if v1.find(p.EmailAddress) == nil && p.IsPrimary != nil && *p.IsPrimary {
+				primaries++
+			}
+		}
+		if primaries != 1 {
+			v1.writes = append(v1.writes, "patch-emails-rejected")
+			return errors.New("user-service returned status 400")
+		}
 		for _, p := range patches {
 			v1.writes = append(v1.writes, "patch-emails")
 			row := v1.find(p.EmailAddress)
 			if row == nil {
 				v1.nextID++
-				v1.emails = append(v1.emails, v1UserEmail{ID: fmt.Sprintf("a2gNEW%012d", v1.nextID), EmailAddress: strings.ToLower(p.EmailAddress), Active: true})
+				v1.emails = append(v1.emails, v1UserEmail{ID: fmt.Sprintf("a2gNEW%012d", v1.nextID), EmailAddress: strings.ToLower(p.EmailAddress), Active: true, IsPrimary: p.IsPrimary != nil && *p.IsPrimary})
 				row = &v1.emails[len(v1.emails)-1]
 			}
 			if p.Active != nil {
@@ -334,6 +351,31 @@ func TestEmailRemovedInsertsMissingV2PrimaryFirst(t *testing.T) {
 	}
 }
 
+// The removed address is one of two v1 primaries left by an interrupted
+// change, and v2's primary is not in v1 yet: the extra primary is demoted
+// before the insert, then the removed row is deactivated.
+func TestEmailRemovedRecoversFromSeveralPrimariesWithMissingV2Primary(t *testing.T) {
+	v1 := &fakeIdentityV1{emails: []v1UserEmail{
+		row("a2g1", "a@example.test", true, true, true),
+		row("a2g2", "b@example.test", true, true, true),
+	}}
+	installIdentityStubs(t, v1, v2With("c@example.test", "a@example.test", "c@example.test"), identityTestUserSFID)
+	if err := processEmailRemoved(context.Background(), identityTestEvent(t, identityEmailData{Email: "b@example.test"})); err != nil {
+		t.Fatal(err)
+	}
+	if p := v1.primaries(); len(p) != 1 || p[0] != "c@example.test" {
+		t.Fatalf("primaries = %v", p)
+	}
+	if b := v1.find("b@example.test"); b == nil || b.Active {
+		t.Fatalf("removed row = %+v", b)
+	}
+	for _, w := range v1.writes {
+		if w == "patch-emails-rejected" {
+			t.Fatalf("insert was rejected: %v", v1.writes)
+		}
+	}
+}
+
 func TestEmailRemovedRetriesWhileV2HasNoVerifiedPrimary(t *testing.T) {
 	for name, v2 := range map[string]*v2Account{
 		"no v2 primary":         v2With("", "other@example.test"),
@@ -455,6 +497,47 @@ func TestPrimaryEmailChangedLeavesOnePrimaryFromSeveral(t *testing.T) {
 	}
 	if p := v1.primaries(); len(p) != 1 || p[0] != "new@example.test" {
 		t.Fatalf("primaries = %v", p)
+	}
+}
+
+// An A→B change promoted B but failed to demote A, and v2 moved to C before
+// the retry, so the A→B retry is stale. Inserting C must not hit user-service's
+// one-primary check: one of the two primaries is demoted first.
+func TestPrimaryEmailChangedInsertsAfterSupersededPartialChange(t *testing.T) {
+	v1 := &fakeIdentityV1{emails: []v1UserEmail{
+		row("a2g1", "a@example.test", true, true, true),
+		row("a2g2", "b@example.test", true, true, true),
+	}}
+	installIdentityStubs(t, v1, v2With("c@example.test", "a@example.test", "b@example.test", "c@example.test"), identityTestUserSFID)
+	if err := processPrimaryEmailChanged(context.Background(), identityTestEvent(t, identityEmailChangeData{OldEmail: "b@example.test", NewEmail: "c@example.test"})); err != nil {
+		t.Fatal(err)
+	}
+	if p := v1.primaries(); len(p) != 1 || p[0] != "c@example.test" {
+		t.Fatalf("primaries = %v", p)
+	}
+	c := v1.find("c@example.test")
+	if c == nil || !c.Active || !c.IsVerified {
+		t.Fatalf("new row = %+v", c)
+	}
+	want := []string{"patch-by-sfid:a2g2", "patch-emails", "patch-by-sfid:" + c.ID, "patch-by-sfid:a2g1"}
+	if strings.Join(v1.writes, ",") != strings.Join(want, ",") {
+		t.Fatalf("writes = %v, want %v", v1.writes, want)
+	}
+}
+
+// With no primary row in v1, the missing address is inserted as the primary:
+// user-service rejects a non-primary insert into a roster without one.
+func TestPrimaryEmailChangedInsertsAsPrimaryWhenV1HasNone(t *testing.T) {
+	v1 := &fakeIdentityV1{emails: []v1UserEmail{row("a2g1", "a@example.test", false, true, true)}}
+	installIdentityStubs(t, v1, v2With("c@example.test", "a@example.test", "c@example.test"), identityTestUserSFID)
+	if err := processPrimaryEmailChanged(context.Background(), identityTestEvent(t, identityEmailChangeData{NewEmail: "c@example.test"})); err != nil {
+		t.Fatal(err)
+	}
+	if p := v1.primaries(); len(p) != 1 || p[0] != "c@example.test" {
+		t.Fatalf("primaries = %v", p)
+	}
+	if len(v1.writes) != 1 || v1.writes[0] != "patch-emails" {
+		t.Fatalf("writes = %v, want one insert", v1.writes)
 	}
 }
 
