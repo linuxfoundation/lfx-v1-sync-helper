@@ -599,6 +599,33 @@ sequenceDiagram
     deactivate v1-sync-helper
 ```
 
+#### Identity events → v1 email write-back (lfx-self-serve-ops#2073)
+
+The service consumes the auth service's identity events (`lfx-events.identity.*`, stream `identity_events`, contract in lfx-v2-auth-service `docs/events/identity.md`) and writes v2 email changes to the v1 user-service with its own M2M client. This replaces the Self Serve write-back of v1 emails.
+
+Each event type has its own durable NACK `Consumer`, defined in this chart (`natsResources.identity_events_consumers`), and its own enable flag (default `"false"`):
+
+| Flag | Consumer | Filter subject | v1 change |
+| --- | --- | --- | --- |
+| `IDENTITY_EMAIL_ADDED_SYNC_ENABLED` | `v1-sync-helper-identity-email-added` | `lfx-events.identity.email_added` | Inserts or reactivates the alternate email (active, verified) |
+| `IDENTITY_EMAIL_REMOVED_SYNC_ENABLED` | `v1-sync-helper-identity-email-removed` | `lfx-events.identity.email_removed` | Deactivates the alternate email; if it is still the v1 primary, first moves the v1 primary to the v2 primary |
+| `IDENTITY_PRIMARY_EMAIL_SYNC_ENABLED` | `v1-sync-helper-identity-primary-email-changed` | `lfx-events.identity.primary_email_changed` | Promotes the new primary and demotes every other primary row |
+| `IDENTITY_MEETING_EMAIL_SYNC_ENABLED` | `v1-sync-helper-identity-meeting-email-changed` | `lfx-events.identity.meeting_email_changed` | Sets, changes or deletes the `Meeting` email preference |
+
+Each consumer delivers one event at a time (`maxAckPending: 1`), in stream order. The email handlers re-read the user's current v2 emails from the auth service before writing, and write only what v1 is missing, so a replayed or late event changes nothing. A transient failure is retried with a delay (2s, 10s, 30s) up to five deliveries, then logged at ERROR and terminated. A v1 user-service 400 counts as transient, because user-service also returns 400 for its own database errors; other 4xx responses except 401, 404, 408 and 429 terminate the event at once. Logs identify the user by a hash of the Auth0 subject, never by email address.
+
+**Pausing.** A handler whose flag is `"false"` does not bind its consumer, so the consumer keeps its position and its events wait in the stream. Enabling the flag again applies them in order. The stream keeps events for 7 days: resume a paused handler within 7 days, or the oldest events are lost. Changing a flag restarts the pod.
+
+**Rollout:**
+
+1. Deploy with all four flags `"false"`. The consumers are created with `deliverPolicy: new`, so they start at the first event published after they exist; earlier drift is not replayed.
+2. Enable the remove, primary and meeting handlers.
+3. Enable the add handler only at the Self Serve cutover (lfx-self-serve-ops#2145), when Self Serve stops writing v1 emails itself. Until then both would add the same row. The add consumer then works through every `email_added` event since step 1, so pause the meeting handler first and enable it again once the add consumer has no pending events. A meeting change waits for its address's v1 row and is terminated after five deliveries (about 72s).
+
+**Go-live prerequisites:** the auth service publishes the identity events in the environment (lfx-v2-auth-service PR #132); this service's NATS user may consume the `identity_events` stream (lfx-self-serve-ops#1184); and the v1 user-service authorizes this service's M2M client for the email and preference routes.
+
+Keep `app.replicas` at 1: the per-user lock that stops two handlers writing the same user at once is per process.
+
 ### Combined sequence diagram
 
 Several of the sequence diagram participants are shared in the previous diagrams. This next diagram combines the previous diagrams to help show how the data sync works holistically (in its expected, final target state).

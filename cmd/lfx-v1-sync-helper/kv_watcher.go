@@ -65,6 +65,7 @@ func (e *kvEntry) Revision() uint64 {
 // miss, at negligible extra request cost.
 // var, not const, so tests can shrink it rather than waiting on real
 // wall-clock time.
+// The identity events consumers (ackWait 30s) use the same heartbeat.
 var kvConsumerHeartbeatInterval = 10 * time.Second
 
 // startInProgressHeartbeat periodically tells JetStream that msg is still

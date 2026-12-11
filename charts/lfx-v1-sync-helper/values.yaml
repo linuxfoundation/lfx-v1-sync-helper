@@ -171,6 +171,39 @@ natsResources:
     # compression can be "s2" or "none" (s2 is default)
     compression: s2
 
+  # identity_events_consumers are the durable NACK Consumers this service reads
+  # from the auth service's identity_events stream (lfx-self-serve-ops#2073).
+  # The stream itself is defined in the lfx-v2-auth-service chart. Each consumer
+  # is filtered to one subject and has maxAckPending 1, so its handler sees its
+  # subject in stream order. The binary only binds a consumer whose
+  # IDENTITY_*_SYNC_ENABLED flag (app.environment) is true; a paused consumer
+  # keeps its position, so its events wait in the stream (7-day retention).
+  identity_events_consumers:
+    # creation is a boolean to determine if the Consumer resources should be created via the helm chart.
+    creation: true
+    # keep preserves each consumer (and its position) during helm uninstall.
+    keep: true
+    # streamName is the JetStream stream the consumers read from.
+    streamName: identity_events
+    # deliverPolicy "new" starts at the first event published after the consumer is created.
+    deliverPolicy: new
+    ackPolicy: explicit
+    # ackWait must stay above the handler's 25s processing deadline.
+    ackWait: 30s
+    # maxDeliver bounds retries; the final failure is logged at ERROR and terminated.
+    maxDeliver: 5
+    # maxAckPending 1 keeps each subject in stream order.
+    maxAckPending: 1
+    consumers:
+      - name: v1-sync-helper-identity-email-added
+        filterSubject: lfx-events.identity.email_added
+      - name: v1-sync-helper-identity-email-removed
+        filterSubject: lfx-events.identity.email_removed
+      - name: v1-sync-helper-identity-primary-email-changed
+        filterSubject: lfx-events.identity.primary_email_changed
+      - name: v1-sync-helper-identity-meeting-email-changed
+        filterSubject: lfx-events.identity.meeting_email_changed
+
 # mappingApi is the optional read-only HTTP mapping facade
 mappingApi:
   # Opt in only after provisioning the access team and environment configuration.
@@ -266,6 +299,21 @@ app:
     # Accepts truthy values: "true", "yes", "t", "y", "1" (case-insensitive).
     COMMITTEE_SKIP_MEMBER_NOTIFICATIONS:
       value: "true"
+    # IDENTITY_*_SYNC_ENABLED start the identity_events consumers that write v2
+    # email changes to the v1 user-service (lfx-self-serve-ops#2073). A paused
+    # handler ("false") does not bind its consumer, so its events wait in the
+    # stream and are applied when it is enabled again. Resume within the
+    # stream's 7-day retention. Keep the add handler paused until Self Serve
+    # stops writing v1 emails itself (lfx-self-serve-ops#2145). Accepts truthy
+    # values: "true", "yes", "t", "y", "1" (case-insensitive).
+    IDENTITY_EMAIL_ADDED_SYNC_ENABLED:
+      value: "false"
+    IDENTITY_EMAIL_REMOVED_SYNC_ENABLED:
+      value: "false"
+    IDENTITY_PRIMARY_EMAIL_SYNC_ENABLED:
+      value: "false"
+    IDENTITY_MEETING_EMAIL_SYNC_ENABLED:
+      value: "false"
     # V1_MAPPINGS_STORE_MODE selects the backing store for the v1-mappings
     # data set (LFXV2-2985). Values:
     #   "kv"       — read+write only the jetstream.KeyValue bucket
