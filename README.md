@@ -197,6 +197,21 @@ backfill to reconcile a stale NATS bucket with the active Postgres store.
 
 ## Backfill / Reindex
 
+**Meeting-invitation preference migration (`--migrate-meeting-email-file`):**
+
+Copies each listed user's v1 meeting-invitation e-mail preference into Auth0 `user_metadata.meeting_email` (lfx-self-serve-ops#2368). Run it in each environment **before** the auth-service user replica (#2278) is enabled there; otherwise the replica's first load emits a change event per user. Only addresses that are active in v1 and verified on the Auth0 account are written; an existing different value is never overwritten. Requires full service credentials (v1 platform database and Auth0 Management API).
+
+1. Build the username list (one per line; blank and `#` lines are ignored).
+2. Dry run with a new report path (the file must not exist; it is created 0600):
+
+   ```sh
+   lfx-v1-sync-helper --migrate-meeting-email-file users.txt --meeting-email-report dry-run.csv --dry-run
+   ```
+
+3. Review the CSV with Support/Eric. It lists `unverified_in_auth0`, `differs_in_auth0`, `v1_user_not_found`, `v1_user_ambiguous` and `auth0_user_not_found` rows; the summary log has a count per outcome.
+4. Live run with another new report path (drop `--dry-run`). Pacing follows `--auth0-rate` (default 2 users/s). The run exits 1 if any user failed; re-run the same list.
+5. Re-run the dry run: written users now count as `already_set` and `would_write` should be 0.
+
 **ACS grant backfill (`--backfill-acs-project` / `--backfill-acs-org`):**
 
 Two independent flags are available:
