@@ -139,8 +139,9 @@ func TestV1UserEmailsStatusMapping(t *testing.T) {
 		wantNotFound  bool
 	}{
 		{http.StatusForbidden, true, false},
-		{http.StatusBadRequest, true, false},
+		{http.StatusBadRequest, false, false},
 		{http.StatusConflict, true, false},
+		{http.StatusUnprocessableEntity, true, false},
 		{http.StatusNotFound, false, true},
 		{http.StatusServiceUnavailable, false, false},
 		{http.StatusInternalServerError, false, false},

@@ -106,7 +106,10 @@ func findV1Email(emails []v1UserEmail, address string) *v1UserEmail {
 // made an active, verified v1 row (inserted, or reactivated if inactive).
 // It is stale, and nothing is written, when v2 no longer holds the address
 // as verified (for example a remove that was applied while this handler
-// was paused).
+// was paused). While v1 has more than one primary row (a primary change
+// that promoted its address but has not demoted the old one yet), the event
+// is retried later: user-service validates the primary count of every
+// stored row on PATCH /emails and would reject the write with a 400.
 func processEmailAdded(ctx context.Context, evt identityEvent) error {
 	log := identityHandlerLog(evt, "email_added")
 	email, err := decodeIdentityEmail(evt)
@@ -139,6 +142,9 @@ func processEmailAdded(ctx context.Context, evt identityEvent) error {
 			return nil
 		}
 		address = row.EmailAddress
+	}
+	if countV1Primaries(emails) > 1 {
+		return fmt.Errorf("%w: v1 has more than one primary row; a primary change is still pending", errIdentityRetryLater)
 	}
 	if err := patchV1UserEmails(ctx, sfid, []v1EmailPatch{{
 		EmailAddress: address,

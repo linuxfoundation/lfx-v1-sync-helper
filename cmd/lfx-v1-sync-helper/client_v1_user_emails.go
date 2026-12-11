@@ -53,15 +53,19 @@ type v1EmailPatch struct {
 func boolPtr(b bool) *bool { return &b }
 
 // classifyV1UserServiceStatus maps a non-success user-service status to an
-// error: 404 → errV1UserServiceNotFound; 401, 408, 429 and 5xx → a transient
-// error (retried); any other status (403, 400, 409, 422, ...) →
-// errIdentityPermanent, since a redelivery would get the same answer. The
-// response body is not included: it can carry email addresses.
+// error: 404 → errV1UserServiceNotFound; 400, 401, 408, 429 and 5xx → a
+// transient error (retried up to MaxDeliver); any other status (403, 409,
+// 422, ...) → errIdentityPermanent, since a redelivery would get the same
+// answer. 400 is retried because user-service's ErrorHandler returns it for
+// failed database reads and writes (ErrFetchUser, ErrUpdateEmail, ErrGeneric)
+// as well as for invalid requests, and for a primary-count validation that a
+// pending primary change repairs. The response body is not included: it can
+// carry email addresses.
 func classifyV1UserServiceStatus(op string, status int) error {
 	switch {
 	case status == http.StatusNotFound:
 		return fmt.Errorf("%s: %w", op, errV1UserServiceNotFound)
-	case status == http.StatusUnauthorized, status == http.StatusRequestTimeout,
+	case status == http.StatusBadRequest, status == http.StatusUnauthorized, status == http.StatusRequestTimeout,
 		status == http.StatusTooManyRequests, status >= 500:
 		return fmt.Errorf("%s: user-service returned status %d", op, status)
 	default:

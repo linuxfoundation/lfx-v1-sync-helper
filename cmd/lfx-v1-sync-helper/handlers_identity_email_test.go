@@ -184,6 +184,32 @@ func TestEmailAddedStaleWhenNoLongerVerifiedInV2(t *testing.T) {
 	}
 }
 
+func TestEmailAddedRetriesWhileV1HasSeveralPrimaries(t *testing.T) {
+	// A primary change promoted new@ but has not demoted old@ yet. user-service
+	// would reject a PATCH /emails with a 400 while both rows are primary.
+	v1 := &fakeIdentityV1{emails: []v1UserEmail{
+		row("a2g1", "old@example.test", true, true, true),
+		row("a2g2", "new@example.test", true, true, true),
+	}}
+	installIdentityStubs(t, v1, v2With("new@example.test", "new@example.test", "old@example.test", "added@example.test"), identityTestUserSFID)
+	err := processEmailAdded(context.Background(), identityTestEvent(t, identityEmailData{Email: "added@example.test"}))
+	if !errors.Is(err, errIdentityRetryLater) {
+		t.Fatalf("err = %v, want errIdentityRetryLater", err)
+	}
+	if len(v1.writes) != 0 {
+		t.Fatalf("writes = %v, want none while v1 has several primaries", v1.writes)
+	}
+
+	// Once the primary change has demoted old@, the add is written.
+	v1.emails[0].IsPrimary = false
+	if err := processEmailAdded(context.Background(), identityTestEvent(t, identityEmailData{Email: "added@example.test"})); err != nil {
+		t.Fatal(err)
+	}
+	if r := v1.find("added@example.test"); r == nil || !r.Active || !r.IsVerified {
+		t.Fatalf("added row = %+v", r)
+	}
+}
+
 func TestEmailAddedSkipsWithoutV1UserOrV2Account(t *testing.T) {
 	v1 := &fakeIdentityV1{}
 	installIdentityStubs(t, v1, v2With("", "x@example.test"), "")

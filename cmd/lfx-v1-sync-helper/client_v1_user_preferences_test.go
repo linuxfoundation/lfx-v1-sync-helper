@@ -102,7 +102,8 @@ func TestV1EmailPreferenceStatusMapping(t *testing.T) {
 	for name, call := range calls {
 		for status, want := range map[int]string{
 			http.StatusForbidden:          "permanent",
-			http.StatusBadRequest:         "permanent",
+			http.StatusBadRequest:         "transient",
+			http.StatusConflict:           "permanent",
 			http.StatusNotFound:           "not found",
 			http.StatusServiceUnavailable: "transient",
 		} {
