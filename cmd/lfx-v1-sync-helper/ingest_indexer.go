@@ -197,7 +197,8 @@ func processCommitteeMemberIndexingEvent(ctx context.Context, subject string, da
 	if len(event.Body) > 0 {
 		if err := json.Unmarshal(event.Body, &body); err != nil {
 			logger.With(errKey, err, "member_uid", event.ObjectID).
-				WarnContext(ctx, "failed to unmarshal committee member event body, proceeding without body data")
+				ErrorContext(ctx, "failed to unmarshal committee member event body, skipping")
+			return invalidIndexingEvent(err) // permanent
 		}
 	}
 	if rejectIndexingEventIDs(ctx, subject, event, body.Data, "committee_uid") {

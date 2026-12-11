@@ -285,6 +285,7 @@ func TestCommitteeEventsIngestHandler_InvalidEventsAreDeadLettered(t *testing.T)
 		{"committee_member invalid JSON", "lfx.committee_member.created", []byte(`not valid json`), "invalid_event"},
 		{"committee_settings invalid JSON", "lfx.committee_settings.created", []byte(`not valid json`), "invalid_event"},
 		{"committee invalid body", "lfx.committee.created", []byte(`{"action":"created","object_id":"` + validUID + `","body":"x"}`), "invalid_event"},
+		{"committee_member invalid body", "lfx.committee_member.created", []byte(`{"action":"created","object_id":"` + validUID + `","body":"x"}`), "invalid_event"},
 		{"committee_settings invalid body", "lfx.committee_settings.updated", []byte(`{"action":"updated","object_id":"` + validUID + `","body":"x"}`), "invalid_event"},
 		{"committee non-UUID object_id", "lfx.committee.created", []byte(`{"action":"created","object_id":"not-a-uuid"}`), "invalid_key"},
 		{"committee_member non-UUID object_id", "lfx.committee_member.created", []byte(`{"action":"created","object_id":"not-a-uuid"}`), "invalid_key"},

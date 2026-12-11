@@ -82,6 +82,8 @@ func (e *replayTestEnv) dlqCount(t *testing.T) uint64 {
 	return info.State.Msgs
 }
 
+const dynInsertPayload = `{"event_name":"INSERT","table_name":"t","keys":{"pk":"b"},"new_image":{"pk":"b","modified_at":"2026-12-01T00:00:00Z"}}`
+
 func TestReplayDeadLetters(t *testing.T) {
 	env := newReplayTestEnv(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -122,9 +124,11 @@ func TestReplayDeadLetters(t *testing.T) {
 	// Records a whole-stream run holds back: deletes and committee events.
 	walDelSeq := env.deadLetter(t, deadletter.SourceWAL, "wal_listener.del", []byte(`{"action":"DELETE","schema":"s","table":"t"}`), nil)
 	dynRemoveSeq := env.deadLetter(t, deadletter.SourceDynamoDB, "dynamodb_streams.t", []byte(`{"event_name":"REMOVE","table_name":"t","keys":{"pk":"a"}}`), nil)
-	dynInsertSeq := env.deadLetter(t, deadletter.SourceDynamoDB, "dynamodb_streams.t", []byte(`{"event_name":"INSERT","table_name":"t","keys":{"pk":"b"}}`), nil)
+	dynInsertSeq := env.deadLetter(t, deadletter.SourceDynamoDB, "dynamodb_streams.t", []byte(dynInsertPayload), nil)
+	// An upsert without a known timestamp cannot be ordered against the stored entry.
+	dynUnorderedSeq := env.deadLetter(t, deadletter.SourceDynamoDB, "dynamodb_streams.u", []byte(`{"event_name":"MODIFY","table_name":"u","keys":{"pk":"c"},"new_image":{"pk":"c"}}`), nil)
 	committeeSeq := env.deadLetter(t, deadletter.SourceCommitteeEvents, "lfx.committee.updated", []byte(`{"action":"updated"}`), nil)
-	const total, held = 11, 5 // held: omitted x2, WAL delete, DynamoDB REMOVE, committee event
+	const total, held = 12, 6 // held: omitted x2, WAL delete, DynamoDB REMOVE, unordered DynamoDB MODIFY, committee event
 
 	// A dry run changes nothing and reports the held records.
 	res, err := replayDeadLetters(ctx, env.js, env.objects, replayDeadLettersOptions{dryRun: true, emitRate: 1000})
@@ -179,8 +183,11 @@ func TestReplayDeadLetters(t *testing.T) {
 		t.Fatalf("WAL delete not republished: %v", err)
 	}
 	last, err := env.dynamodb.GetLastMsgForSubject(ctx, "dynamodb_streams.t")
-	if err != nil || string(last.Data) != `{"event_name":"INSERT","table_name":"t","keys":{"pk":"b"}}` {
+	if err != nil || string(last.Data) != dynInsertPayload {
 		t.Fatalf("dynamodb republish = %v, %v; want only the INSERT", last, err)
+	}
+	if _, err := env.dynamodb.GetLastMsgForSubject(ctx, "dynamodb_streams.u"); !errors.Is(err, jetstream.ErrMsgNotFound) {
+		t.Fatalf("unordered DynamoDB upsert republished (err %v); want it held back", err)
 	}
 
 	// kv: the current value is re-put, not the stale payload.
@@ -210,7 +217,7 @@ func TestReplayDeadLetters(t *testing.T) {
 	// Replayed records are deleted; the rest stay for review.
 	for seq, wantKept := range map[uint64]bool{
 		kvSeq: false, walSeq: false, omittedOKSeq: false, walDelSeq: false, dynInsertSeq: false, committeeSeq: false,
-		goneSeq: true, delSeq: true, omittedSeq: true, pubSeq: true, dynRemoveSeq: true,
+		goneSeq: true, delSeq: true, omittedSeq: true, pubSeq: true, dynRemoveSeq: true, dynUnorderedSeq: true,
 	} {
 		_, err := env.dlq.GetMsg(ctx, seq)
 		if kept := err == nil; kept != wantKept {
@@ -259,6 +266,52 @@ func TestReplayDeadLettersAlreadyReplayed(t *testing.T) {
 	}
 }
 
+// A DynamoDB upsert whose image has no parseable known timestamp would be
+// written over a newer stored entry by the live handler, so a whole-stream
+// replay holds it back; a timestamped one is ordered and replayed.
+func TestReplayHoldReasonDynamoDBUpsert(t *testing.T) {
+	stored := map[string]interface{}{"pk": "c", "modified_at": "2026-12-05T00:00:00Z", "name": "newer"}
+	tests := []struct {
+		name  string
+		image string
+		want  string
+	}{
+		{"no timestamp", `,"new_image":{"pk":"c","name":"older"}`, "unordered_upsert"},
+		{"unparseable timestamp", `,"new_image":{"pk":"c","modified_at":"yesterday"}`, "unordered_upsert"},
+		{"timestamped", `,"new_image":{"pk":"c","modified_at":"2026-12-01T00:00:00Z"}`, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := []byte(`{"event_name":"MODIFY","table_name":"u","keys":{"pk":"c"}` + tt.image + `}`)
+			raw := &jetstream.RawStreamMsg{Data: data, Header: nats.Header{}}
+			if got := replayHoldReason(deadletter.SourceDynamoDB, raw); got != tt.want {
+				t.Fatalf("replayHoldReason = %q, want %q", got, tt.want)
+			}
+			var event DynamoDBStreamEvent
+			if err := json.Unmarshal(data, &event); err != nil {
+				t.Fatal(err)
+			}
+			// What the live handler would do against the newer stored entry:
+			// only the held images would overwrite it.
+			overwrites := shouldDynamoDBUpdate(t.Context(), event.NewImage, stored, "u.c")
+			if held := tt.want != ""; overwrites != held {
+				t.Fatalf("shouldDynamoDBUpdate = %v over a newer entry; held = %v", overwrites, held)
+			}
+		})
+	}
+}
+
+// Numeric keys in a dynamodb_publish record keep their exact value.
+func TestDecodePublishFailureKeepsLargeNumbers(t *testing.T) {
+	failure, err := decodePublishFailure([]byte(`{"table_name":"t","keys":{"id":9007199254740993}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := failure.Keys["id"].(json.Number); !ok || got.String() != "9007199254740993" {
+		t.Fatalf("keys[id] = %#v, want json.Number 9007199254740993", failure.Keys["id"])
+	}
+}
+
 func jsonNumber(n uint64) string {
 	b, _ := json.Marshal(n)
 	return string(b)
@@ -273,6 +326,17 @@ func TestParseDeadLetterFlags(t *testing.T) {
 		if _, err := parseDeadLetterSeqs(bad); err == nil {
 			t.Errorf("parseDeadLetterSeqs(%q) must fail", bad)
 		}
+	}
+	// An omitted --dlq-seq means the whole stream; one passed with an empty
+	// value (e.g. an unset shell variable) is rejected.
+	if seqs, err := parseDeadLetterSeqFlag(false, ""); err != nil || len(seqs) != 0 {
+		t.Fatalf("omitted flag: seqs = %v, err = %v", seqs, err)
+	}
+	if _, err := parseDeadLetterSeqFlag(true, ""); err == nil {
+		t.Fatal(`--dlq-seq "" must fail`)
+	}
+	if seqs, err := parseDeadLetterSeqFlag(true, "5"); err != nil || len(seqs) != 1 || seqs[0] != 5 {
+		t.Fatalf("explicit flag: seqs = %v, err = %v", seqs, err)
 	}
 	if src, err := parseDeadLetterSource("committee_events"); err != nil || src != deadletter.SourceCommitteeEvents {
 		t.Fatalf("source = %q, err = %v", src, err)

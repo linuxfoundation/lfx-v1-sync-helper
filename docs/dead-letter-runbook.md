@@ -173,8 +173,9 @@ point to bad source data.
    # or: ["--replay-dead-letters", "--dlq-source", "wal", "--dry-run"]
    ```
 
-   A `--dlq-seq` value that names no sequence (for example `", ,"`) is
-   rejected, so a mistyped list cannot widen a run to the whole stream.
+   A `--dlq-seq` value that names no sequence (for example `", ,"`, or `""`
+   from an unset shell variable) is rejected, so a mistyped list cannot widen
+   a run to the whole stream.
 
 3. **Run the replay live** by removing `--dry-run`. Pacing follows `--emit-rate`
    (default 2/s) and `--limit` caps the records processed. The replay depends
@@ -183,7 +184,7 @@ point to bad source data.
    | Source | What replay does | When it is kept for manual review instead |
    |---|---|---|
    | `kv` | Re-PUTs the key's **current** `v1-objects` value with a revision-checked Update, so the consumer processes the latest data, not the stale payload | The key is now missing or deleted (`superseded`); or the record was a DEL/PURGE, which is not replayed because a blind re-delete could remove a newer value |
-   | `wal`, `dynamodb` | Republishes the stored payload (or the source message, if the payload was omitted) to the original subject | Payload omitted and the source message has aged out (`missing_source`). **Without `--dlq-seq`:** every delete (WAL `DELETE`, DynamoDB `REMOVE`), and every record whose payload was omitted or cannot be decoded (`needs_review`) |
+   | `wal`, `dynamodb` | Republishes the stored payload (or the source message, if the payload was omitted) to the original subject | Payload omitted and the source message has aged out (`missing_source`). **Without `--dlq-seq`:** every delete (WAL `DELETE`, DynamoDB `REMOVE`), every DynamoDB `INSERT` or `MODIFY` whose `new_image` has no parseable `modified_at`, `last_modified_at`, `last_modified_time` or `date_modified`, and every record whose payload was omitted or cannot be decoded (`needs_review`) |
    | `committee_events` | Same as `wal`. **Also reaches every other consumer of that subject**, so check those consumers handle the replay idempotently | Same as `wal`. **Without `--dlq-seq`:** every record (`needs_review`) |
    | `dynamodb_publish` | Never replayed | Always. Re-sync the item from DynamoDB: correct the oversized item at the source, or run the Meltano DynamoDB backfill for the table |
 
@@ -191,9 +192,11 @@ point to bad source data.
    replay records that could overwrite newer state, because the live handlers
    apply them without comparing their age: a committee event's v1 PATCH is
    built from the event snapshot (an old rename would revert a newer one), and
-   a WAL delete or DynamoDB `REMOVE` would mark a recreated item deleted. Each
-   is logged (`dead-letter record held back from a whole-stream replay`, with
-   `hold_reason` `committee_event`, `delete`, `payload_omitted` or
+   a WAL delete or DynamoDB `REMOVE` would mark a recreated item deleted, and
+   the DynamoDB handler writes an upsert over the stored entry whenever the
+   image has no timestamp it can compare. Each is logged (`dead-letter record
+   held back from a whole-stream replay`, with `hold_reason`
+   `committee_event`, `delete`, `unordered_upsert`, `payload_omitted` or
    `undecodable_payload`), counted in `needs_review`, and kept in the stream.
    For each one, check the current state in v1 and v2 (and DynamoDB). If the
    record is still the latest change, replay it by listing it:

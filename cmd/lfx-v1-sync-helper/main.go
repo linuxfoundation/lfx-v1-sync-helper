@@ -187,7 +187,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "error: one-shot --backfill-*, --reconcile-*, --sync-user, --sync-users-file, and --sync-committee modes are mutually exclusive")
 		os.Exit(2)
 	}
-	if (*dlqSource != "" || *dlqSeqs != "") && !*doReplayDeadLetters {
+	dlqSeqSet := len(setFlagsAmong([]string{"dlq-seq"})) > 0
+	if (*dlqSource != "" || dlqSeqSet) && !*doReplayDeadLetters {
 		fmt.Fprintln(os.Stderr, "error: --dlq-source and --dlq-seq are only valid with --replay-dead-letters")
 		os.Exit(2)
 	}
@@ -198,7 +199,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(2)
 		}
-		if replayOpts.seqs, err = parseDeadLetterSeqs(*dlqSeqs); err != nil {
+		if replayOpts.seqs, err = parseDeadLetterSeqFlag(dlqSeqSet, *dlqSeqs); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(2)
 		}

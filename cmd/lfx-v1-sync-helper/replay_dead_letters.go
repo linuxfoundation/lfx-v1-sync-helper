@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -41,7 +42,9 @@ import (
 // age check: every committee_events record (the v1 PATCH is built from the
 // event snapshot), and every wal or dynamodb delete (WAL DELETE, DynamoDB
 // REMOVE). A wal or dynamodb record whose payload was omitted or cannot be
-// decoded is held back too, since it cannot be told apart from a delete. Held
+// decoded is held back too, since it cannot be told apart from a delete, and
+// so is a DynamoDB INSERT or MODIFY whose new_image has no parseable known
+// timestamp, which the live handler would write over newer state. Held
 // records are counted as needs_review, logged and kept; an operator replays
 // one by listing it with --dlq-seq after checking the current state.
 //
@@ -110,6 +113,16 @@ func parseDeadLetterSeqs(s string) ([]uint64, error) {
 		return nil, fmt.Errorf("no dead-letter sequence in %q", s)
 	}
 	return seqs, nil
+}
+
+// parseDeadLetterSeqFlag parses --dlq-seq. set reports whether the flag was
+// passed: a passed flag with an empty value (e.g. an unset shell variable)
+// is rejected, because an empty list means the whole stream.
+func parseDeadLetterSeqFlag(set bool, s string) ([]uint64, error) {
+	if set && strings.TrimSpace(s) == "" {
+		return nil, errors.New("--dlq-seq names no sequence; omit it to process the whole stream")
+	}
+	return parseDeadLetterSeqs(s)
 }
 
 // parseDeadLetterSource validates a --dlq-source value.
@@ -226,8 +239,7 @@ func (r *deadLetterReplayer) process(ctx context.Context, seq uint64, raw *jetst
 	}
 
 	if source == deadletter.SourceDynamoDBPublish {
-		var failure deadletter.PublishFailure
-		if err := json.Unmarshal(raw.Data, &failure); err == nil {
+		if failure, err := decodePublishFailure(raw.Data); err == nil {
 			log = log.With("table", failure.TableName, "keys", failure.Keys, "sequence_number", failure.SequenceNumber,
 				"event_name", failure.EventName, "keys_omitted", failure.KeysOmitted)
 		}
@@ -288,6 +300,17 @@ func (r *deadLetterReplayer) process(ctx context.Context, seq uint64, raw *jetst
 	return nil
 }
 
+// decodePublishFailure decodes a dynamodb_publish record. Numbers stay
+// json.Number, as the publisher wrote them, so a key above 2^53 is logged
+// exactly.
+func decodePublishFailure(data []byte) (deadletter.PublishFailure, error) {
+	var failure deadletter.PublishFailure
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	err := dec.Decode(&failure)
+	return failure, err
+}
+
 // replayHoldReason returns why a whole-stream run must hold raw back, or ""
 // when it may be replayed. The live handlers apply these records without an
 // age check, so an old one could overwrite newer state.
@@ -318,6 +341,16 @@ func replayHoldReason(source deadletter.Source, raw *jetstream.RawStreamMsg) str
 	}
 	if strings.EqualFold(event.EventName, "REMOVE") {
 		return "delete"
+	}
+	// shouldDynamoDBUpdate writes whenever an image lacks a parseable known
+	// timestamp, so only a timestamped image is ordered against the stored
+	// entry.
+	ts := firstTimestamp(event.NewImage, knownTimestampFields...)
+	if ts == "" {
+		return "unordered_upsert"
+	}
+	if _, err := parseTimestamp(ts); err != nil {
+		return "unordered_upsert"
 	}
 	return ""
 }
