@@ -221,9 +221,9 @@ func TestIdentityEventHandlerHeartbeatsDuringLockWaitAndProcessing(t *testing.T)
 	t.Cleanup(func() { kvConsumerHeartbeatInterval = origInterval })
 
 	msg := &heartbeatIdentityMsg{identityTestMsg: newIdentityTestMsg(identitySubjectEmailAdded, testIdentityEnvelope, 1)}
-	waitForHeartbeats := func(min int32) int32 {
+	waitForHeartbeats := func(minimum int32) int32 {
 		deadline := time.Now().Add(2 * time.Second)
-		for msg.inProgress.Load() < min && time.Now().Before(deadline) {
+		for msg.inProgress.Load() < minimum && time.Now().Before(deadline) {
 			time.Sleep(time.Millisecond)
 		}
 		return msg.inProgress.Load()
