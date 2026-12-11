@@ -1235,7 +1235,7 @@ func mapV1DataToCommitteeMemberCreatePayload(ctx context.Context, committeeUID s
 			Status: normalizeVotingStatus(votingStatus),
 		}
 
-		if votingStartDate, ok := v1Data["voting_start_date__c"].(string); ok && votingStartDate != "" {
+		if votingStartDate := v1VotingStartDate(v1Data); votingStartDate != "" {
 			dateOnly := extractDateOnly(votingStartDate)
 			if dateOnly != "" {
 				votingStruct.StartDate = &dateOnly
@@ -1429,7 +1429,7 @@ func mapV1DataToCommitteeMemberUpdatePayload(ctx context.Context, committeeUID s
 			Status: normalizeVotingStatus(votingStatus),
 		}
 
-		if votingStartDate, ok := v1Data["voting_start_date__c"].(string); ok && votingStartDate != "" {
+		if votingStartDate := v1VotingStartDate(v1Data); votingStartDate != "" {
 			dateOnly := extractDateOnly(votingStartDate)
 			if dateOnly != "" {
 				votingStruct.StartDate = &dateOnly
