@@ -273,6 +273,12 @@ func migrateMeetingEmailForUser(ctx context.Context, username string, dryRun boo
 	// so every other key is left as it is.
 	metadata := map[string]interface{}{"meeting_email": desired}
 	if err := auth0Users.Update(ctx, row.Auth0UserID, &management.User{UserMetadata: &metadata}); err != nil {
+		// Keep only the status of an Auth0 rejection: its message is Auth0's
+		// text and could echo the submitted address into the logs.
+		var mgmtErr management.Error
+		if errors.As(err, &mgmtErr) {
+			return row, fmt.Errorf("failed to update Auth0 user %s meeting_email: Auth0 status %d", row.Auth0UserID, mgmtErr.Status())
+		}
 		return row, fmt.Errorf("failed to update Auth0 user %s meeting_email: %w", row.Auth0UserID, err)
 	}
 	row.Outcome = meetingEmailWritten
@@ -378,21 +384,22 @@ func (r meetingEmailMigrationResult) logFields() []any {
 
 // migrateMeetingEmailsFromFile runs migrateMeetingEmailForUser for each
 // username in path, paced by auth0RateLimiter and bounded per user by
-// syncUserTimeout, like syncUsersFromFile. The report is created first, so an
-// existing report path fails before any user is processed. A failed user is
+// syncUserTimeout, like syncUsersFromFile. The user list is read before the
+// report is created, so a report path that names a missing list fails instead
+// of creating it, and an existing report path fails before any user is
+// processed. A failed user is
 // logged and counted without stopping the batch; the caller exits non-zero
 // when any user failed. The report is written on dry runs too: it is the file
 // reviewed before the live run.
 func migrateMeetingEmailsFromFile(ctx context.Context, path, reportPath string, dryRun bool) (res meetingEmailMigrationResult, err error) {
 	res.outcomes = map[meetingEmailOutcome]int{}
 
-	report, err := openMeetingEmailReport(reportPath)
+	usernames, err := readUsernames(path)
 	if err != nil {
 		return res, err
 	}
-	usernames, err := readUsernames(path)
+	report, err := openMeetingEmailReport(reportPath)
 	if err != nil {
-		report.discard()
 		return res, err
 	}
 	defer func() {

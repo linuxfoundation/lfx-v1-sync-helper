@@ -312,7 +312,7 @@ func setupMeetingEmailMigration(t *testing.T) *meetingEmailMigrationFixture {
 			sub("updateerr"):  verifiedUser("updateerr", nil),
 		}},
 		readErrs:   map[string]error{sub("auth0err"): &mgmtError{status: http.StatusInternalServerError, message: "synthetic Auth0 failure"}},
-		updateErrs: map[string]error{sub("updateerr"): &mgmtError{status: http.StatusTooManyRequests, message: "synthetic rate limit"}},
+		updateErrs: map[string]error{sub("updateerr"): &mgmtError{status: http.StatusTooManyRequests, message: "synthetic rate limit for updateerr@example.org"}},
 	}
 	auth0Users = fx.auth0
 
@@ -421,6 +421,10 @@ func TestMigrateMeetingEmailsFromFileLive(t *testing.T) {
 	if !strings.Contains(logged, "auth0|writer") || !strings.Contains(logged, "\"outcome\":\"written\"") {
 		t.Errorf("log lacks the per-user outcome line:\n%s", logged)
 	}
+	// The Auth0 rejection of updateerr echoes an address; only its status is logged.
+	if !strings.Contains(logged, "Auth0 status 429") {
+		t.Errorf("log lacks the Auth0 update status:\n%s", logged)
+	}
 }
 
 func TestMigrateMeetingEmailsFromFileDryRun(t *testing.T) {
@@ -471,6 +475,21 @@ func TestMigrateMeetingEmailsFromFileMissingUsersFile(t *testing.T) {
 	}
 	if _, err := os.Stat(fx.reportPath); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("report left behind after a users-file error: %v", err)
+	}
+}
+
+func TestMigrateMeetingEmailsFromFileReportPathIsMissingUsersFile(t *testing.T) {
+	fx := setupMeetingEmailMigration(t)
+	path := filepath.Join(t.TempDir(), "users.csv")
+
+	if _, err := migrateMeetingEmailsFromFile(t.Context(), path, path, false); err == nil {
+		t.Fatal("migrateMeetingEmailsFromFile() error = nil, want an error for a missing users file")
+	}
+	if fx.resolverCalls != 0 {
+		t.Errorf("resolver calls = %d, want 0", fx.resolverCalls)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("report created at the users-file path: %v", err)
 	}
 }
 
