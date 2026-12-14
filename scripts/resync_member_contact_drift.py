@@ -255,6 +255,15 @@ def read_csv(path: Path, required):
         return [{k: (v or "").strip() for k, v in row.items() if k} for row in reader]
 
 
+def parse_count(value):
+    """Sibling count, or None when blank or not a non-negative integer."""
+    try:
+        count = int(value)
+    except (TypeError, ValueError):
+        return None
+    return count if count >= 0 else None
+
+
 def load_work(drift_path: Path, siblings_path: Path, records=None):
     rows = read_csv(
         drift_path,
@@ -268,7 +277,7 @@ def load_work(drift_path: Path, siblings_path: Path, records=None):
         ),
     )
     conflicts = {
-        row["record_sfid"]: int(row["conflicting_siblings"] or 0)
+        row["record_sfid"]: parse_count(row["conflicting_siblings"])
         for row in read_csv(siblings_path, ("record_sfid", "conflicting_siblings"))
     }
     work, seen = [], set()
@@ -293,7 +302,13 @@ def load_work(drift_path: Path, siblings_path: Path, records=None):
     return work
 
 
+def dispatched(status):
+    """True when resync_one reached the PATCH (or would have, in a dry run)."""
+    return status in ("patched", "would_patch") or status.startswith("failed")
+
+
 def run(client, work, apply, limit=0):
+    """--limit counts every dispatched PATCH, failed or unknown ones included."""
     patched = 0
     for item in work:
         result = {k: item.get(k, "") for k in RESULT_FIELDS}
@@ -309,7 +324,7 @@ def run(client, work, apply, limit=0):
         else:
             status, detail = resync_one(client, item, apply)
             result.update(status=status, detail=detail)
-            if status in ("patched", "would_patch"):
+            if dispatched(status):
                 patched += 1
         log(
             "info",
@@ -318,6 +333,13 @@ def run(client, work, apply, limit=0):
             status=result["status"],
         )
         yield result
+
+
+def result_exit_code(counts):
+    """1 when any row failed or could not be read, else 0."""
+    if any(s.startswith("failed") or s == "skipped_read_failed" for s in counts):
+        return 1
+    return 0
 
 
 def main() -> int:
@@ -369,9 +391,7 @@ def main() -> int:
         indent=2,
     )
     sys.stdout.write("\n")
-    if exit_code == 0 and any(s.startswith("failed") for s in counts):
-        exit_code = 1
-    return exit_code
+    return exit_code or result_exit_code(counts)
 
 
 if __name__ == "__main__":

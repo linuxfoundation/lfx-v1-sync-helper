@@ -18,17 +18,20 @@ from the v1 database. The script only reads CSV exports and connects to nothing.
 
 Take the exports close together, from a read-only role. Write them to files in a
 private directory, **never to pod stdout**: prod pod output is collected into
-Datadog. Select only IDs, hashes and flags.
+Datadog. Select only IDs, hashes and flags. Each export is a `COPY ... TO STDOUT`
+ending in `\g <file>`, which psql writes to that file; unlike `\copy`, it can
+span several lines.
 
 ### v1 database (`V1_DB_*`)
 
 `v1_rows.csv` lists every committee member row, deleted ones included:
 
 ```sql
-\copy (SELECT sfid AS record_sfid, project_name__c AS project_sfid,
+COPY (SELECT sfid AS record_sfid, project_name__c AS project_sfid,
               collaboration_name__c AS committee_sfid, contact_name__c AS contact_sfid,
               coalesce(isdeleted, false) AS isdeleted
-       FROM platform.community__c) TO 'v1_rows.csv' CSV HEADER
+       FROM platform.community__c) TO STDOUT WITH (FORMAT csv, HEADER)
+\g v1_rows.csv
 ```
 
 `merges.csv` combines merge-page requests with the audit trail of contact
@@ -37,7 +40,7 @@ signature of the gated UPDATE, and it also covers runs that never wrote a
 `merge_request`:
 
 ```sql
-\copy (SELECT d.origin_id, d.target_id, d.created_at AS merged_at
+COPY (SELECT d.origin_id, d.target_id, d.created_at AS merged_at
        FROM platform.merge_request_detail d
        JOIN platform.merge_request r ON r.id = d.merge_request_id
        WHERE r.request_source <> 'email_claim'
@@ -47,7 +50,8 @@ signature of the gated UPDATE, and it also covers runs that never wrote a
        WHERE a.record_type = 'COMMITTEEMEMBER' AND a.action = 'UPDATE'
          AND a.old_record->>'contact_name__c' IS DISTINCT FROM a.new_record->>'contact_name__c'
          AND a.old_record->>'lastmodifieddate' IS NOT DISTINCT FROM a.new_record->>'lastmodifieddate')
-TO 'merges.csv' CSV HEADER
+TO STDOUT WITH (FORMAT csv, HEADER)
+\g merges.csv
 ```
 
 `merge_request_detail` starts on 2023-11-02 and `committee_audit_log` on
@@ -58,10 +62,11 @@ recorded merge still shows up as `contact_drift_other`.
 `contacts.csv` is optional and is needed for the username check:
 
 ```sql
-\copy (SELECT sfid AS contact_sfid, coalesce(isdeleted, false) AS isdeleted,
+COPY (SELECT sfid AS contact_sfid, coalesce(isdeleted, false) AS isdeleted,
               CASE WHEN coalesce(username__c, '') = '' THEN ''
                    ELSE encode(sha256(convert_to(username__c, 'UTF8')), 'hex') END AS username_sha256
-       FROM salesforce.merged_user) TO 'contacts.csv' CSV HEADER
+       FROM salesforce.merged_user) TO STDOUT WITH (FORMAT csv, HEADER)
+\g contacts.csv
 ```
 
 An empty hash means "unknown", so a blank username is never counted as drift.
@@ -69,10 +74,11 @@ An empty hash means "unknown", so a blank username is never counted as drift.
 ### Mapping store (`V1_MAPPINGS_*`, prod runs in postgres mode)
 
 ```sql
-\copy (SELECT mapping_key, mapping_value, tombstoned FROM v1_mappings
+COPY (SELECT mapping_key, mapping_value, tombstoned FROM v1_mappings
        WHERE mapping_key LIKE 'committee\_member.uid.%'
           OR mapping_key LIKE 'committee\_member.record\_sfid.%'
-          OR mapping_key LIKE 'committee\_member.sfid.%') TO 'mappings.csv' CSV HEADER
+          OR mapping_key LIKE 'committee\_member.sfid.%') TO STDOUT WITH (FORMAT csv, HEADER)
+\g mappings.csv
 ```
 
 ### v2 members (optional)
@@ -127,7 +133,7 @@ the rows where that would overwrite a sibling with a different value. Put the
 `contact_drift_merge` record SFIDs into the array literal:
 
 ```sql
-\copy (SELECT c.sfid AS record_sfid, count(o.sfid) AS conflicting_siblings
+COPY (SELECT c.sfid AS record_sfid, count(o.sfid) AS conflicting_siblings
        FROM platform.community__c c
        LEFT JOIN platform.community__c o
          ON o.project_name__c = c.project_name__c AND o.contactemail__c = c.contactemail__c
@@ -135,7 +141,8 @@ the rows where that would overwrite a sibling with a different value. Put the
         AND ((coalesce(c.account__c, '') <> '' AND o.account__c IS DISTINCT FROM c.account__c)
           OR (coalesce(c.title, '') <> '' AND o.title IS DISTINCT FROM c.title))
        WHERE c.sfid = ANY('{<record>,<record>}'::text[])
-       GROUP BY c.sfid) TO 'siblings.csv' CSV HEADER
+       GROUP BY c.sfid) TO STDOUT WITH (FORMAT csv, HEADER)
+\g siblings.csv
 ```
 
 Then:

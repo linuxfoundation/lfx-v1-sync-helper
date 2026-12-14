@@ -2,13 +2,17 @@
 # SPDX-License-Identifier: MIT
 
 import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from resync_member_contact_drift import (
     AuthAbort,
     Client,
     WritesDisabled,
     build_body,
+    load_work,
+    result_exit_code,
     run,
 )
 
@@ -116,6 +120,52 @@ class ResyncTests(unittest.TestCase):
                 "skipped_limit",
             ],
         )
+
+    def test_failed_patches_count_toward_limit(self):
+        t = FakeTransport(
+            [{"ID": RECORD, "MemberID": CONTACT, "Title": "Chair"}], patch_status=503
+        )
+        statuses = [
+            r["status"] for r in run(client(t, True), [item(), item()], True, 1)
+        ]
+        self.assertEqual(statuses, ["failed_http_503", "skipped_limit"])
+        self.assertEqual([c[0] for c in t.calls].count("PATCH"), 1)
+
+    def test_skip_before_patch_does_not_count_toward_limit(self):
+        t = FakeTransport([])
+        statuses = [
+            r["status"] for r in run(client(t, True), [item(), item()], True, 1)
+        ]
+        self.assertEqual(statuses, ["skipped_member_gone", "skipped_member_gone"])
+
+    def test_load_work_blank_sibling_count_is_unchecked(self):
+        other = "44444444-4444-4444-8444-444444444444"
+        bad = "55555555-5555-4555-8555-555555555555"
+        with tempfile.TemporaryDirectory() as tmp:
+            drift = Path(tmp, "drift.csv")
+            siblings = Path(tmp, "siblings.csv")
+            header = (
+                "status,member_uid,project_sfid,committee_sfid,"
+                "record_sfid,v1_contact_sfid\n"
+            )
+            rows = "".join(
+                f"contact_drift_merge,m,a0950000001TestAAA,c,{r},{CONTACT}\n"
+                for r in (RECORD, other, bad)
+            )
+            drift.write_text(header + rows, encoding="utf-8")
+            siblings.write_text(
+                f"record_sfid,conflicting_siblings\n{RECORD},\n{other},0\n{bad},x\n",
+                encoding="utf-8",
+            )
+            work = {w["record_sfid"]: w for w in load_work(drift, siblings)}
+        self.assertIsNone(work[RECORD]["conflicting_siblings"])
+        self.assertEqual(work[other]["conflicting_siblings"], 0)
+        self.assertIsNone(work[bad]["conflicting_siblings"])
+
+    def test_result_exit_code(self):
+        self.assertEqual(result_exit_code({"patched": 2, "skipped_limit": 1}), 0)
+        self.assertEqual(result_exit_code({"patched": 1, "skipped_read_failed": 1}), 1)
+        self.assertEqual(result_exit_code({"failed_http_0": 1}), 1)
 
     def test_writes_disabled_and_auth_abort(self):
         t = FakeTransport([], patch_status=403)
