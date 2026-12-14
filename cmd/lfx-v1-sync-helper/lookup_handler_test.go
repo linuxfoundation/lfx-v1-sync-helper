@@ -196,7 +196,7 @@ func TestUserMeetingEmailByUsernameHandler(t *testing.T) {
 		},
 		{
 			name: "H-4 ambiguous", payload: "jdoe",
-			resolveErr: fmt.Errorf("resolve: %w", errAmbiguousProjectStaffContact), email: "person@example.org",
+			resolveErr: fmt.Errorf("resolve: %w", errAmbiguousV1Contact), email: "person@example.org",
 			want: "error: ambiguous_user", wantUsernames: []string{"jdoe"},
 		},
 		{

@@ -715,7 +715,7 @@ func resolveProjectStaffContact(ctx context.Context, info *events.UserInfo) (str
 // be resolved is unresolved_contact, never a clear.
 func classifyProjectStaffRole(ctx context.Context, log *slog.Logger, obs projectStaffObservation, spec projectStaffRoleSpec) projectStaffRoleState {
 	target, err := resolveProjectStaffContact(ctx, projectStaffEventUser(spec.v2User(obs.settings)))
-	if errors.Is(err, errAmbiguousProjectStaffContact) {
+	if errors.Is(err, errAmbiguousV1Contact) {
 		return projectStaffRoleState{outcome: projectStaffOutcomeAmbiguousContact}
 	}
 	if err != nil {

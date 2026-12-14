@@ -327,7 +327,7 @@ var lookupUserByUsernameForACS = lookupUserByUsername
 // platform database. Only live alternate email rows that are verified or
 // flagged primary match, and the address must belong to exactly one contact.
 // Returns (sfid, nil) on success, ("", nil) on miss, an error wrapping
-// errAmbiguousProjectStaffContact when more than one live contact holds the
+// errAmbiguousV1Contact when more than one live contact holds the
 // address, or ("", error) on failure (lfx-self-serve-ops#1937).
 func ResolveV1UserSFIDByEmail(ctx context.Context, email string) (string, error) {
 	return dbResolveUserSFIDByEmail(ctx, email)

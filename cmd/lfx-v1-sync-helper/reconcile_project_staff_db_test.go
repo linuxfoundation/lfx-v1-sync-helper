@@ -60,7 +60,60 @@ func (r *staffContactTestRows) Next(values []driver.Value) error {
 	return nil
 }
 
-func TestDBResolveUniqueStaffContact(t *testing.T) {
+// TestDBEmailHeldByAnyRow checks the row check that guards a committee member
+// POST without MemberID (lfx-self-serve-ops#1937). It must match v1's own
+// email resolution, which ignores every row and contact state, so the query
+// carries no liveness or verification filter.
+func TestDBEmailHeldByAnyRow(t *testing.T) {
+	queryFailure := errors.New("synthetic database failure")
+	for _, tc := range []struct {
+		name     string
+		contacts []string
+		queryErr error
+		want     bool
+		wantErr  error
+	}{
+		{name: "no row"},
+		{name: "a row of any state", contacts: []string{"003SYNTHETIC000001"}, want: true},
+		{name: "database error", queryErr: queryFailure, wantErr: queryFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			connector := &staffContactTestConnector{query: func(ctx context.Context, query string) (driver.Rows, error) {
+				calls++
+				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > v1DBQueryTimeout {
+					t.Error("row check has no bounded deadline")
+				}
+				for _, fragment := range []string{"ae.leadorcontactid", "JOIN salesforce.merged_user AS mu ON mu.sfid = ae.leadorcontactid", "LOWER(ae.alternate_email_address__c) = 'shared@example.invalid'", "LIMIT 1"} {
+					if !strings.Contains(query, fragment) {
+						t.Errorf("query lacks %q: %s", fragment, query)
+					}
+				}
+				for _, fragment := range []string{"isdeleted", "active__c", "email_verified__c", "primary_email__c", ".old"} {
+					if strings.Contains(query, fragment) {
+						t.Errorf("query filters on %q, which v1 does not: %s", fragment, query)
+					}
+				}
+				return &staffContactTestRows{contacts: append([]string(nil), tc.contacts...)}, tc.queryErr
+			}}
+			original := v1DB
+			v1DB = bun.NewDB(sql.OpenDB(connector), pgdialect.New())
+			t.Cleanup(func() {
+				_ = v1DB.Close()
+				v1DB = original
+			})
+			got, err := dbEmailHeldByAnyRow(t.Context(), " SHARED@EXAMPLE.INVALID ")
+			if got != tc.want || !errors.Is(err, tc.wantErr) || calls != 1 {
+				t.Fatalf("dbEmailHeldByAnyRow = %v, %v; want %v, %v; query calls=%d", got, err, tc.want, tc.wantErr, calls)
+			}
+			if got, err := dbEmailHeldByAnyRow(t.Context(), " \t "); got || err != nil || calls != 1 {
+				t.Fatal("blank address should not query the database")
+			}
+		})
+	}
+}
+
+func TestDBResolveUniqueV1Contact(t *testing.T) {
 	queryFailure := errors.New("synthetic database failure")
 	for _, lookup := range []struct {
 		name     string
@@ -93,7 +146,7 @@ func TestDBResolveUniqueStaffContact(t *testing.T) {
 			}{
 				{name: "no live match"},
 				{name: "one distinct owner", contacts: []string{"003SYNTHETIC000001"}, want: "003SYNTHETIC000001"},
-				{name: "two distinct owners", contacts: []string{"003SYNTHETIC000001", "003SYNTHETIC000002"}, wantErr: errAmbiguousProjectStaffContact},
+				{name: "two distinct owners", contacts: []string{"003SYNTHETIC000001", "003SYNTHETIC000002"}, wantErr: errAmbiguousV1Contact},
 				{name: "database error", queryErr: queryFailure, wantErr: queryFailure},
 			} {
 				t.Run(tc.name, func(t *testing.T) {

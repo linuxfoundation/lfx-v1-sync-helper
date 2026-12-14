@@ -650,7 +650,7 @@ func TestHandleProjectSettingsUpdated_AmbiguousEmailLeavesV1Unchanged(t *testing
 	var emails []string
 	resolveV1UserSFIDByEmail = func(_ context.Context, email string) (string, error) {
 		emails = append(emails, email)
-		return "", fmt.Errorf("resolve: %w", errAmbiguousProjectStaffContact)
+		return "", fmt.Errorf("resolve: %w", errAmbiguousV1Contact)
 	}
 
 	msg := settingsUpdatedMsg(t, "test-actor",

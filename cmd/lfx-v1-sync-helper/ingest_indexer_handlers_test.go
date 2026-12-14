@@ -4,12 +4,10 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"reflect"
 	"strings"
@@ -317,9 +315,10 @@ func TestSyncCommitteeMemberCreateToV1(t *testing.T) {
 	)
 	path := "/project-service/v2/projects/" + projectSFID + "/committees/" + committeeSFID + "/members"
 
-	origResolve := resolveV1UserSFIDByEmailFn
-	t.Cleanup(func() { resolveV1UserSFIDByEmailFn = origResolve })
+	origResolve, origHeld := resolveV1UserSFIDByEmailFn, v1EmailHeldByAnyRowFn
+	t.Cleanup(func() { resolveV1UserSFIDByEmailFn, v1EmailHeldByAnyRowFn = origResolve, origHeld })
 	resolveV1UserSFIDByEmailFn = func(context.Context, string) (string, error) { return "", nil }
+	v1EmailHeldByAnyRowFn = func(context.Context, string) (bool, error) { return false, nil }
 
 	recordResponse := `{"ID":"` + recordSFID + `","MemberID":"` + contactSFID + `"}`
 	tests := []struct {
@@ -478,11 +477,14 @@ func TestSyncCommitteeMemberCreateToV1(t *testing.T) {
 }
 
 // TestSyncCommitteeMemberCreateToV1EmailResolution covers how the member create
-// uses the email resolver (lfx-self-serve-ops#1937). A miss, which is what an
-// active but unverified, non-primary alternate email row now yields, and an
-// address held by more than one live contact both create the member without
-// MemberID. A unique contact is sent as MemberID. Any other resolver error is
-// returned for redelivery before anything is written.
+// uses the email resolver (lfx-self-serve-ops#1937). A unique contact is sent
+// as MemberID. Without MemberID, v1 resolves the email itself through every
+// alternate email row, so a miss POSTs without MemberID only when no row holds
+// the address. A miss whose address is held by rows that cannot resolve it
+// (an active but unverified, non-primary row, for example) and an address
+// held by more than one live contact are left for manual linking: no POST and
+// no create attempt fence. Any other resolver or row-check error is returned
+// for redelivery before anything is written.
 func TestSyncCommitteeMemberCreateToV1EmailResolution(t *testing.T) {
 	const (
 		memberUID     = "00000000-0000-4000-8000-0000000000e2"
@@ -495,52 +497,66 @@ func TestSyncCommitteeMemberCreateToV1EmailResolution(t *testing.T) {
 	)
 	path := "/project-service/v2/projects/" + projectSFID + "/committees/" + committeeSFID + "/members"
 	resolverFailure := errors.New("synthetic database failure")
+	heldFailure := errors.New("synthetic row check failure")
 
 	for _, tt := range []struct {
 		name         string
 		sfid         string
 		resolveErr   error
+		held         bool
+		heldErr      error
+		wantHeldCall bool
 		wantErr      error
+		wantPOST     bool
 		wantMemberID string // "" means MemberID must be absent from the POST body
-		wantWarn     bool
 	}{
-		{name: "miss (unverified row) creates without MemberID"},
-		{name: "unique contact is sent as MemberID", sfid: contactSFID, wantMemberID: contactSFID},
-		{name: "shared address creates without MemberID", resolveErr: fmt.Errorf("resolve: %w", errAmbiguousProjectStaffContact), wantWarn: true},
+		{name: "miss with no row creates without MemberID", wantHeldCall: true, wantPOST: true},
+		{name: "miss with unresolvable rows is manual", held: true, wantHeldCall: true, wantErr: errCommitteeCreateManual},
+		{name: "unique contact is sent as MemberID", sfid: contactSFID, wantPOST: true, wantMemberID: contactSFID},
+		{name: "shared address is manual", resolveErr: fmt.Errorf("resolve: %w", errAmbiguousV1Contact), wantErr: errCommitteeCreateManual},
 		{name: "resolver failure is returned", resolveErr: resolverFailure, wantErr: resolverFailure},
+		{name: "row check failure is returned", heldErr: heldFailure, wantHeldCall: true, wantErr: heldFailure},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := setupSyncTest(t, http.StatusOK, `{"ID":"`+recordSFID+`","MemberID":"`+contactSFID+`"}`)
 			data := map[string]any{"email": email}
 			readMemberCreateData = func(context.Context, string, string) (map[string]any, error) { return data, nil }
 
-			var resolved []string
-			origResolve := resolveV1UserSFIDByEmailFn
-			t.Cleanup(func() { resolveV1UserSFIDByEmailFn = origResolve })
+			var resolved, checked []string
+			origResolve, origHeld := resolveV1UserSFIDByEmailFn, v1EmailHeldByAnyRowFn
+			t.Cleanup(func() { resolveV1UserSFIDByEmailFn, v1EmailHeldByAnyRowFn = origResolve, origHeld })
 			resolveV1UserSFIDByEmailFn = func(_ context.Context, got string) (string, error) {
 				resolved = append(resolved, got)
 				return tt.sfid, tt.resolveErr
 			}
-			var logs bytes.Buffer
-			origLogger := logger
-			t.Cleanup(func() { logger = origLogger })
-			logger = slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			v1EmailHeldByAnyRowFn = func(_ context.Context, got string) (bool, error) {
+				checked = append(checked, got)
+				return tt.held, tt.heldErr
+			}
 
 			err := syncCommitteeMemberCreateToV1(t.Context(), memberUID, committeeUID, projectSFID, committeeSFID, data)
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("syncCommitteeMemberCreateToV1 error = %v; want %v", err, tt.wantErr)
 			}
+			if err != nil && (strings.Contains(err.Error(), email) || strings.Contains(err.Error(), contactSFID)) {
+				t.Errorf("error carries the email or a contact SFID: %v", err)
+			}
 			if len(resolved) != 1 || resolved[0] != email {
 				t.Errorf("resolver called with %q; want one call with the member email", resolved)
 			}
+			if tt.wantHeldCall != (len(checked) == 1) || len(checked) > 1 || (len(checked) == 1 && checked[0] != email) {
+				t.Errorf("row check called with %q; want a call with the member email: %v", checked, tt.wantHeldCall)
+			}
 
 			requests := h.recordedRequests()
-			if tt.wantErr != nil {
+			if !tt.wantPOST {
 				if len(requests) != 0 {
-					t.Fatalf("requests = %+v; want none after a resolver failure", requests)
+					t.Fatalf("requests = %+v; want none", requests)
 				}
-				if _, err := h.store.Get(t.Context(), "committee_member.uid."+memberUID); !errors.Is(err, ErrKeyNotFound) {
-					t.Errorf("reverse mapping present (err=%v); want none after a resolver failure", err)
+				for _, key := range []string{memberCreateResultKey(memberUID), "committee_member.uid." + memberUID} {
+					if _, err := h.store.Get(t.Context(), key); !errors.Is(err, ErrKeyNotFound) {
+						t.Errorf("%s present (err=%v); want none without a POST", key, err)
+					}
 				}
 				return
 			}
@@ -554,23 +570,6 @@ func TestSyncCommitteeMemberCreateToV1EmailResolution(t *testing.T) {
 				}
 			} else if got != tt.wantMemberID {
 				t.Errorf("MemberID = %v; want %q", got, tt.wantMemberID)
-			}
-
-			var warned bool
-			for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
-				if !strings.Contains(line, "matches more than one v1 contact") {
-					continue
-				}
-				warned = true
-				if !strings.Contains(line, `"level":"WARN"`) {
-					t.Errorf("ambiguity log is not a WARN: %s", line)
-				}
-				if strings.Contains(line, email) || strings.Contains(line, contactSFID) {
-					t.Errorf("ambiguity log carries the email or a contact SFID: %s", line)
-				}
-			}
-			if warned != tt.wantWarn {
-				t.Errorf("ambiguity WARN logged = %v; want %v", warned, tt.wantWarn)
 			}
 		})
 	}

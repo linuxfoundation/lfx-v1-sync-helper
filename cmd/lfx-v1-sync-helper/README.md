@@ -754,7 +754,7 @@ Report outcomes:
 | --- | --- |
 | `in_sync` | v1 already holds the resolved LFX One value. |
 | `drift` | The values differ; `action` says what an approval would do. |
-| `unresolved_contact` | LFX One has a person with no v1 contact (often a manual entry). Not repairable here, and never treated as a clear. |
+| `unresolved_contact` | LFX One has a person with no v1 contact (often a manual entry), or whose email is held only by alternate email rows that are not verified or primary (lfx-self-serve-ops#1937). Not repairable here, and never treated as a clear. |
 | `ambiguous_contact` | The username or email matches more than one distinct live v1 contact. Nothing is written; an ambiguous username never falls back to email. Duplicate email rows for one contact are not ambiguous. |
 | `no_project_mapping` | No live `project.uid.*` mapping. |
 | `no_v1_record` | No live `salesforce-project__c` record in `v1-objects`. |

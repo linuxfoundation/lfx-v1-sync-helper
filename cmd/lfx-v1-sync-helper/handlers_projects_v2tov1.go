@@ -938,7 +938,7 @@ func resolveV1StaffSFID(ctx context.Context, log *slog.Logger, info *events.User
 	}
 	if email := strings.TrimSpace(info.Email); email != "" {
 		sfid, err := resolveV1UserSFIDByEmail(ctx, email)
-		if err != nil && !errors.Is(err, errAmbiguousProjectStaffContact) {
+		if err != nil && !errors.Is(err, errAmbiguousV1Contact) {
 			return "", fmt.Errorf("failed to resolve v1 user SFID by email: %w", err)
 		}
 		if err == nil && sfid != "" {

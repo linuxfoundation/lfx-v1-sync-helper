@@ -212,7 +212,7 @@ func dbLookupMergedUserRowBySFID(ctx context.Context, sfid string) (*mergedUserR
 // reconcile one-shot all use it. Only live alternate email rows that are
 // verified or flagged primary count (resolvableEmailFilter). The address must
 // belong to exactly one contact: zero contacts return ("", nil), and two or
-// more return errAmbiguousProjectStaffContact rather than picking one by row
+// more return errAmbiguousV1Contact rather than picking one by row
 // order (lfx-self-serve-ops#1937). DISTINCT keeps several rows of one contact
 // from counting as ambiguous.
 func dbResolveUserSFIDByEmail(ctx context.Context, email string) (string, error) {
@@ -224,20 +224,21 @@ func dbResolveUserSFIDByEmail(ctx context.Context, email string) (string, error)
 		ColumnExpr("DISTINCT ae.leadorcontactid").
 		Where("LOWER(ae.alternate_email_address__c) = ?", normalized).
 		Where("ae.leadorcontactid IS NOT NULL")
-	return resolveUniqueStaffContact(ctx, q)
+	return resolveUniqueV1Contact(ctx, q)
 }
 
-// errAmbiguousProjectStaffContact means an identifier belongs to more than
-// one live contact. Callers must not choose one of them: project staff
-// reconciliation leaves the role for manual review, the meeting email lookup
-// replies "error: ambiguous_user", and the callers of dbResolveUserSFIDByEmail
-// treat the address as unresolved.
-var errAmbiguousProjectStaffContact = errors.New("ambiguous project staff contact")
+// errAmbiguousV1Contact means an identifier belongs to more than one live
+// contact. Callers must not choose one of them: project staff reconciliation
+// leaves the role for manual review, the meeting email lookup replies
+// "error: ambiguous_user", the v2→v1 committee member create leaves the member
+// for manual linking, and the other callers of dbResolveUserSFIDByEmail treat
+// the address as unresolved.
+var errAmbiguousV1Contact = errors.New("ambiguous v1 contact")
 
 // dbResolveUniqueStaffSFIDByUsername is deliberately stricter than the general
 // username resolver, which picks one row: a reviewed repair must not choose
 // one owner of a shared username. Together with dbResolveUserSFIDByEmail it
-// shares resolveUniqueStaffContact, which reads at most two DISTINCT contacts,
+// shares resolveUniqueV1Contact, which reads at most two DISTINCT contacts,
 // enough to reject a shared identifier without enumerating users.
 func dbResolveUniqueStaffSFIDByUsername(ctx context.Context, username string) (string, error) {
 	normalized := normalizeUserIdentifier(username)
@@ -249,15 +250,46 @@ func dbResolveUniqueStaffSFIDByUsername(ctx context.Context, username string) (s
 		Where("LOWER(mu.username__c) = ?", normalized).
 		Where("mu.isdeleted IS NOT TRUE").
 		Where("mu.sfid IS NOT NULL")
-	return resolveUniqueStaffContact(ctx, q)
+	return resolveUniqueV1Contact(ctx, q)
 }
 
-func resolveUniqueStaffContact(ctx context.Context, q *bun.SelectQuery) (string, error) {
+// dbEmailHeldByAnyRow reports whether any alternate email row holds the
+// address and points at a merged_user contact, whatever the row's active,
+// verified, primary or deleted state and whether or not the contact is
+// deleted. It mirrors how v1 resolves the email of a committee member POSTed
+// without MemberID: project-management lists users through user-service
+// ListUsers, which matches alternate_email__c rows with none of those filters,
+// links the member to a single match and rejects several. When this returns
+// true, a POST without MemberID would let v1 pick a contact that
+// dbResolveUserSFIDByEmail refused to resolve (lfx-self-serve-ops#1937). The
+// address is compared case-insensitively, a superset of v1's match, so the
+// check errs toward reporting a row.
+func dbEmailHeldByAnyRow(ctx context.Context, email string) (bool, error) {
+	normalized := normalizeUserIdentifier(email)
+	if normalized == "" {
+		return false, nil
+	}
+	qCtx, cancel := withQueryTimeout(ctx)
+	defer cancel()
+	var contacts []string
+	err := v1DB.NewSelect().Model((*alternateEmailRow)(nil)).
+		ColumnExpr("ae.leadorcontactid").
+		Join("JOIN salesforce.merged_user AS mu ON mu.sfid = ae.leadorcontactid").
+		Where("LOWER(ae.alternate_email_address__c) = ?", normalized).
+		Limit(1).
+		Scan(qCtx, &contacts)
+	if err != nil {
+		return false, fmt.Errorf("query alternate email rows by address: %w", err)
+	}
+	return len(contacts) > 0, nil
+}
+
+func resolveUniqueV1Contact(ctx context.Context, q *bun.SelectQuery) (string, error) {
 	qCtx, cancel := withQueryTimeout(ctx)
 	defer cancel()
 	var contacts []string
 	if err := q.Limit(2).Scan(qCtx, &contacts); err != nil {
-		return "", fmt.Errorf("query unique project staff contact: %w", err)
+		return "", fmt.Errorf("query unique v1 contact: %w", err)
 	}
 	switch len(contacts) {
 	case 0:
@@ -265,7 +297,7 @@ func resolveUniqueStaffContact(ctx context.Context, q *bun.SelectQuery) (string,
 	case 1:
 		return contacts[0], nil
 	default:
-		return "", errAmbiguousProjectStaffContact
+		return "", errAmbiguousV1Contact
 	}
 }
 

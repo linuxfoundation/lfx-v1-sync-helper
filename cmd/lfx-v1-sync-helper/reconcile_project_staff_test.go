@@ -1085,7 +1085,7 @@ func TestReconcileProjectStaffAmbiguousContact(t *testing.T) {
 			emailCalls := 0
 			if identifier == "username" {
 				reconcileResolveStaffByUsername = func(context.Context, string) (string, error) {
-					return "", errAmbiguousProjectStaffContact
+					return "", errAmbiguousV1Contact
 				}
 				reconcileResolveStaffByEmail = func(context.Context, string) (string, error) {
 					emailCalls++
@@ -1094,7 +1094,7 @@ func TestReconcileProjectStaffAmbiguousContact(t *testing.T) {
 			} else {
 				reconcileResolveStaffByUsername = func(context.Context, string) (string, error) { return "", nil }
 				reconcileResolveStaffByEmail = func(context.Context, string) (string, error) {
-					return "", errAmbiguousProjectStaffContact
+					return "", errAmbiguousV1Contact
 				}
 			}
 

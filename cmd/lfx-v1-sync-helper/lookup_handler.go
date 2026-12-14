@@ -146,7 +146,7 @@ func userSFIDByEmailHandler(msg *nats.Msg) {
 	logger.With("email", email, "subject", msg.Subject).DebugContext(ctx, "received user SFID lookup by email request")
 
 	sfid, err := ResolveV1UserSFIDByEmail(ctx, email)
-	if errors.Is(err, errAmbiguousProjectStaffContact) {
+	if errors.Is(err, errAmbiguousV1Contact) {
 		logger.With("subject", msg.Subject).WarnContext(ctx, "more than one live v1 contact holds the email of an SFID lookup")
 		if err := msg.Respond([]byte("")); err != nil {
 			logger.With(errKey, err, "subject", msg.Subject).ErrorContext(ctx, "failed to respond to email lookup request")
@@ -229,7 +229,7 @@ func meetingEmailLookupReply(ctx context.Context, username string) (reply string
 
 	sfid, err := resolveUniqueUserSFIDByUsernameFn(ctx, username)
 	if err != nil {
-		if errors.Is(err, errAmbiguousProjectStaffContact) {
+		if errors.Is(err, errAmbiguousV1Contact) {
 			return lookupAmbiguousUserResponse, err
 		}
 		return lookupFailedResponse, err
