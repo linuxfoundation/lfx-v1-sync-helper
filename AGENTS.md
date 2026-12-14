@@ -177,6 +177,15 @@ Boot ordering (`main.go`): NATS + KV bucket handles → when a one-shot flag is 
 - The case-insensitive domain search cannot use any existing index and reads the whole `salesforce.account` table (~300 ms in prod).
 - `v1_org.*` and `v1_org_lock.*` rows left in the mapping store are no longer read or written.
 
+#### v1 user SFID lookup by email — lfx-self-serve-ops#1937
+
+- **One resolver:** `dbResolveUserSFIDByEmail` (`v1db.go`) is the only email → contact SFID resolver. The v2→v1 committee member create (`syncCommitteeMemberCreateToV1`), the v2→v1 project staff sync (`resolveV1StaffSFID`), the `lfx.lookup_v1_user_sfid.by_email` responder (`userSFIDByEmailHandler`) and `--reconcile-project-staff-file` (`reconcileResolveStaffByEmail`) all use it. The former `dbResolveUniqueStaffSFIDByEmail` was removed.
+- **Verified or primary only:** `resolvableEmailFilter` adds `(ae.email_verified__c IS TRUE OR ae.primary_email__c IS TRUE)` to the liveness conditions of `activeEmailFilter`, the same qualifying rule as `countQualifyingAlternateEmails` (LFXV2-2662). Before, an active but unverified alternate email row added for someone else's address could resolve that address to the row's contact. `activeEmailFilter` itself keeps its liveness meaning, which `emailRowIsActive` mirrors.
+- **Unique contact:** the query reads at most two DISTINCT `leadorcontactid` values (`resolveUniqueStaffContact`): zero → `("", nil)`, one → that SFID, two → `errAmbiguousProjectStaffContact`. The old `ORDER BY primary_email__c DESC, sfid DESC LIMIT 1` winner selection is gone; several rows of one contact are not ambiguous.
+- **Callers treat ambiguity as unresolved:** the committee member create WARNs and POSTs without `MemberID` (as on a miss; not redelivered); the staff sync leaves that v1 field unchanged with the existing "could not resolve v1 contact" WARN; the responder WARNs and replies `""`; the reconcile one-shot reports `ambiguous_contact`. Other resolver errors keep their previous handling (redeliver, abort, `error: ` reply). The new WARN lines carry no email or contact SFID; existing log lines are unchanged.
+- **Error text:** a database failure now reads `query unique project staff contact: …` (it used to read `failed to query alternate_email__c by address: …`), so the responder's `error: ` reply text changes; the `error: ` prefix contract does not.
+- **Not repaired:** committee members and staff assignments already linked through an unverified or shared address are not revisited; that needs a separate audit and per-record repair. Username resolvers, `dbGetMeetingEmailForUser` (deliberately unfiltered) and the Auth0 alternate-email link path are unchanged.
+
 #### Committee create recovery — lfx-self-serve-ops#1482
 
 - `committee_create_recovery.go` fences each new v1 POST with a versioned `create_attempt.committee.<uid>` record in the online `MappingStore`. Retain payload/creator hashes, not raw payloads or principals. Never expire/reset an unresolved attempt automatically or repeat POST after an ambiguous response.

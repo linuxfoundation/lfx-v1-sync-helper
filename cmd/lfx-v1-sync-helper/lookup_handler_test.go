@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -17,6 +18,8 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/uptrace/bun"
+	"github.com/uptrace/bun/dialect/pgdialect"
 )
 
 func TestLookupHandlerMappingStates(t *testing.T) {
@@ -302,6 +305,109 @@ func TestUserMeetingEmailByUsernameHandlerLogsOmitIdentity(t *testing.T) {
 			}
 			if tt.wantInLog == "" && logged != "" {
 				t.Errorf("a successful lookup logged:\n%s", logged)
+			}
+		})
+	}
+}
+
+// TestUserSFIDByEmailHandler drives the lfx.lookup_v1_user_sfid.by_email
+// responder through the real request/reply envelope and the real email
+// resolver query (lfx-self-serve-ops#1937). The fake connector cannot evaluate
+// SQL, so it checks that the query keeps only verified or primary rows and
+// returns the DISTINCT contacts the database would. Zero contacts is what an
+// address held only by unverified, non-primary rows yields.
+func TestUserSFIDByEmailHandler(t *testing.T) {
+	nc, err := nats.Connect(startCommitteeEventsTestBroker(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	if _, err := nc.QueueSubscribe(lookupUserSFIDByEmailSubject, natsQueue, userSFIDByEmailHandler); err != nil {
+		t.Fatal(err)
+	}
+	if err := nc.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	const email = "shared-1937@example.invalid"
+	for _, tt := range []struct {
+		name     string
+		contacts []string
+		queryErr error
+		want     string
+		wantWarn bool
+	}{
+		{name: "no verified or primary row", want: ""},
+		{name: "one contact", contacts: []string{"003SYNTHETIC000001"}, want: "003SYNTHETIC000001"},
+		{name: "two contacts", contacts: []string{"003SYNTHETIC000001", "003SYNTHETIC000002"}, want: "", wantWarn: true},
+		{name: "query error", queryErr: errors.New("synthetic database failure"), want: "error: "},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			calls := 0
+			connector := &staffContactTestConnector{query: func(_ context.Context, query string) (driver.Rows, error) {
+				mu.Lock()
+				calls++
+				mu.Unlock()
+				for _, fragment := range []string{
+					"(ae.email_verified__c IS TRUE OR ae.primary_email__c IS TRUE)",
+					"DISTINCT ae.leadorcontactid",
+					"LOWER(ae.alternate_email_address__c) = '" + email + "'",
+					"LIMIT 2",
+				} {
+					if !strings.Contains(query, fragment) {
+						t.Errorf("query lacks %q: %s", fragment, query)
+					}
+				}
+				if tt.queryErr != nil {
+					return nil, tt.queryErr
+				}
+				return &staffContactTestRows{contacts: append([]string(nil), tt.contacts...)}, nil
+			}}
+			original := v1DB
+			v1DB = bun.NewDB(sql.OpenDB(connector), pgdialect.New())
+			t.Cleanup(func() {
+				_ = v1DB.Close()
+				v1DB = original
+			})
+			origLogger := logger
+			t.Cleanup(func() { logger = origLogger })
+			var logs lockedLogBuffer
+			logger = slog.New(slog.NewJSONHandler(&logs, nil))
+
+			msg, err := nc.Request(lookupUserSFIDByEmailSubject, []byte(email), 5*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := string(msg.Data)
+			if tt.want == "error: " {
+				if !strings.HasPrefix(got, "error: ") {
+					t.Fatalf("reply = %q, want an \"error: \" reply", got)
+				}
+			} else if got != tt.want {
+				t.Fatalf("reply = %q, want %q", got, tt.want)
+			}
+			mu.Lock()
+			if calls != 1 {
+				t.Errorf("query calls = %d, want 1", calls)
+			}
+			mu.Unlock()
+
+			// The handler logs before it responds, so the log is complete.
+			logged := logs.String()
+			warned := strings.Contains(logged, "more than one live v1 contact holds the email")
+			if warned != tt.wantWarn {
+				t.Errorf("ambiguity WARN logged = %v, want %v:\n%s", warned, tt.wantWarn, logged)
+			}
+			if tt.wantWarn {
+				if !strings.Contains(logged, `"level":"WARN"`) {
+					t.Errorf("ambiguity log is not a WARN:\n%s", logged)
+				}
+				for _, secret := range append([]string{email}, tt.contacts...) {
+					if strings.Contains(logged, secret) {
+						t.Errorf("ambiguity log contains %q:\n%s", secret, logged)
+					}
+				}
 			}
 		})
 	}

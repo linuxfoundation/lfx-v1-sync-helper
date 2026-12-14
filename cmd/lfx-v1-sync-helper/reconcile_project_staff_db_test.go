@@ -67,14 +67,20 @@ func TestDBResolveUniqueStaffContact(t *testing.T) {
 		resolve  func(context.Context, string) (string, error)
 		input    string
 		expected []string
+		// forbidden fragments must not appear in the query.
+		forbidden []string
 	}{
 		{
 			name: "username", resolve: dbResolveUniqueStaffSFIDByUsername, input: " SYNTHETIC-STAFF ",
 			expected: []string{"DISTINCT mu.sfid", "LOWER(mu.username__c) = 'synthetic-staff'", "mu.isdeleted IS NOT TRUE", "mu.sfid IS NOT NULL"},
 		},
 		{
-			name: "email", resolve: dbResolveUniqueStaffSFIDByEmail, input: " SHARED@EXAMPLE.INVALID ",
-			expected: []string{"DISTINCT ae.leadorcontactid", "LOWER(ae.alternate_email_address__c) = 'shared@example.invalid'", "ae.isdeleted IS NOT TRUE", "ae.active__c IS TRUE", "NOT LIKE '%.old'", "mu.isdeleted IS NOT TRUE", "ae.leadorcontactid IS NOT NULL", "JOIN salesforce.merged_user"},
+			// An unverified, non-primary row must never resolve an address,
+			// and a shared address must not be settled by row order
+			// (lfx-self-serve-ops#1937).
+			name: "email", resolve: dbResolveUserSFIDByEmail, input: " SHARED@EXAMPLE.INVALID ",
+			expected:  []string{"DISTINCT ae.leadorcontactid", "LOWER(ae.alternate_email_address__c) = 'shared@example.invalid'", "ae.isdeleted IS NOT TRUE", "ae.active__c IS TRUE", "NOT LIKE '%.old'", "mu.isdeleted IS NOT TRUE", "ae.leadorcontactid IS NOT NULL", "JOIN salesforce.merged_user", "(ae.email_verified__c IS TRUE OR ae.primary_email__c IS TRUE)"},
+			forbidden: []string{"ORDER BY"},
 		},
 	} {
 		t.Run(lookup.name, func(t *testing.T) {
@@ -100,6 +106,11 @@ func TestDBResolveUniqueStaffContact(t *testing.T) {
 						for _, fragment := range append(append([]string(nil), lookup.expected...), "LIMIT 2") {
 							if !strings.Contains(query, fragment) {
 								t.Errorf("query lacks %q: %s", fragment, query)
+							}
+						}
+						for _, fragment := range lookup.forbidden {
+							if strings.Contains(query, fragment) {
+								t.Errorf("query has %q: %s", fragment, query)
 							}
 						}
 						return &staffContactTestRows{contacts: append([]string(nil), tc.contacts...)}, tc.queryErr

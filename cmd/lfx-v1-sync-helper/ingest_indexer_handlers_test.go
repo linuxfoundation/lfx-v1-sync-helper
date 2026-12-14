@@ -4,11 +4,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 
 	projectservice "github.com/linuxfoundation/lfx-v2-project-service/api/project/v1/gen/project_service"
@@ -471,6 +475,105 @@ func TestSyncCommitteeMemberCreateToV1(t *testing.T) {
 		}
 		h.assertMapping(t, "committee_member.uid."+memberUID, reverse)
 	})
+}
+
+// TestSyncCommitteeMemberCreateToV1EmailResolution covers how the member create
+// uses the email resolver (lfx-self-serve-ops#1937). A miss, which is what an
+// active but unverified, non-primary alternate email row now yields, and an
+// address held by more than one live contact both create the member without
+// MemberID. A unique contact is sent as MemberID. Any other resolver error is
+// returned for redelivery before anything is written.
+func TestSyncCommitteeMemberCreateToV1EmailResolution(t *testing.T) {
+	const (
+		memberUID     = "00000000-0000-4000-8000-0000000000e2"
+		committeeUID  = "00000000-0000-4000-8000-0000000000c2"
+		projectSFID   = "a0a000000000001AAA"
+		committeeSFID = "a0a000000000002AAA"
+		recordSFID    = "11111111-2222-3333-4444-555555555556"
+		contactSFID   = "003SYNTHETIC000001"
+		email         = "shared-1937@example.invalid"
+	)
+	path := "/project-service/v2/projects/" + projectSFID + "/committees/" + committeeSFID + "/members"
+	resolverFailure := errors.New("synthetic database failure")
+
+	for _, tt := range []struct {
+		name         string
+		sfid         string
+		resolveErr   error
+		wantErr      error
+		wantMemberID string // "" means MemberID must be absent from the POST body
+		wantWarn     bool
+	}{
+		{name: "miss (unverified row) creates without MemberID"},
+		{name: "unique contact is sent as MemberID", sfid: contactSFID, wantMemberID: contactSFID},
+		{name: "shared address creates without MemberID", resolveErr: fmt.Errorf("resolve: %w", errAmbiguousProjectStaffContact), wantWarn: true},
+		{name: "resolver failure is returned", resolveErr: resolverFailure, wantErr: resolverFailure},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := setupSyncTest(t, http.StatusOK, `{"ID":"`+recordSFID+`","MemberID":"`+contactSFID+`"}`)
+			data := map[string]any{"email": email}
+			readMemberCreateData = func(context.Context, string, string) (map[string]any, error) { return data, nil }
+
+			var resolved []string
+			origResolve := resolveV1UserSFIDByEmailFn
+			t.Cleanup(func() { resolveV1UserSFIDByEmailFn = origResolve })
+			resolveV1UserSFIDByEmailFn = func(_ context.Context, got string) (string, error) {
+				resolved = append(resolved, got)
+				return tt.sfid, tt.resolveErr
+			}
+			var logs bytes.Buffer
+			origLogger := logger
+			t.Cleanup(func() { logger = origLogger })
+			logger = slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+			err := syncCommitteeMemberCreateToV1(t.Context(), memberUID, committeeUID, projectSFID, committeeSFID, data)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("syncCommitteeMemberCreateToV1 error = %v; want %v", err, tt.wantErr)
+			}
+			if len(resolved) != 1 || resolved[0] != email {
+				t.Errorf("resolver called with %q; want one call with the member email", resolved)
+			}
+
+			requests := h.recordedRequests()
+			if tt.wantErr != nil {
+				if len(requests) != 0 {
+					t.Fatalf("requests = %+v; want none after a resolver failure", requests)
+				}
+				if _, err := h.store.Get(t.Context(), "committee_member.uid."+memberUID); !errors.Is(err, ErrKeyNotFound) {
+					t.Errorf("reverse mapping present (err=%v); want none after a resolver failure", err)
+				}
+				return
+			}
+			if len(requests) != 1 || requests[0].Method != http.MethodPost || requests[0].Path != path {
+				t.Fatalf("requests = %+v; want one POST %s", requests, path)
+			}
+			got, present := requests[0].Body["MemberID"]
+			if tt.wantMemberID == "" {
+				if present {
+					t.Errorf("MemberID = %v; want it absent", got)
+				}
+			} else if got != tt.wantMemberID {
+				t.Errorf("MemberID = %v; want %q", got, tt.wantMemberID)
+			}
+
+			var warned bool
+			for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+				if !strings.Contains(line, "matches more than one v1 contact") {
+					continue
+				}
+				warned = true
+				if !strings.Contains(line, `"level":"WARN"`) {
+					t.Errorf("ambiguity log is not a WARN: %s", line)
+				}
+				if strings.Contains(line, email) || strings.Contains(line, contactSFID) {
+					t.Errorf("ambiguity log carries the email or a contact SFID: %s", line)
+				}
+			}
+			if warned != tt.wantWarn {
+				t.Errorf("ambiguity WARN logged = %v; want %v", warned, tt.wantWarn)
+			}
+		})
+	}
 }
 
 // TestSyncCommitteeMemberUpdateToV1Voting verifies that a cleared v2 voting

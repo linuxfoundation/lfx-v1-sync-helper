@@ -135,7 +135,10 @@ func userSFIDByUsernameHandler(msg *nats.Msg) {
 // userSFIDByEmailHandler handles NATS requests for v1 user SFID lookup by email.
 // It receives an email as plain text and returns the corresponding user SFID,
 // an empty string if not found (including stale index), or an error message prefixed
-// with "error: " for other errors.
+// with "error: " for other errors. Only a verified or primary address of exactly
+// one live contact resolves; an address that more than one live contact holds
+// gets the empty reply, like a miss, and a WARN without the email
+// (lfx-self-serve-ops#1937).
 func userSFIDByEmailHandler(msg *nats.Msg) {
 	ctx := context.Background()
 	email := string(msg.Data)
@@ -143,6 +146,13 @@ func userSFIDByEmailHandler(msg *nats.Msg) {
 	logger.With("email", email, "subject", msg.Subject).DebugContext(ctx, "received user SFID lookup by email request")
 
 	sfid, err := ResolveV1UserSFIDByEmail(ctx, email)
+	if errors.Is(err, errAmbiguousProjectStaffContact) {
+		logger.With("subject", msg.Subject).WarnContext(ctx, "more than one live v1 contact holds the email of an SFID lookup")
+		if err := msg.Respond([]byte("")); err != nil {
+			logger.With(errKey, err, "subject", msg.Subject).ErrorContext(ctx, "failed to respond to email lookup request")
+		}
+		return
+	}
 	if err != nil {
 		logger.With(errKey, err, "email", email).ErrorContext(ctx, "error resolving user SFID by email")
 		errorResponse := "error: " + err.Error()

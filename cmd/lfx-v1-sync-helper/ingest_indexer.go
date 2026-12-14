@@ -948,8 +948,17 @@ func syncCommitteeMemberCreateToV1(ctx context.Context, memberUID, committeeUID,
 	}
 
 	// Attempt to resolve the v1 user SFID by email to populate MemberID.
-	// This links the committee member to an existing v1 platform user if one exists.
+	// This links the committee member to an existing v1 platform user if one
+	// exists. Only a verified or primary address of exactly one live contact
+	// resolves (lfx-self-serve-ops#1937). An address that more than one live
+	// contact holds is treated like a miss: the member is created by email
+	// without MemberID instead of being linked to a contact chosen by row order,
+	// and the event is not redelivered. The email and contacts are not logged.
 	userSFID, err := resolveV1UserSFIDByEmailFn(ctx, email)
+	if errors.Is(err, errAmbiguousProjectStaffContact) {
+		log.WarnContext(ctx, "committee member email matches more than one v1 contact; creating without MemberID")
+		userSFID, err = "", nil
+	}
 	if err != nil {
 		return err // transient: database unavailable, redeliver
 	}

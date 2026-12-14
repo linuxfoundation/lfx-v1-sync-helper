@@ -558,7 +558,7 @@ func checkV1MappingsTableExists(ctx context.Context, pool *pgxpool.Pool) error {
 var (
 	reconcileFetchProjectSettingsFn = fetchProjectSettings
 	reconcileResolveStaffByUsername = dbResolveUniqueStaffSFIDByUsername
-	reconcileResolveStaffByEmail    = dbResolveUniqueStaffSFIDByEmail
+	reconcileResolveStaffByEmail    = dbResolveUserSFIDByEmail
 )
 
 // projectStaffOperationTimeout bounds one project's reads and PATCH. Vars so

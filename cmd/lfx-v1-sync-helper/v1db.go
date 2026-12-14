@@ -128,6 +128,18 @@ func activeEmailFilter(q *bun.SelectQuery) *bun.SelectQuery {
 		Where("mu.isdeleted IS NOT TRUE")
 }
 
+// resolvableEmailFilter appends the conditions an alternate email row must
+// meet before it may resolve an address to a contact: the liveness conditions
+// of activeEmailFilter, and the row is verified or flagged primary. That is
+// the qualifying rule of countQualifyingAlternateEmails (LFXV2-2662). An
+// active but unverified, non-primary row can be added for an address its
+// holder does not control, so it must never decide who owns that address
+// (lfx-self-serve-ops#1937). IS TRUE treats a NULL flag as false.
+func resolvableEmailFilter(q *bun.SelectQuery) *bun.SelectQuery {
+	return activeEmailFilter(q).
+		Where("(ae.email_verified__c IS TRUE OR ae.primary_email__c IS TRUE)")
+}
+
 // dbResolveUserSFIDByUsername resolves a v1 user SFID by username with
 // case-insensitive matching. The input is normalized with
 // normalizeUserIdentifier (trim + lower) in Go; column values are matched via
@@ -194,41 +206,39 @@ func dbLookupMergedUserRowBySFID(ctx context.Context, sfid string) (*mergedUserR
 	return row, nil
 }
 
-// dbResolveUserSFIDByEmail resolves a v1 user SFID by any of the user's
-// active alternate email addresses. Returns ("", nil) on miss.
+// dbResolveUserSFIDByEmail resolves a v1 user SFID by email. It is the only
+// email resolver: the v2→v1 committee member create, the v2→v1 project staff
+// sync, the lfx.lookup_v1_user_sfid.by_email responder and the project staff
+// reconcile one-shot all use it. Only live alternate email rows that are
+// verified or flagged primary count (resolvableEmailFilter). The address must
+// belong to exactly one contact: zero contacts return ("", nil), and two or
+// more return errAmbiguousProjectStaffContact rather than picking one by row
+// order (lfx-self-serve-ops#1937). DISTINCT keeps several rows of one contact
+// from counting as ambiguous.
 func dbResolveUserSFIDByEmail(ctx context.Context, email string) (string, error) {
 	normalized := normalizeUserIdentifier(email)
 	if normalized == "" {
 		return "", nil
 	}
-	row := &alternateEmailRow{}
-	qCtx, cancel := withQueryTimeout(ctx)
-	defer cancel()
-	err := activeEmailFilter(v1DB.NewSelect().Model(row)).
+	q := resolvableEmailFilter(v1DB.NewSelect().Model((*alternateEmailRow)(nil))).
+		ColumnExpr("DISTINCT ae.leadorcontactid").
 		Where("LOWER(ae.alternate_email_address__c) = ?", normalized).
-		Where("ae.leadorcontactid IS NOT NULL").
-		// Prefer the primary-flagged row when the same address appears on
-		// multiple rows, then newest SFID for determinism.
-		OrderExpr("ae.primary_email__c DESC NULLS LAST, ae.sfid DESC").
-		Limit(1).
-		Scan(qCtx)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", nil
-		}
-		return "", fmt.Errorf("failed to query alternate_email__c by address: %w", err)
-	}
-	return row.LeadOrContactID.String, nil
+		Where("ae.leadorcontactid IS NOT NULL")
+	return resolveUniqueStaffContact(ctx, q)
 }
 
 // errAmbiguousProjectStaffContact means an identifier belongs to more than
-// one live contact. Reconciliation must leave that role for manual review.
+// one live contact. Callers must not choose one of them: project staff
+// reconciliation leaves the role for manual review, the meeting email lookup
+// replies "error: ambiguous_user", and the callers of dbResolveUserSFIDByEmail
+// treat the address as unresolved.
 var errAmbiguousProjectStaffContact = errors.New("ambiguous project staff contact")
 
-// These lookups are deliberately stricter than the general v1 resolvers: a
-// reviewed repair must not choose one owner of a shared identifier. DISTINCT
-// avoids treating duplicate email rows for the same contact as ambiguous; two
-// distinct results are enough to reject the match without enumerating users.
+// dbResolveUniqueStaffSFIDByUsername is deliberately stricter than the general
+// username resolver, which picks one row: a reviewed repair must not choose
+// one owner of a shared username. Together with dbResolveUserSFIDByEmail it
+// shares resolveUniqueStaffContact, which reads at most two DISTINCT contacts,
+// enough to reject a shared identifier without enumerating users.
 func dbResolveUniqueStaffSFIDByUsername(ctx context.Context, username string) (string, error) {
 	normalized := normalizeUserIdentifier(username)
 	if normalized == "" {
@@ -239,18 +249,6 @@ func dbResolveUniqueStaffSFIDByUsername(ctx context.Context, username string) (s
 		Where("LOWER(mu.username__c) = ?", normalized).
 		Where("mu.isdeleted IS NOT TRUE").
 		Where("mu.sfid IS NOT NULL")
-	return resolveUniqueStaffContact(ctx, q)
-}
-
-func dbResolveUniqueStaffSFIDByEmail(ctx context.Context, email string) (string, error) {
-	normalized := normalizeUserIdentifier(email)
-	if normalized == "" {
-		return "", nil
-	}
-	q := activeEmailFilter(v1DB.NewSelect().Model((*alternateEmailRow)(nil))).
-		ColumnExpr("DISTINCT ae.leadorcontactid").
-		Where("LOWER(ae.alternate_email_address__c) = ?", normalized).
-		Where("ae.leadorcontactid IS NOT NULL")
 	return resolveUniqueStaffContact(ctx, q)
 }
 

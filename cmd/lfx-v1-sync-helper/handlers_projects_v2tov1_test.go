@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -631,6 +632,46 @@ func TestHandleProjectSettingsUpdated_EmailFallback(t *testing.T) {
 	}
 	if got := spy.lastBody["ProgramManagerID"]; got != "0032M00002cQF7WQAW" {
 		t.Errorf("ProgramManagerID = %q, want %q", got, "0032M00002cQF7WQAW")
+	}
+}
+
+// An email that more than one live v1 contact holds must not pick one of them
+// (lfx-self-serve-ops#1937): the field is left unchanged like any unresolved
+// user, and the sibling field that did resolve is still written.
+func TestHandleProjectSettingsUpdated_AmbiguousEmailLeavesV1Unchanged(t *testing.T) {
+	const edSFID = "0032M00002cQF7WQAW"
+	spy := setupStaffBridgeTest(t, http.StatusOK)
+	resolveV1UserSFIDByUsername = func(_ context.Context, username string) (string, error) {
+		if username == "staffed" {
+			return edSFID, nil
+		}
+		return "", nil
+	}
+	var emails []string
+	resolveV1UserSFIDByEmail = func(_ context.Context, email string) (string, error) {
+		emails = append(emails, email)
+		return "", fmt.Errorf("resolve: %w", errAmbiguousProjectStaffContact)
+	}
+
+	msg := settingsUpdatedMsg(t, "test-actor",
+		events.ProjectSettings{},
+		events.ProjectSettings{
+			ExecutiveDirector: &events.UserInfo{Username: "staffed"},
+			ProgramManager:    &events.UserInfo{Email: "shared-1937@example.invalid"},
+		})
+	handleProjectSettingsUpdated(msg)
+
+	if len(emails) != 1 || emails[0] != "shared-1937@example.invalid" {
+		t.Errorf("email resolver called with %q; want one call for the program manager", emails)
+	}
+	if spy.patchCalls != 1 {
+		t.Fatalf("PATCH calls = %d, want 1", spy.patchCalls)
+	}
+	if got := spy.lastBody["ExecutiveDirectorID"]; got != edSFID {
+		t.Errorf("ExecutiveDirectorID = %q, want %q", got, edSFID)
+	}
+	if got, present := spy.lastBody["ProgramManagerID"]; present {
+		t.Errorf("ProgramManagerID = %q in payload, want omitted (ambiguous email)", got)
 	}
 }
 
