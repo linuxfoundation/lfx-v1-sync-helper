@@ -48,7 +48,7 @@ Committees are paired in two steps:
 1. v2 committees are grouped by `project_uid`, and each slug seen on that project's committees is tried, most common first, against `project-service/v1/projects?slug=`. A committee's indexed `project_slug` is set only when the committee is written, so it can be stale after a project slug rename.
 2. The v1 committee tree is flattened, and committees are matched by name: an exact match first, then a trimmed, case-insensitive match. An ambiguous loose match is left unpaired.
 
-The v2 → v1 mapping API (`/v1-sync-helper/mappings/...`) needs the `v1-mapping-callers` team, so the tool doesn't use it. Confirmed pairs are cached, so `--committee` and `--recheck` runs skip the project and tree calls.
+Confirmed pairs are cached, so `--committee` and `--recheck` runs skip the project and tree calls.
 
 Members are paired by email, trimmed and lowercased, within a committee pair. A member left on one side is then cross-checked by username (case-insensitive) against the other side's roster; see `known-gap:alternate-email`.
 

@@ -32,10 +32,10 @@ Endpoints (all GET):
 
 Pairing:
   Committees: v2 project slug -> v1 project; then committee name, exact first,
-  then trimmed and case-insensitive. The v2 -> v1 mapping API
-  (/v1-sync-helper/mappings/...) needs the v1-mapping-callers team, so it is
-  not used. Confirmed pairs are cached in <data dir>/cache/committee-map.json.
-  Members: by email (trimmed, lowercased) within a committee pair.
+  then trimmed and case-insensitive. Confirmed pairs are cached in
+  <data dir>/cache/committee-map.json.
+  Members: by email (trimmed, lowercased) within a committee pair; a member
+  left on one side is cross-checked by username (known-gap:alternate-email).
 
 Every finding has the stable key (committee, email, field) and a tag: `real`
 or `known-gap:<reason>` for differences the sync helper produces by design or
