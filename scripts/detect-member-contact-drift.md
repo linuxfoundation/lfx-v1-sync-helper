@@ -116,11 +116,42 @@ which Auth0 profiles and alternate emails are behind v1.
 ## Re-sync
 
 Touch each drifted `community__c` row so that WAL re-delivers it. A fresh event
-rewrites the v2 member and all three mappings. Use a same-value v1 PATCH (by the
-row's **current** contact SFID), or bump `lastmodifieddate` and
-`systemmodstamp`. Either way, `lastmodifiedbyid` must not be the sync-helper
-client, or `shouldSkipSync` drops the event as an echo. Re-run the exports and
-the script afterwards and expect no `contact_drift_*` rows.
+rewrites the v2 member and all three mappings. `resync_member_contact_drift.py`
+does this with a same-value v1 PATCH, addressed by the row's **current** contact
+SFID and sent with your `lfx auth token`. The token must not be the sync-helper
+client's, or `shouldSkipSync` drops the event as an echo.
+
+Any v1 member PATCH copies the row's `account__c` and `title` to every row in
+the project with the same email (`UpdateCommitteeMemberMetadata`). First list
+the rows where that would overwrite a sibling with a different value. Put the
+`contact_drift_merge` record SFIDs into the array literal:
+
+```sql
+\copy (SELECT c.sfid AS record_sfid, count(o.sfid) AS conflicting_siblings
+       FROM platform.community__c c
+       LEFT JOIN platform.community__c o
+         ON o.project_name__c = c.project_name__c AND o.contactemail__c = c.contactemail__c
+        AND o.sfid <> c.sfid AND NOT coalesce(o.isdeleted, false)
+        AND ((coalesce(c.account__c, '') <> '' AND o.account__c IS DISTINCT FROM c.account__c)
+          OR (coalesce(c.title, '') <> '' AND o.title IS DISTINCT FROM c.title))
+       WHERE c.sfid = ANY('{<record>,<record>}'::text[])
+       GROUP BY c.sfid) TO 'siblings.csv' CSV HEADER
+```
+
+Then:
+
+```bash
+# dry run: GETs only; logs each planned PATCH
+python3 scripts/resync_member_contact_drift.py --drift member_drift.csv \
+  --siblings siblings.csv --output resync_dry.csv
+# test on a few rows, then the rest
+python3 scripts/resync_member_contact_drift.py ... --records <sfid,sfid> --apply
+python3 scripts/resync_member_contact_drift.py ... --apply --output resync.csv
+```
+
+Rows with sibling conflicts are skipped. Fix them by hand after deciding which
+org or title is correct. Re-run the exports and the detection script afterwards
+and expect no `contact_drift_*` rows.
 
 ## Privacy
 

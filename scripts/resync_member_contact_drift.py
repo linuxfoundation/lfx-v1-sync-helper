@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+# Copyright The Linux Foundation and each contributor to LFX.
+# SPDX-License-Identifier: MIT
+
+"""Re-sync committee members left on a merged-away contact (lfx-self-serve-ops#2453).
+
+DRY-RUN BY DEFAULT: without --apply only GETs are sent and each planned PATCH
+is logged. The bearer token (`lfx auth token`) is never printed. The token is
+the operator's, not the sync-helper's, so the resulting WAL event is not
+dropped by shouldSkipSync as an echo.
+
+Inputs:
+  --drift     member_drift.csv from detect_member_contact_drift.py; only
+              contact_drift_merge rows are used.
+  --siblings  record_sfid,conflicting_siblings from the runbook query. A row
+              with conflicting_siblings > 0 is skipped: v1 copies the PATCHed
+              row's account__c and title to every row in the project with the
+              same email (UpdateCommitteeMemberMetadata), so a sibling with a
+              different org or title would be overwritten.
+
+For each row the member is re-read live by its current contact. It is skipped
+unless exactly one row for that contact is on the committee and its ID is the
+record SFID (a PATCH matches on contact). The PATCH is
+  PATCH project-service/v2/projects/{project}/committees/{committee}/members/{contact}
+with the four role/voting dates copied back unchanged (the server nulls any it
+does not receive). With no dates, the first non-empty Title, OrganizationID,
+Status or VotingStatus is sent back instead. The PATCH bumps the row's
+timestamps; lfx-v1-sync-helper then updates the v2 member and rewrites its
+mappings to the current contact.
+
+Results go to --output as CSV; progress logs (IDs only) go to stderr.
+"""
+
+import argparse
+import csv
+import json
+import random
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+BASE = "https://api-gw.platform.linuxfoundation.org"
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+DATE_FIELDS = ("RoleStartDate", "RoleEndDate", "VotingStartDate", "VotingEndDate")
+RETRY_STATUSES = (429, 500, 502, 503, 504)
+RESULT_FIELDS = (
+    "member_uid",
+    "record_sfid",
+    "project_sfid",
+    "committee_sfid",
+    "contact_sfid",
+    "status",
+    "detail",
+)
+
+
+class AuthAbort(Exception):
+    pass
+
+
+class WritesDisabled(Exception):
+    pass
+
+
+def log(level, msg, **fields):
+    print(json.dumps({"level": level, "msg": msg, **fields}), file=sys.stderr)
+
+
+def urllib_transport(method, url, headers, data, timeout):
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:  # nosec B310
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def lfx_token():
+    out = subprocess.run(  # nosec B603 B607
+        ["lfx", "auth", "token"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+        stdin=subprocess.DEVNULL,
+    )
+    tok = out.stdout.strip()
+    if not tok:
+        raise RuntimeError("lfx auth token returned empty token")
+    return tok
+
+
+class Client:
+    def __init__(
+        self,
+        rate=2.0,
+        allow_writes=False,
+        transport=urllib_transport,
+        token_fn=lfx_token,
+        sleep=time.sleep,
+        clock=time.monotonic,
+        retries=5,
+    ):
+        self.allow_writes = allow_writes
+        self.transport = transport
+        self.token_fn = token_fn
+        self.sleep = sleep
+        self.clock = clock
+        self.retries = retries
+        self.interval = 1.0 / rate if rate > 0 else 0.0
+        self._next = 0.0
+        self._tok = None
+
+    def _wait(self):
+        now = self.clock()
+        if now < self._next:
+            self.sleep(self._next - now)
+            now = self._next
+        self._next = now + self.interval
+
+    def token(self, refresh=False):
+        if self._tok is None or refresh:
+            self._tok = self.token_fn()
+        return self._tok
+
+    def request(self, method, path, params=None, body=None):
+        """Returns (status, parsed_json_or_None). status 0 = network failure."""
+        if method != "GET" and not self.allow_writes:
+            raise WritesDisabled(f"{method} attempted without --apply")
+        url = f"{BASE}/{path.lstrip('/')}"
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        data = json.dumps(body).encode() if body is not None else None
+        attempt, refreshed = 0, False
+        while True:
+            headers = {
+                "Authorization": f"Bearer {self.token()}",
+                "Accept": "application/json",
+            }
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            self._wait()
+            try:
+                status, raw = self.transport(method, url, headers, data, 60)
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                # A PATCH may have been applied; never resend it blindly.
+                if method == "GET" and attempt < self.retries:
+                    attempt += 1
+                    self.sleep(min(30, 2**attempt + random.random()))  # nosec B311
+                    continue
+                log("error", "network error", method=method, error=type(e).__name__)
+                return 0, None
+            try:
+                parsed = json.loads(raw) if raw else None
+            except ValueError:
+                parsed = None
+            if status == 401 and not refreshed:
+                self.token(refresh=True)
+                refreshed = True
+                continue
+            if status in RETRY_STATUSES and method == "GET" and attempt < self.retries:
+                attempt += 1
+                self.sleep(min(30, 2**attempt + random.random()))  # nosec B311
+                continue
+            if method != "GET" and status in (401, 403):
+                raise AuthAbort(f"{method} -> HTTP {status}")
+            return status, parsed
+
+
+def members_path(item):
+    q = urllib.parse.quote
+    return (
+        f"project-service/v2/projects/{q(item['project_sfid'], safe='')}"
+        f"/committees/{q(item['committee_sfid'], safe='')}/members"
+    )
+
+
+def read_member(client, item):
+    """Returns (status, member, detail); status None means usable."""
+    rows, offset = [], 0
+    while True:
+        st, d = client.request(
+            "GET",
+            members_path(item),
+            {
+                "pageSize": 200,
+                "offset": offset,
+                "$filter": f"memberid eq {item['contact_sfid']}",
+            },
+        )
+        if st != 200 or not isinstance(d, dict):
+            return "skipped_read_failed", None, f"member list GET -> HTTP {st}"
+        data = d.get("Data") or []
+        rows.extend(data)
+        offset += len(data)
+        total = (d.get("Metadata") or {}).get("TotalSize")
+        if not data or total is None or offset >= total:
+            break
+    mine = [r for r in rows if r.get("MemberID") == item["contact_sfid"]]
+    if not mine:
+        return "skipped_member_gone", None, "contact not on committee"
+    if len(mine) > 1:
+        return "skipped_duplicate_contact", None, f"{len(mine)} rows for contact"
+    if mine[0].get("ID") != item["record_sfid"]:
+        return "skipped_record_mismatch", mine[0], "contact row is another record"
+    return None, mine[0], ""
+
+
+def build_body(member):
+    """Same-value PATCH body, or raises ValueError when none can be built."""
+    body = {}
+    for field in DATE_FIELDS:
+        value = member.get(field)
+        if value in (None, ""):
+            continue
+        if not isinstance(value, str) or not DATE_RE.match(value):
+            raise ValueError(f"{field} is not YYYY-MM-DD")
+        body[field] = value
+    if body:
+        return body
+    for field in ("Title", "OrganizationID", "Status", "VotingStatus"):
+        value = member.get(field)
+        if isinstance(value, str) and value.strip():
+            return {field: value}
+    raise ValueError("no date, title, organization or status to send back")
+
+
+def resync_one(client, item, apply):
+    st, member, detail = read_member(client, item)
+    if st:
+        return st, detail
+    try:
+        body = build_body(member)
+    except ValueError as e:
+        return "skipped_no_body", str(e)
+    if not apply:
+        return "would_patch", "fields=" + ",".join(sorted(body))
+    path = f"{members_path(item)}/{urllib.parse.quote(item['contact_sfid'], safe='')}"
+    st, _ = client.request("PATCH", path, body=body)
+    if 200 <= st < 300:
+        return "patched", "fields=" + ",".join(sorted(body))
+    return f"failed_http_{st}", "outcome unknown" if st == 0 else ""
+
+
+def read_csv(path: Path, required):
+    with path.open(newline="", encoding="utf-8-sig") as source:
+        reader = csv.DictReader(source)
+        if reader.fieldnames is None or not set(required) <= set(reader.fieldnames):
+            raise ValueError(f"{path}: required columns: {', '.join(required)}")
+        return [{k: (v or "").strip() for k, v in row.items() if k} for row in reader]
+
+
+def load_work(drift_path: Path, siblings_path: Path, records=None):
+    rows = read_csv(
+        drift_path,
+        (
+            "status",
+            "member_uid",
+            "project_sfid",
+            "committee_sfid",
+            "record_sfid",
+            "v1_contact_sfid",
+        ),
+    )
+    conflicts = {
+        row["record_sfid"]: int(row["conflicting_siblings"] or 0)
+        for row in read_csv(siblings_path, ("record_sfid", "conflicting_siblings"))
+    }
+    work, seen = [], set()
+    for row in rows:
+        if row["status"] != "contact_drift_merge":
+            continue
+        if records is not None and row["record_sfid"] not in records:
+            continue
+        if row["record_sfid"] in seen:
+            continue
+        seen.add(row["record_sfid"])
+        work.append(
+            {
+                "member_uid": row["member_uid"],
+                "record_sfid": row["record_sfid"],
+                "project_sfid": row["project_sfid"],
+                "committee_sfid": row["committee_sfid"],
+                "contact_sfid": row["v1_contact_sfid"],
+                "conflicting_siblings": conflicts.get(row["record_sfid"]),
+            }
+        )
+    return work
+
+
+def run(client, work, apply, limit=0):
+    patched = 0
+    for item in work:
+        result = {k: item.get(k, "") for k in RESULT_FIELDS}
+        if item["conflicting_siblings"] is None:
+            result.update(status="skipped_no_sibling_check", detail="")
+        elif item["conflicting_siblings"] > 0:
+            result.update(
+                status="skipped_sibling_conflict",
+                detail=f"{item['conflicting_siblings']} same-email row(s) differ",
+            )
+        elif limit and patched >= limit:
+            result.update(status="skipped_limit", detail="")
+        else:
+            status, detail = resync_one(client, item, apply)
+            result.update(status=status, detail=detail)
+            if status in ("patched", "would_patch"):
+                patched += 1
+        log(
+            "info",
+            "row processed",
+            record_sfid=item["record_sfid"],
+            status=result["status"],
+        )
+        yield result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--drift", type=Path, required=True)
+    parser.add_argument("--siblings", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--records", help="comma-separated record SFIDs to limit the run to"
+    )
+    parser.add_argument("--limit", type=int, default=0, help="max PATCHes (0 = all)")
+    parser.add_argument("--rate", type=float, default=2.0, help="requests per second")
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+
+    records = (
+        {r.strip() for r in args.records.split(",") if r.strip()}
+        if args.records
+        else None
+    )
+    try:
+        work = load_work(args.drift, args.siblings, records)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+    client = Client(rate=args.rate, allow_writes=args.apply)
+    counts: dict[str, int] = {}
+    exit_code = 0
+    with args.output.open("w", newline="", encoding="utf-8") as sink:
+        writer = csv.DictWriter(sink, fieldnames=RESULT_FIELDS)
+        writer.writeheader()
+        try:
+            for result in run(client, work, args.apply, args.limit):
+                writer.writerow(result)
+                sink.flush()
+                counts[result["status"]] = counts.get(result["status"], 0) + 1
+        except AuthAbort as e:
+            log("error", "authorization failed; stopping", error=str(e))
+            exit_code = 2
+    json.dump(
+        {
+            "apply": args.apply,
+            "rows": len(work),
+            "status": dict(sorted(counts.items())),
+        },
+        sys.stdout,
+        indent=2,
+    )
+    sys.stdout.write("\n")
+    if exit_code == 0 and any(s.startswith("failed") for s in counts):
+        exit_code = 1
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
