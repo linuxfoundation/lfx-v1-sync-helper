@@ -1,0 +1,130 @@
+<!-- Copyright The Linux Foundation and each contributor to LFX. -->
+<!-- SPDX-License-Identifier: MIT -->
+
+# Detect committee members left on a merged-away contact
+
+`detect_member_contact_drift.py` is an offline, **read-only** diff for
+lfx-self-serve-ops#2453. Before lfid-management-lowdefy v2.7.1, the support
+merge page rewrote `platform.community__c.contact_name__c` without bumping
+`lastmodifieddate` or `systemmodstamp`. The WAL timestamp gate
+(`shouldUpdateBasedOnTimestamps`) dropped those changes. The v2 member, its
+username and names, and the `committee_member.uid.<uid>` reverse mapping kept
+the old contact.
+
+The `v1-objects` KV holds the same stale value, so the current contact must come
+from the v1 database. The script only reads CSV exports and connects to nothing.
+
+## Exports
+
+Take the exports close together, from a read-only role. Write them to files in a
+private directory, **never to pod stdout**: prod pod output is collected into
+Datadog. Select only IDs, hashes and flags.
+
+### v1 database (`V1_DB_*`)
+
+`v1_rows.csv` lists every committee member row, deleted ones included:
+
+```sql
+\copy (SELECT sfid AS record_sfid, project_name__c AS project_sfid,
+              collaboration_name__c AS committee_sfid, contact_name__c AS contact_sfid,
+              coalesce(isdeleted, false) AS isdeleted
+       FROM platform.community__c) TO 'v1_rows.csv' CSV HEADER
+```
+
+`merges.csv` combines merge-page requests with the audit trail of contact
+changes that left `lastmodifieddate` unchanged. The second part is the
+signature of the gated UPDATE, and it also covers runs that never wrote a
+`merge_request`:
+
+```sql
+\copy (SELECT d.origin_id, d.target_id, d.created_at AS merged_at
+       FROM platform.merge_request_detail d
+       JOIN platform.merge_request r ON r.id = d.merge_request_id
+       WHERE r.request_source <> 'email_claim'
+       UNION ALL
+       SELECT a.old_record->>'contact_name__c', a.new_record->>'contact_name__c', a.created_at
+       FROM platform.committee_audit_log a
+       WHERE a.record_type = 'COMMITTEEMEMBER' AND a.action = 'UPDATE'
+         AND a.old_record->>'contact_name__c' IS DISTINCT FROM a.new_record->>'contact_name__c'
+         AND a.old_record->>'lastmodifieddate' IS NOT DISTINCT FROM a.new_record->>'lastmodifieddate')
+TO 'merges.csv' CSV HEADER
+```
+
+`merge_request_detail` starts on 2023-11-02 and `committee_audit_log` on
+2023-11-23. Older merges can only cause drift if they ran after the row's first
+`v1-objects` load: that load read the rows as they were. Drift without a
+recorded merge still shows up as `contact_drift_other`.
+
+`contacts.csv` is optional and is needed for the username check:
+
+```sql
+\copy (SELECT sfid AS contact_sfid, coalesce(isdeleted, false) AS isdeleted,
+              CASE WHEN coalesce(username__c, '') = '' THEN ''
+                   ELSE encode(sha256(convert_to(username__c, 'UTF8')), 'hex') END AS username_sha256
+       FROM salesforce.merged_user) TO 'contacts.csv' CSV HEADER
+```
+
+An empty hash means "unknown", so a blank username is never counted as drift.
+
+### Mapping store (`V1_MAPPINGS_*`, prod runs in postgres mode)
+
+```sql
+\copy (SELECT mapping_key, mapping_value, tombstoned FROM v1_mappings
+       WHERE mapping_key LIKE 'committee\_member.uid.%'
+          OR mapping_key LIKE 'committee\_member.record\_sfid.%'
+          OR mapping_key LIKE 'committee\_member.sfid.%') TO 'mappings.csv' CSV HEADER
+```
+
+### v2 members (optional)
+
+`v2_members.csv` has the columns `member_uid,committee_uid,username_sha256`,
+taken from `KV_committee-members` (skip `lookup/` keys). Hash the username as
+lowercase hex sha256 of its UTF-8 bytes, and leave the column empty when the
+username is empty.
+
+## Run
+
+```bash
+python3 scripts/detect_member_contact_drift.py \
+  --v1-rows v1_rows.csv --merges merges.csv --mappings mappings.csv \
+  [--contacts contacts.csv --v2-members v2_members.csv] \
+  --output member_drift.csv --users-output affected_users.csv
+```
+
+Stdout prints only per-status counts. `member_drift.csv` has one row per live
+reverse mapping:
+
+| Status | Meaning | Action |
+|---|---|---|
+| `contact_drift_merge` | The mapping names a contact that a merge, or a chain of merges, replaced with the row's current contact. | Re-sync the row. |
+| `contact_drift_other` | The mapping and the row name different contacts, and no recorded merge explains the change. | Investigate, then re-sync. |
+| `username_drift` | The contacts agree (or the reverse mapping is in the legacy form), but the v2 username differs from the contact's `merged_user` username. | Re-sync the row. |
+| `origin_still_referenced` | The record can't be resolved, and the mapping names a merged-away contact. | Find the row by committee and new contact. |
+| `record_deleted_v1` / `record_missing_v1` | The linked v1 row is deleted or absent. | Out of scope here (see #2100). |
+| `record_unresolved` | There is no companion, unique forward mapping, or unique committee+contact row. | Investigate. |
+| `committee_mismatch`, `bad_reverse_mapping`, `legacy_reverse` | Mapping anomalies; `legacy_reverse` rows can't be checked by contact. | Investigate. |
+| `ok` | The mapping and the row agree. | None. |
+
+The `record_source` column says how the script found the record: `companion`,
+`forward`, `legacy_reverse`, or `committee_contact`.
+
+`affected_users.csv` lists every merge's final surviving contact, plus the
+current contact of every drifted member. Resolve those SFIDs to usernames into a
+private file, then run `--sync-users-file <file> --dry-run`. The dry run shows
+which Auth0 profiles and alternate emails are behind v1.
+
+## Re-sync
+
+Touch each drifted `community__c` row so that WAL re-delivers it. A fresh event
+rewrites the v2 member and all three mappings. Use a same-value v1 PATCH (by the
+row's **current** contact SFID), or bump `lastmodifieddate` and
+`systemmodstamp`. Either way, `lastmodifiedbyid` must not be the sync-helper
+client, or `shouldSkipSync` drops the event as an echo. Re-run the exports and
+the script afterwards and expect no `contact_drift_*` rows.
+
+## Privacy
+
+The CSVs hold record, contact and member IDs and username hashes. An unkeyed
+sha256 of a known username can be checked against the hash, so treat the files
+as sensitive. Keep them on encrypted local storage and delete them when the
+issue closes.
