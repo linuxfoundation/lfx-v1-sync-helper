@@ -401,37 +401,74 @@ func TestPublishUserDeletedEvent(t *testing.T) {
 	})
 }
 
-// TestHandleAlternateEmailDelete exercises the soft-delete handler:
-// primary-email skip, address fallback behavior, and the retry / drop
-// classifications around the Auth0 unlink call.
-func TestHandleAlternateEmailDelete(t *testing.T) {
+// withdrawalTestDeps saves and restores the package-level dependencies the
+// alternate email withdrawal handler reads, and silences the logger.
+func withdrawalTestDeps(t *testing.T) {
+	t.Helper()
 	origLogger := logger
 	origLookup := lookupMergedUserFn
 	origUnlink := unlinkEmailIdentityFn
+	origRows := getAlternateEmailsForUserFn
 	origAuth0Users := auth0Users
 	t.Cleanup(func() {
 		logger = origLogger
 		lookupMergedUserFn = origLookup
 		unlinkEmailIdentityFn = origUnlink
+		getAlternateEmailsForUserFn = origRows
 		auth0Users = origAuth0Users
 	})
 	logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// TestHandleAlternateEmailDelete exercises the withdrawal handler:
+// primary-email skip, ".old" address stripping, the same-user active-row
+// guard, and the retry / ACK classification of every outcome
+// (lfx-self-serve-ops#1935).
+func TestHandleAlternateEmailDelete(t *testing.T) {
+	withdrawalTestDeps(t)
 
 	const (
-		userSfid  = "003DEF"
-		emailSfid = "a0BXYZ-del"
-		username  = "alice"
-		kvEmail   = "alt@example.com"
+		userSfid   = "003DEF"
+		emailSfid  = "a0BXYZ-del"
+		otherSfid  = "a0BXYZ-other"
+		username   = "alice"
+		kvEmail    = "alt@example.com"
+		kvOldEmail = "alt@example.com.old"
 	)
 	expectedAuth0ID := mapUsernameToAuthSub(username)
 	retryable429 := &fakeMgmtErr{status: 429, msg: "rate limited"}
 	permanent400 := &fakeMgmtErr{status: 400, msg: "bad request"}
 
-	// Set up a fake auth0Users so fetchAuth0User succeeds.
-	auth0Users = &fakeAuth0Users{
+	withUser := &fakeAuth0Users{
 		users: map[string]*management.User{
 			expectedAuth0ID: {ID: auth0.String(expectedAuth0ID)},
 		},
+	}
+	withoutUser := &fakeAuth0Users{users: map[string]*management.User{}}
+	readErr400 := &fakeAuth0Users{readErr: permanent400}
+	readErr429 := &fakeAuth0Users{readErr: retryable429}
+
+	activeRow := func(sfid, addr string) alternateEmailRow {
+		return alternateEmailRow{
+			SFID:         sfid,
+			EmailAddress: nullString(addr),
+			IsActive:     nullBool(true),
+			IsVerified:   nullBool(true),
+		}
+	}
+	inactiveRow := func(sfid, addr string) alternateEmailRow {
+		return alternateEmailRow{
+			SFID:         sfid,
+			EmailAddress: nullString(addr),
+			IsActive:     nullBool(false),
+			IsVerified:   nullBool(true),
+		}
+	}
+	payload := func(addr string) map[string]any {
+		return map[string]any{
+			"leadorcontactid":            userSfid,
+			"alternate_email_address__c": addr,
+		}
 	}
 
 	type tcase struct {
@@ -439,23 +476,63 @@ func TestHandleAlternateEmailDelete(t *testing.T) {
 		v1Data     map[string]any
 		userResult *V1User
 		userErr    error
+		rows       []alternateEmailRow
+		rowsErr    error
+		auth0Users auth0UserAPI // nil = withUser
 		unlinkErr  error
 
 		wantUnlinkEmail string // "" = expect no unlink call
+		wantRetry       bool
 	}
 
 	tests := []tcase{
 		{
-			name: "verified soft-delete → unlink",
-			v1Data: map[string]any{
-				"leadorcontactid":            userSfid,
-				"alternate_email_address__c": kvEmail,
-			},
+			name:            "soft-delete → unlink, ACK",
+			v1Data:          payload(kvEmail),
 			userResult:      &V1User{Username: username},
 			wantUnlinkEmail: kvEmail,
 		},
 		{
-			name: "primary email soft-delete → skip Auth0 unlink",
+			name:            ".old rename → unlink the originally linked address, ACK",
+			v1Data:          payload(kvOldEmail),
+			userResult:      &V1User{Username: username},
+			wantUnlinkEmail: kvEmail,
+		},
+		{
+			name:            ".OLD rename with surrounding whitespace → unlink stripped address",
+			v1Data:          payload(" Alt@Example.com.OLD "),
+			userResult:      &V1User{Username: username},
+			wantUnlinkEmail: "Alt@Example.com",
+		},
+		{
+			name:       "address still active on another row → no unlink, ACK",
+			v1Data:     payload(kvOldEmail),
+			userResult: &V1User{Username: username},
+			rows:       []alternateEmailRow{inactiveRow(emailSfid, kvOldEmail), activeRow(otherSfid, "ALT@example.com")},
+		},
+		{
+			name:            "own sfid still active in a lagging replica → unlink",
+			v1Data:          payload(kvEmail),
+			userResult:      &V1User{Username: username},
+			rows:            []alternateEmailRow{activeRow(emailSfid, kvEmail)},
+			wantUnlinkEmail: kvEmail,
+		},
+		{
+			name:            "address on another inactive row → unlink",
+			v1Data:          payload(kvEmail),
+			userResult:      &V1User{Username: username},
+			rows:            []alternateEmailRow{inactiveRow(otherSfid, kvEmail)},
+			wantUnlinkEmail: kvEmail,
+		},
+		{
+			name:            "other active row holds a different address → unlink",
+			v1Data:          payload(kvEmail),
+			userResult:      &V1User{Username: username},
+			rows:            []alternateEmailRow{activeRow(otherSfid, "other@example.com")},
+			wantUnlinkEmail: kvEmail,
+		},
+		{
+			name: "primary email soft-delete → skip Auth0 unlink, ACK",
 			v1Data: map[string]any{
 				"leadorcontactid":            userSfid,
 				"alternate_email_address__c": kvEmail,
@@ -464,67 +541,99 @@ func TestHandleAlternateEmailDelete(t *testing.T) {
 			userResult: &V1User{Username: username},
 		},
 		{
-			name: "missing leadorcontactid → drop",
+			name: "missing leadorcontactid → retry",
 			v1Data: map[string]any{
 				"alternate_email_address__c": kvEmail,
 			},
+			wantRetry: true,
 		},
 		{
-			name: "missing email address → no unlink (cannot resolve target)",
+			name: "missing email address → retry",
 			v1Data: map[string]any{
 				"leadorcontactid": userSfid,
 			},
 			userResult: &V1User{Username: username},
+			wantRetry:  true,
 		},
 		{
-			name: "lookupMergedUser error → no unlink",
-			v1Data: map[string]any{
-				"leadorcontactid":            userSfid,
-				"alternate_email_address__c": kvEmail,
-			},
-			userErr: errors.New("user lookup failed"),
+			name:      "lookupMergedUser error → retry",
+			v1Data:    payload(kvEmail),
+			userErr:   errors.New("user lookup failed"),
+			wantRetry: true,
 		},
 		{
-			name: "empty username → no unlink",
-			v1Data: map[string]any{
-				"leadorcontactid":            userSfid,
-				"alternate_email_address__c": kvEmail,
-			},
+			name:       "empty username → retry",
+			v1Data:     payload(kvEmail),
 			userResult: &V1User{Username: ""},
+			wantRetry:  true,
 		},
 		{
-			name: "unlink 429 (retryable) → retry",
-			v1Data: map[string]any{
-				"leadorcontactid":            userSfid,
-				"alternate_email_address__c": kvEmail,
-			},
+			name:       "alternate email read error → retry",
+			v1Data:     payload(kvEmail),
+			userResult: &V1User{Username: username},
+			rowsErr:    errors.New("db unavailable"),
+			wantRetry:  true,
+		},
+		{
+			name:       "Auth0 user not found → nothing linked, ACK",
+			v1Data:     payload(kvEmail),
+			userResult: &V1User{Username: username},
+			auth0Users: withoutUser,
+		},
+		{
+			name:       "Auth0 fetch 429 (retryable) → retry",
+			v1Data:     payload(kvEmail),
+			userResult: &V1User{Username: username},
+			auth0Users: readErr429,
+			wantRetry:  true,
+		},
+		{
+			name:       "Auth0 fetch 400 (non-retryable) → retry",
+			v1Data:     payload(kvEmail),
+			userResult: &V1User{Username: username},
+			auth0Users: readErr400,
+			wantRetry:  true,
+		},
+		{
+			name:            "unlink 429 (retryable) → retry",
+			v1Data:          payload(kvEmail),
 			userResult:      &V1User{Username: username},
 			unlinkErr:       retryable429,
 			wantUnlinkEmail: kvEmail,
+			wantRetry:       true,
 		},
 		{
-			name: "unlink 400 (non-retryable) → drop",
-			v1Data: map[string]any{
-				"leadorcontactid":            userSfid,
-				"alternate_email_address__c": kvEmail,
-			},
+			name:            "unlink 400 (non-retryable) → retry",
+			v1Data:          payload(kvEmail),
 			userResult:      &V1User{Username: username},
 			unlinkErr:       permanent400,
 			wantUnlinkEmail: kvEmail,
+			wantRetry:       true,
 		},
 		{
-			name:   "nil v1Data (true KV hard delete) → warn + no work",
+			name:   "nil v1Data (true KV hard delete) → warn + no work, ACK",
 			v1Data: nil,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.auth0Users != nil {
+				auth0Users = tt.auth0Users
+			} else {
+				auth0Users = withUser
+			}
 			lookupMergedUserFn = func(_ context.Context, gotUserSfid string) (*V1User, error) {
 				if gotUserSfid != userSfid {
 					t.Errorf("lookupMergedUser called with sfid %q, want %q", gotUserSfid, userSfid)
 				}
 				return tt.userResult, tt.userErr
+			}
+			getAlternateEmailsForUserFn = func(_ context.Context, gotUserSfid string) ([]alternateEmailRow, error) {
+				if gotUserSfid != userSfid {
+					t.Errorf("getAlternateEmailsForUser called with sfid %q, want %q", gotUserSfid, userSfid)
+				}
+				return tt.rows, tt.rowsErr
 			}
 			var unlinkCalls []string
 			unlinkEmailIdentityFn = func(_ context.Context, gotUser *management.User, gotEmail string) error {
@@ -535,8 +644,11 @@ func TestHandleAlternateEmailDelete(t *testing.T) {
 				return tt.unlinkErr
 			}
 
-			handleAlternateEmailDelete(context.Background(), "test-key", emailSfid, tt.v1Data)
+			gotRetry := handleAlternateEmailDelete(context.Background(), "test-key", emailSfid, tt.v1Data)
 
+			if gotRetry != tt.wantRetry {
+				t.Errorf("handleAlternateEmailDelete retry = %v, want %v", gotRetry, tt.wantRetry)
+			}
 			if tt.wantUnlinkEmail != "" {
 				if len(unlinkCalls) != 1 {
 					t.Fatalf("expected 1 unlink call, got %d (%v)", len(unlinkCalls), unlinkCalls)
@@ -546,6 +658,87 @@ func TestHandleAlternateEmailDelete(t *testing.T) {
 				}
 			} else if len(unlinkCalls) != 0 {
 				t.Errorf("expected no unlink calls, got %v", unlinkCalls)
+			}
+		})
+	}
+}
+
+// TestHandleAlternateEmailUpdateWithdrawal checks that the update handler
+// routes v1 withdrawals (active__c=false, ".old" rename) to an unlink of the
+// originally linked address (lfx-self-serve-ops#1935).
+func TestHandleAlternateEmailUpdateWithdrawal(t *testing.T) {
+	withdrawalTestDeps(t)
+
+	const (
+		userSfid  = "003DEF"
+		emailSfid = "a0BXYZ-upd"
+		username  = "alice"
+	)
+	expectedAuth0ID := mapUsernameToAuthSub(username)
+	auth0Users = &fakeAuth0Users{
+		users: map[string]*management.User{
+			expectedAuth0ID: {ID: auth0.String(expectedAuth0ID)},
+		},
+	}
+	lookupMergedUserFn = func(_ context.Context, _ string) (*V1User, error) {
+		return &V1User{Username: username}, nil
+	}
+	getAlternateEmailsForUserFn = func(_ context.Context, _ string) ([]alternateEmailRow, error) {
+		return nil, nil
+	}
+
+	tests := []struct {
+		name            string
+		v1Data          map[string]any
+		wantUnlinkEmail string
+	}{
+		{
+			name: "active__c=false → unlink address",
+			v1Data: map[string]any{
+				"leadorcontactid":            userSfid,
+				"sfid":                       emailSfid,
+				"alternate_email_address__c": "a@b.c",
+				"active__c":                  false,
+				"email_verified__c":          true,
+			},
+			wantUnlinkEmail: "a@b.c",
+		},
+		{
+			name: ".old rename while still active → unlink stripped address",
+			v1Data: map[string]any{
+				"leadorcontactid":            userSfid,
+				"sfid":                       emailSfid,
+				"alternate_email_address__c": "a@b.c.old",
+				"active__c":                  true,
+				"email_verified__c":          true,
+			},
+			wantUnlinkEmail: "a@b.c",
+		},
+		{
+			name: ".old rename and inactive → unlink stripped address",
+			v1Data: map[string]any{
+				"leadorcontactid":            userSfid,
+				"sfid":                       emailSfid,
+				"alternate_email_address__c": "a@b.c.old",
+				"active__c":                  false,
+			},
+			wantUnlinkEmail: "a@b.c",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var unlinkCalls []string
+			unlinkEmailIdentityFn = func(_ context.Context, _ *management.User, gotEmail string) error {
+				unlinkCalls = append(unlinkCalls, gotEmail)
+				return nil
+			}
+
+			if retry := handleAlternateEmailUpdate(context.Background(), "test-key", tt.v1Data); retry {
+				t.Errorf("handleAlternateEmailUpdate retry = true, want false")
+			}
+			if len(unlinkCalls) != 1 || unlinkCalls[0] != tt.wantUnlinkEmail {
+				t.Errorf("unlink calls = %v, want [%s]", unlinkCalls, tt.wantUnlinkEmail)
 			}
 		})
 	}

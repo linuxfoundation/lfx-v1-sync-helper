@@ -290,6 +290,27 @@ func dbGetAlternateEmailsForUser(ctx context.Context, userSfid string) ([]altern
 	return rows, nil
 }
 
+// dbGetAlternateEmailsForUserIncludingDeleted returns every alternate email
+// row for a user, soft-deleted rows included, primary-flagged rows first.
+// Re-sync uses it to find withdrawn addresses whose Auth0 identities must be
+// unlinked (lfx-self-serve-ops#1935); live paths use dbGetAlternateEmailsForUser.
+func dbGetAlternateEmailsForUserIncludingDeleted(ctx context.Context, userSfid string) ([]alternateEmailRow, error) {
+	if userSfid == "" {
+		return nil, nil
+	}
+	var rows []alternateEmailRow
+	qCtx, cancel := withQueryTimeout(ctx)
+	defer cancel()
+	err := v1DB.NewSelect().Model(&rows).
+		Where("ae.leadorcontactid = ?", userSfid).
+		OrderExpr("ae.primary_email__c DESC NULLS LAST, ae.sfid ASC").
+		Scan(qCtx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query alternate_email__c (including deleted) by user: %w", err)
+	}
+	return rows, nil
+}
+
 // dbGetMeetingEmailForUser returns the e-mail address a v1 user chose for
 // meeting invitations: the address of the user's newest e-mail preference of
 // type meeting. Returns ("", nil) when the user has no such preference or the
@@ -429,6 +450,19 @@ func emailRowIsActive(row *alternateEmailRow) bool {
 // deactivation convention (e.g. "user@example.com.old").
 func hasOldDomainSuffix(email string) bool {
 	return strings.HasSuffix(strings.ToLower(email), ".old")
+}
+
+// stripOldDomainSuffix returns the address an alternate email row held before
+// v1 withdrew it with the ".old" domain suffix convention
+// ("user@example.com.old" → "user@example.com"). Surrounding whitespace is
+// trimmed and at most one trailing ".old" (any case) is removed; an address
+// without the suffix is returned trimmed.
+func stripOldDomainSuffix(email string) string {
+	trimmed := strings.TrimSpace(email)
+	if !hasOldDomainSuffix(trimmed) {
+		return trimmed
+	}
+	return trimmed[:len(trimmed)-len(".old")]
 }
 
 // dbGetPrimaryEmailForUser returns the user's primary email address: the

@@ -363,6 +363,15 @@ Boot ordering (`main.go`): NATS + KV bucket handles → when a one-shot flag is 
 - A checkpoint older than stream retention (`TrimmedDataAccessException`) resumes from `TRIM_HORIZON`, with an ERROR log naming the stale checkpoint.
 - `handleDynamoDBRemove` (`ingest_dynamodb.go`): a REMOVE without `old_image` marks the stored `v1-objects` entry deleted (adds the `_sdc_*` markers to the stored value). It is a no-op if no entry is stored or the entry is already deleted. A failed read of the stored entry NAKs the message for redelivery rather than ACKing it.
 
+#### Alternate email withdrawal — lfx-self-serve-ops#1935
+
+- **v1 withdraws an alternate email three ways:** `active__c=false`, renaming the address with a `.old` suffix (`a@b.c` → `a@b.c.old`), or a soft/WAL delete. `handleAlternateEmailUpdate` routes the first two, and `handleResourceDelete` the third, to `handleAlternateEmailDelete` (`handlers_users.go`), the only live path that unlinks Auth0 email identities.
+- **Address:** the identity was linked under the address the row held before the rename, so `stripOldDomainSuffix` (`v1db.go`) trims the payload address and removes one trailing `.old` (any case) before the unlink. Before this, the `.old` address never matched the linked identity, the unlink logged "nothing to unlink" and the identity stayed (lfx-v2-auth-service kept crediting the former owner with the verified address).
+- **Active-row guard:** the user's live rows are read with `getAlternateEmailsForUserFn`; when a row other than the event's own sfid is active (`emailRowIsActive`) and holds the same address (trimmed, case-insensitive), the unlink is skipped (debug, ACK) because the user still owns it. The event's own row is ignored because a lagging replica can still show it as active.
+- **ACK:** identity unlinked, not linked (`unlinkEmailIdentity` stays idempotent and logs the miss at INFO), primary row, address active on another row, Auth0 account not found (404), or a hard KV delete with no payload.
+- **Retry:** every other outcome is ERROR-logged (WARN for retryable Auth0 errors) and NAKed: missing `leadorcontactid` or address, v1 user lookup error or empty username, alternate email read error, and any Auth0 fetch or unlink error. Redelivery is bounded by the KV consumer's `MaxDeliver`; the ERROR line is the operator surface once it is exhausted.
+- **Limits:** an in-place address edit (`a@b.c` → `x@y.z`) that is not a withdrawal still unlinks nothing, since earlier addresses are not read from KV history. Withdrawals processed before this change, and rows physically removed before the helper saw them, are not replayed; `--sync-user` / `--sync-users-file` clean up the first case for v1-known addresses.
+
 ### Python ETL (Meltano)
 
 #### Configuration Structure
@@ -699,6 +708,13 @@ Marks stale `platform-community__c` keys in `v1-objects` as deleted. In prod, 77
 
 Performs a full sync (profile + alternate emails) for a single user identified by their Auth0 username. Useful for debugging or targeted re-sync without a full backfill run.
 
+- **Alternate emails** (`reconcileAlternateEmailIdentities`, lfx-self-serve-ops#1935): the helper-managed Auth0 email identities are made equal to the user's active, verified, non-primary v1 addresses.
+  - **Unlink first:** `collectWithdrawnEmailAddresses` reads every `alternate_email__c` row of the user, soft-deleted included (`dbGetAlternateEmailsForUserIncludingDeleted`). An address is withdrawn when its row is soft-deleted or not active (`active__c` false or a `.old` rename, whose suffix is stripped) and no live active row, whatever its verified or primary state, holds it. Each withdrawn address with a linked `email`-connection identity is unlinked.
+  - **Ownership rule:** only addresses v1 recorded for this user are ever unlinked. Identities from other providers, addresses v1 never recorded (for example ones linked in v2 before lfx-v1-sync-helper#254 writes them back to v1), and addresses held by active unverified or primary rows are left alone.
+  - **Then link:** the candidate collection, sole/ambiguous de-facto primary gate (LFXV2-2662) and link loop are unchanged. The unlink phase runs before the gate, so an ambiguous-primary user still loses withdrawn identities and then fails on the gate.
+  - **Errors:** an unlink, withdrawn-row read, candidate read or gate failure is logged and joined into the user's error; the other phases still run where they can.
+  - **Dry run:** logs `[dry-run] would unlink withdrawn alternate email` per withdrawn linked identity, next to the existing link lines, and writes nothing.
+
 > **The username is not the part after `auth0|`.** An Auth0 `user_id` of the form `auth0|<suffix>` is minted by the LDAP REST Proxy (the custom component fronting LDAP and Drupal for Auth0), which sanitizes the LDAP uid so the resulting identifier is within Auth0's spec. For uids that need no sanitizing the suffix happens to equal the username, which makes the two look interchangeable — but any uid that did need sanitizing (for example one containing a space, or a UTF-8 symbol, which may be present from historical, less-conservative signup requirements) is replaced by an opaque hash. Deriving a username by stripping the `auth0|` prefix has never been safe.
 >
 > When a username must be recovered from Auth0 logs, read the `user_name` field, which carries the real uid.
@@ -708,6 +724,7 @@ Performs a full sync (profile + alternate emails) for a single user identified b
 Runs `syncSingleUser` for each username listed in a newline-delimited file (blank lines and `#`-prefixed lines are ignored), reusing the same authenticated clients for the whole batch. Paced by the shared `auth0RateLimiter` (see `--auth0-rate`). A per-user failure is logged and counted but does not abort the batch.
 
 - **Summary log fields**: `processed`, `succeeded`, `failed`.
+- **Unlinks:** each user gets the same alternate email reconcile as `--sync-user`, including the unlink of withdrawn v1-known identities. After the lfx-self-serve-ops#1935 fix is deployed, a run over users with withdrawn rows removes identities left by earlier `.old` withdrawals; run it with `--dry-run` first and review the `would unlink` lines.
 - **LFXV2-1507**: this is the targeted-cohort replacement for the retired Auth0-cursor-driven "all users" backfills (`--backfill-alternate-emails` / `--backfill-profiles`, removed). Those walked the *entire* Auth0 population via a persisted `updated_at` cursor in `v1-mappings`; `--sync-users-file` instead takes an explicit username list (e.g. a wave or chunk of affected users identified ad hoc), which is both faster (skips users with nothing to sync) and avoids depending on a v1-mappings cursor across the ongoing KV→Postgres migration (LFXV2-2985). There is intentionally no equivalent full-population walk anymore — operators are expected to build the username list themselves (e.g. from a query against the affected population) and drive it through this flag.
 
 ### `--sync-committee <committee_uid> [--dry-run]` (`sync_committee.go`)

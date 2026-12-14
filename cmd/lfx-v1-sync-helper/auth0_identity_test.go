@@ -697,4 +697,88 @@ func TestUnlinkEmailIdentity(t *testing.T) {
 	})
 }
 
+func TestLinkedEmailIdentityUserID(t *testing.T) {
+	googleProfile := map[string]interface{}{"email": "alt@example.com"}
+	googleIdentity := management.UserIdentity{
+		Provider:    auth0.String("google-oauth2"),
+		Connection:  auth0.String("google-oauth2"),
+		UserID:      auth0.String("google123"),
+		ProfileData: &googleProfile,
+	}
+	otherConnection := newEmailIdentity("otherconn123", "alt@example.com")
+	otherConnection.Connection = auth0.String("passwordless-email")
+
+	tests := []struct {
+		name  string
+		user  *management.User
+		email string
+		want  string
+	}{
+		{
+			name: "exact match",
+			user: &management.User{Identities: []*management.UserIdentity{
+				ptr(newEmailIdentity("secondary123", "alt@example.com")),
+			}},
+			email: "alt@example.com",
+			want:  "secondary123",
+		},
+		{
+			name: "case-insensitive match",
+			user: &management.User{Identities: []*management.UserIdentity{
+				ptr(newEmailIdentity("secondary123", "Alt@Example.COM")),
+			}},
+			email: "alt@example.com",
+			want:  "secondary123",
+		},
+		{
+			name: "matching identity among others",
+			user: &management.User{Identities: []*management.UserIdentity{
+				ptr(newEmailIdentity("first", "first@example.com")),
+				ptr(newEmailIdentity("second", "alt@example.com")),
+			}},
+			email: "alt@example.com",
+			want:  "second",
+		},
+		{
+			name:  "non-email provider with the same address ignored",
+			user:  &management.User{Identities: []*management.UserIdentity{&googleIdentity}},
+			email: "alt@example.com",
+			want:  "",
+		},
+		{
+			name:  "email provider on another connection ignored",
+			user:  &management.User{Identities: []*management.UserIdentity{&otherConnection}},
+			email: "alt@example.com",
+			want:  "",
+		},
+		{
+			name: "miss",
+			user: &management.User{Identities: []*management.UserIdentity{
+				ptr(newEmailIdentity("secondary123", "other@example.com")),
+			}},
+			email: "alt@example.com",
+			want:  "",
+		},
+		{
+			name:  "no identities",
+			user:  &management.User{},
+			email: "alt@example.com",
+			want:  "",
+		},
+		{
+			name:  "nil user",
+			user:  nil,
+			email: "alt@example.com",
+			want:  "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := linkedEmailIdentityUserID(tt.user, tt.email); got != tt.want {
+				t.Errorf("linkedEmailIdentityUserID(%q) = %q, want %q", tt.email, got, tt.want)
+			}
+		})
+	}
+}
+
 func ptr[T any](v T) *T { return &v }

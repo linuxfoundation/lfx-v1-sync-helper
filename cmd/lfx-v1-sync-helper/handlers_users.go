@@ -8,8 +8,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"time"
+
+	"github.com/auth0/go-auth0/management"
 )
 
 const (
@@ -209,7 +212,9 @@ func handleAlternateEmailUpdate(ctx context.Context, key string, v1Data map[stri
 
 	// active__c=false means the user-service deactivated the email without
 	// deleting the row. A ".old" domain suffix is a v1 convention for the
-	// same intent without flipping active__c. Treat both the same as a soft delete.
+	// same intent without flipping active__c. Treat both the same as a soft
+	// delete; handleAlternateEmailDelete strips the ".old" suffix so the
+	// originally linked address is the one unlinked.
 	emailAddr, _ := v1Data["alternate_email_address__c"].(string)
 	isOld := hasOldDomainSuffix(emailAddr)
 	if isActive, ok := v1Data["active__c"].(bool); (ok && !isActive) || isOld {
@@ -282,10 +287,25 @@ func handleAlternateEmailUpdate(ctx context.Context, key string, v1Data map[stri
 	return false
 }
 
-// handleAlternateEmailDelete processes a soft delete of an alternate email
-// record by unlinking the corresponding linked identity from the user's Auth0
-// account. This is the only path that drives Auth0 unlinks — the update
-// handler doesn't fire on soft deletes (handleKVPut routes them here).
+// handleAlternateEmailDelete processes a withdrawal of an alternate email
+// record (soft delete, active__c=false, or the v1 ".old" rename, see
+// handleAlternateEmailUpdate) by unlinking the corresponding linked identity
+// from the user's Auth0 account. This is the only live path that drives Auth0
+// unlinks (lfx-self-serve-ops#1935).
+//
+// The identity was linked under the address the row held before it was
+// withdrawn, so a trailing ".old" is stripped before the unlink. The unlink is
+// skipped when another active row of the same user (any row other than this
+// event's own sfid, which a lagging replica may still show as active) holds
+// that address, since the user still owns it.
+//
+// The message is ACKed once the identity is confirmed gone or never linked:
+// unlinked, not linked (idempotent miss), primary row, address still active
+// on another row, Auth0 account not found, or a hard KV delete with no payload.
+// Every other outcome (missing user id or address, v1 user lookup failure,
+// alternate email read failure, or any Auth0 fetch/unlink error) is logged and
+// returns true so the withdrawal is redelivered (bounded by the consumer's
+// MaxDeliver) instead of leaving a stale identity behind silently.
 // Returns true if the operation should be retried, false otherwise.
 func handleAlternateEmailDelete(ctx context.Context, key, emailSfid string, v1Data map[string]any) bool {
 	if v1Data == nil {
@@ -297,38 +317,54 @@ func handleAlternateEmailDelete(ctx context.Context, key, emailSfid string, v1Da
 		return false
 	}
 
-	userSfid, _ := v1Data["leadorcontactid"].(string)
-	emailAddr, _ := v1Data["alternate_email_address__c"].(string)
-
-	if userSfid == "" {
-		logger.With("key", key, "email_sfid", emailSfid).
-			WarnContext(ctx, "alternate email delete missing leadorcontactid, skipping")
-		return false
-	}
-
 	// Skip primary emails — the primary email is the Auth0 user's own email
 	// field, not a linked identity, so it is out of scope for this handler.
 	if isPrimary, _ := v1Data["primary_email__c"].(bool); isPrimary {
 		return false
 	}
 
-	if emailAddr == "" {
+	userSfid, _ := v1Data["leadorcontactid"].(string)
+	emailAddr, _ := v1Data["alternate_email_address__c"].(string)
+
+	if userSfid == "" {
 		logger.With("key", key, "email_sfid", emailSfid).
-			WarnContext(ctx, "alternate email delete missing address, cannot unlink Auth0 identity")
-		return false
+			ErrorContext(ctx, "alternate email withdrawal missing leadorcontactid, cannot unlink Auth0 identity; requesting retry")
+		return true
+	}
+
+	// v1 withdraws an address by renaming it with a ".old" suffix; the
+	// identity was linked under the original address.
+	linkedAddr := stripOldDomainSuffix(emailAddr)
+	if linkedAddr == "" {
+		logger.With("key", key, "email_sfid", emailSfid, "user_sfid", userSfid).
+			ErrorContext(ctx, "alternate email withdrawal missing address, cannot unlink Auth0 identity; requesting retry")
+		return true
 	}
 
 	v1User, err := lookupMergedUserFn(ctx, userSfid)
 	if err != nil {
-		logger.With(errKey, err, "key", key, "user_sfid", userSfid).
-			WarnContext(ctx, "failed to resolve v1 user for Auth0 email unlink")
-		return false
+		logger.With(errKey, err, "key", key, "email_sfid", emailSfid, "user_sfid", userSfid).
+			ErrorContext(ctx, "failed to resolve v1 user for Auth0 email unlink, requesting retry")
+		return true
 	}
 	if v1User.Username == "" {
-		logger.With("key", key, "user_sfid", userSfid).
-			WarnContext(ctx, "v1 user has no username, cannot resolve Auth0 ID for unlink")
+		logger.With("key", key, "email_sfid", emailSfid, "user_sfid", userSfid).
+			ErrorContext(ctx, "v1 user has no username, cannot resolve Auth0 ID for unlink; requesting retry")
+		return true
+	}
+
+	rows, err := getAlternateEmailsForUserFn(ctx, userSfid)
+	if err != nil {
+		logger.With(errKey, err, "key", key, "email_sfid", emailSfid, "user_sfid", userSfid).
+			ErrorContext(ctx, "failed to read alternate emails for Auth0 email unlink, requesting retry")
+		return true
+	}
+	if otherSfid, held := addressHeldByOtherActiveRow(rows, emailSfid, linkedAddr); held {
+		logger.With("key", key, "email_sfid", emailSfid, "user_sfid", userSfid, "active_email_sfid", otherSfid).
+			DebugContext(ctx, "withdrawn alternate email address still active on another row, skipping Auth0 unlink")
 		return false
 	}
+
 	auth0UserID := mapUsernameToAuthSub(v1User.Username)
 
 	syncCtx, cancel := context.WithTimeout(ctx, auth0CallTimeout)
@@ -337,25 +373,49 @@ func handleAlternateEmailDelete(ctx context.Context, key, emailSfid string, v1Da
 	auth0User, err := fetchAuth0User(syncCtx, auth0UserID)
 	if err != nil {
 		if isRetryableAuth0Error(err) {
-			logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", emailAddr).
+			logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", linkedAddr).
 				WarnContext(syncCtx, "retryable Auth0 error fetching user for unlink, NACKing for redelivery")
 			return true
 		}
-		logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", emailAddr).
-			ErrorContext(syncCtx, "failed to fetch Auth0 user for email unlink, dropping non-retryable error")
-		return false
+		var mgmtErr management.Error
+		if errors.As(err, &mgmtErr) && mgmtErr.Status() == http.StatusNotFound {
+			// No Auth0 account means no linked identity to remove.
+			logger.With("key", key, "auth0_user_id", auth0UserID, "email", linkedAddr).
+				InfoContext(syncCtx, "Auth0 user not found, no email identity to unlink")
+			return false
+		}
+		logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", linkedAddr).
+			ErrorContext(syncCtx, "failed to fetch Auth0 user for email unlink, requesting retry")
+		return true
 	}
 
-	if err := unlinkEmailIdentityFn(syncCtx, auth0User, emailAddr); err != nil {
+	if err := unlinkEmailIdentityFn(syncCtx, auth0User, linkedAddr); err != nil {
 		if isRetryableAuth0Error(err) {
-			logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", emailAddr).
+			logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", linkedAddr).
 				WarnContext(syncCtx, "retryable Auth0 error during unlink, NACKing for redelivery")
 			return true
 		}
-		logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", emailAddr).
-			ErrorContext(syncCtx, "failed to unlink email identity from Auth0, dropping non-retryable error")
+		logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", linkedAddr).
+			ErrorContext(syncCtx, "failed to unlink email identity from Auth0, requesting retry")
+		return true
 	}
 	return false
+}
+
+// addressHeldByOtherActiveRow reports whether a row other than emailSfid is
+// active (see emailRowIsActive) and holds addr (trimmed, case-insensitive),
+// returning that row's sfid.
+func addressHeldByOtherActiveRow(rows []alternateEmailRow, emailSfid, addr string) (string, bool) {
+	for i := range rows {
+		row := &rows[i]
+		if row.SFID == emailSfid || !emailRowIsActive(row) {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(row.EmailAddress.String), addr) {
+			return row.SFID, true
+		}
+	}
+	return "", false
 }
 
 // linkAlternateEmailToAuth0 links an alternate email as an Auth0 identity on

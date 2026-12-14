@@ -543,29 +543,38 @@ func linkEmailIdentity(ctx context.Context, primaryUser *management.User, email 
 	return true, nil
 }
 
+// linkedEmailIdentityUserID returns the user ID of the "email" connection
+// identity linked to primaryUser whose profile email equals email
+// (case-insensitive), or "" when no such identity is linked. Identities from
+// other providers or connections are never matched.
+func linkedEmailIdentityUserID(primaryUser *management.User, email string) string {
+	if primaryUser == nil {
+		return ""
+	}
+	for _, identity := range primaryUser.Identities {
+		if identity.GetProvider() != "email" || identity.GetConnection() != "email" {
+			continue
+		}
+		if profileEmail, _ := identity.GetProfileData()["email"].(string); strings.EqualFold(profileEmail, email) {
+			return identity.GetUserID()
+		}
+	}
+	return ""
+}
+
 // unlinkEmailIdentity removes a linked email identity from the primary Auth0 account.
 // It is idempotent: if the email is not linked, it returns nil. The caller must
 // pass the pre-fetched primary Auth0 user to avoid a redundant Management API read.
 func unlinkEmailIdentity(ctx context.Context, primaryUser *management.User, email string) error {
 	primaryAuth0ID := primaryUser.GetID()
 
-	// Find the email identity matching this email address.
-	var secondaryUserID string
-	for _, identity := range primaryUser.Identities {
-		if identity.GetProvider() == "email" && identity.GetConnection() == "email" {
-			if profileEmail, _ := identity.GetProfileData()["email"].(string); strings.EqualFold(profileEmail, email) {
-				secondaryUserID = identity.GetUserID()
-				break
-			}
-		}
-	}
-
+	secondaryUserID := linkedEmailIdentityUserID(primaryUser, email)
 	if secondaryUserID == "" {
-		// Backfill seeds an Auth0 linked identity for every active v1 alt
-		// email, so an unlink request that finds nothing is unexpected and
-		// worth surfacing. Still idempotent — return nil.
+		// Expected for a redelivered withdrawal whose unlink already
+		// succeeded, and for an address that was never linked (unverified,
+		// or withdrawn before it was synced). Idempotent — return nil.
 		logger.With("auth0_user_id", primaryAuth0ID, "email", email).
-			WarnContext(ctx, "email not linked to user, nothing to unlink")
+			InfoContext(ctx, "email not linked to user, nothing to unlink")
 		return nil
 	}
 
