@@ -195,9 +195,32 @@ func syncMergedUserProfile(ctx context.Context, key, auth0UserID string, v1Data 
 // email lookups query the v1 platform database live, so no secondary index
 // maintenance is needed here. Soft deletes are intercepted by handleKVPut
 // before reaching this function and routed to handleAlternateEmailDelete
-// instead.
+// instead; withdrawals by active__c=false or the ".old" rename are routed
+// there by this function before its own payload checks.
 // Returns true if the operation should be retried, false otherwise.
 func handleAlternateEmailUpdate(ctx context.Context, key string, v1Data map[string]any) bool {
+	// active__c=false means the user-service deactivated the email without
+	// deleting the row. A ".old" domain suffix is a v1 convention for the
+	// same intent without flipping active__c. Treat both the same as a soft
+	// delete; handleAlternateEmailDelete strips the ".old" suffix so the
+	// originally linked address is the one unlinked. This runs before the
+	// leadorcontactid and sfid checks below, so a withdrawal missing either
+	// field is reported and retried by handleAlternateEmailDelete like a soft
+	// delete, rather than dropped as an additive update would be.
+	emailAddr, _ := v1Data["alternate_email_address__c"].(string)
+	isOld := hasOldDomainSuffix(emailAddr)
+	if isActive, ok := v1Data["active__c"].(bool); (ok && !isActive) || isOld {
+		emailSfid, _ := v1Data["sfid"].(string)
+		if emailSfid == "" {
+			// handleResourceDelete takes the record id from the key; do the
+			// same so the active-row guard can still ignore the event's own row.
+			_, emailSfid, _ = strings.Cut(key, ".")
+		}
+		logger.With("key", key, "email_sfid", emailSfid, "old_domain", isOld).
+			DebugContext(ctx, "alternate email inactive (active__c=false or .old domain), routing to delete handler")
+		return handleAlternateEmailDelete(ctx, key, emailSfid, v1Data)
+	}
+
 	leadorcontactid, ok := v1Data["leadorcontactid"].(string)
 	if !ok || leadorcontactid == "" {
 		logger.With("key", key).WarnContext(ctx, "alternate email missing leadorcontactid, skipping")
@@ -208,19 +231,6 @@ func handleAlternateEmailUpdate(ctx context.Context, key string, v1Data map[stri
 	if !ok || emailSfid == "" {
 		logger.With("key", key).WarnContext(ctx, "alternate email missing sfid, skipping")
 		return false
-	}
-
-	// active__c=false means the user-service deactivated the email without
-	// deleting the row. A ".old" domain suffix is a v1 convention for the
-	// same intent without flipping active__c. Treat both the same as a soft
-	// delete; handleAlternateEmailDelete strips the ".old" suffix so the
-	// originally linked address is the one unlinked.
-	emailAddr, _ := v1Data["alternate_email_address__c"].(string)
-	isOld := hasOldDomainSuffix(emailAddr)
-	if isActive, ok := v1Data["active__c"].(bool); (ok && !isActive) || isOld {
-		logger.With("key", key, "email_sfid", emailSfid, "old_domain", isOld).
-			DebugContext(ctx, "alternate email inactive (active__c=false or .old domain), routing to delete handler")
-		return handleAlternateEmailDelete(ctx, key, emailSfid, v1Data)
 	}
 
 	// Primary emails are not linked as Auth0 identities (they are the Auth0
@@ -306,6 +316,15 @@ func handleAlternateEmailUpdate(ctx context.Context, key string, v1Data map[stri
 // alternate email read failure, or any Auth0 fetch/unlink error) is logged and
 // returns true so the withdrawal is redelivered (bounded by the consumer's
 // MaxDeliver) instead of leaving a stale identity behind silently.
+//
+// This deliberately departs from the drop rule the link path applies to
+// deterministic failures (see the ambiguous de-facto primary case in
+// handleAlternateEmailUpdate): a missing user id or address, or a
+// non-retryable Auth0 error, is NAKed too, even though redelivery cannot fix
+// it. A withdrawal that cannot confirm the identity is gone leaves the former
+// owner credited with a verified address, so it is never ACKed as handled;
+// the ERROR logged on each delivery is the operator surface once MaxDeliver is
+// exhausted (lfx-self-serve-ops#1935).
 // Returns true if the operation should be retried, false otherwise.
 func handleAlternateEmailDelete(ctx context.Context, key, emailSfid string, v1Data map[string]any) bool {
 	if v1Data == nil {

@@ -683,14 +683,13 @@ func TestHandleAlternateEmailUpdateWithdrawal(t *testing.T) {
 	lookupMergedUserFn = func(_ context.Context, _ string) (*V1User, error) {
 		return &V1User{Username: username}, nil
 	}
-	getAlternateEmailsForUserFn = func(_ context.Context, _ string) ([]alternateEmailRow, error) {
-		return nil, nil
-	}
-
 	tests := []struct {
 		name            string
+		key             string
 		v1Data          map[string]any
-		wantUnlinkEmail string
+		rows            []alternateEmailRow
+		wantRetry       bool
+		wantUnlinkEmail string // "" means no unlink call
 	}{
 		{
 			name: "active__c=false → unlink address",
@@ -724,18 +723,71 @@ func TestHandleAlternateEmailUpdateWithdrawal(t *testing.T) {
 			},
 			wantUnlinkEmail: "a@b.c",
 		},
+		{
+			// Withdrawals are routed before the update path's own
+			// leadorcontactid check, so the delete handler reports and
+			// retries the defect (lfx-self-serve-ops#1935, AC-3).
+			name: "active__c=false without leadorcontactid → retry, no unlink",
+			v1Data: map[string]any{
+				"sfid":                       emailSfid,
+				"alternate_email_address__c": "a@b.c",
+				"active__c":                  false,
+			},
+			wantRetry: true,
+		},
+		{
+			name: ".old rename without leadorcontactid → retry, no unlink",
+			v1Data: map[string]any{
+				"sfid":                       emailSfid,
+				"alternate_email_address__c": "a@b.c.old",
+				"active__c":                  true,
+			},
+			wantRetry: true,
+		},
+		{
+			// Without sfid the record id comes from the key, as in
+			// handleResourceDelete, so the event's own row (still active in
+			// a lagging replica) does not block the unlink.
+			name: "withdrawal without sfid → own row from key ignored, unlink",
+			key:  "salesforce-alternate_email__c." + emailSfid,
+			v1Data: map[string]any{
+				"leadorcontactid":            userSfid,
+				"alternate_email_address__c": "a@b.c",
+				"active__c":                  false,
+			},
+			rows: []alternateEmailRow{{
+				SFID:         emailSfid,
+				EmailAddress: nullString("a@b.c"),
+				IsActive:     nullBool(true),
+				IsVerified:   nullBool(true),
+			}},
+			wantUnlinkEmail: "a@b.c",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			getAlternateEmailsForUserFn = func(_ context.Context, _ string) ([]alternateEmailRow, error) {
+				return tt.rows, nil
+			}
 			var unlinkCalls []string
 			unlinkEmailIdentityFn = func(_ context.Context, _ *management.User, gotEmail string) error {
 				unlinkCalls = append(unlinkCalls, gotEmail)
 				return nil
 			}
 
-			if retry := handleAlternateEmailUpdate(context.Background(), "test-key", tt.v1Data); retry {
-				t.Errorf("handleAlternateEmailUpdate retry = true, want false")
+			key := tt.key
+			if key == "" {
+				key = "test-key"
+			}
+			if retry := handleAlternateEmailUpdate(context.Background(), key, tt.v1Data); retry != tt.wantRetry {
+				t.Errorf("handleAlternateEmailUpdate retry = %v, want %v", retry, tt.wantRetry)
+			}
+			if tt.wantUnlinkEmail == "" {
+				if len(unlinkCalls) != 0 {
+					t.Errorf("unlink calls = %v, want none", unlinkCalls)
+				}
+				return
 			}
 			if len(unlinkCalls) != 1 || unlinkCalls[0] != tt.wantUnlinkEmail {
 				t.Errorf("unlink calls = %v, want [%s]", unlinkCalls, tt.wantUnlinkEmail)
