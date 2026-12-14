@@ -273,3 +273,115 @@ func TestCommitteeDeleteServerErrorRetries(t *testing.T) {
 	dt.assertMapping(t, "committee.sfid."+delTestCommitteeSFID, delTestCommitteeUID)
 	dt.assertMapping(t, "committee.uid."+delTestCommitteeUID, delTestProjectSFID+":"+delTestCommitteeSFID)
 }
+
+// failingStore fails reads of getKey, every write of putKey (tombstoneMapping
+// writes through Create/Update) and updates of updateKey.
+type failingStore struct {
+	*fakeMappingStore
+	getKey, putKey, updateKey string
+}
+
+func (s *failingStore) Get(ctx context.Context, key string) (MappingEntry, error) {
+	if key == s.getKey {
+		return MappingEntry{}, errors.New("store unavailable")
+	}
+	return s.fakeMappingStore.Get(ctx, key)
+}
+
+func (s *failingStore) Put(ctx context.Context, key string, value []byte) (uint64, error) {
+	if key == s.putKey {
+		return 0, errors.New("store unavailable")
+	}
+	return s.fakeMappingStore.Put(ctx, key, value)
+}
+
+func (s *failingStore) Update(ctx context.Context, key string, value []byte, revision uint64) (uint64, error) {
+	if key == s.updateKey || key == s.putKey {
+		return 0, errors.New("store unavailable")
+	}
+	return s.fakeMappingStore.Update(ctx, key, value, revision)
+}
+
+func (s *failingStore) Create(ctx context.Context, key string, value []byte) (uint64, error) {
+	if key == s.putKey {
+		return 0, errors.New("store unavailable")
+	}
+	return s.fakeMappingStore.Create(ctx, key, value)
+}
+
+func TestCommitteeMemberDeleteGoneReverseTombstoneFailureRetries(t *testing.T) {
+	dt := setupDeleteTest(t)
+	dt.seedMember(t, delTestCommitteeUID+":"+delTestMemberUID)
+	dt.getMember = func() error { return notFound("committee not found") }
+	mappingStore = &failingStore{fakeMappingStore: dt.store, putKey: delTestReverseKey}
+
+	if !dt.deleteMemberRecord(t) {
+		t.Fatal("retry = false; want retry when the reverse mapping cannot be tombstoned")
+	}
+	// The forward key stays live so the redelivery finds the member again.
+	dt.assertMapping(t, delTestForwardKey, delTestCommitteeUID+":"+delTestMemberUID)
+}
+
+func TestCommitteeMemberDeleteGoneForwardUpdateErrorRetries(t *testing.T) {
+	dt := setupDeleteTest(t)
+	dt.seedMember(t, delTestCommitteeUID+":"+delTestMemberUID)
+	dt.getMember = func() error { return notFound("committee not found") }
+	mappingStore = &failingStore{fakeMappingStore: dt.store, updateKey: delTestForwardKey}
+
+	if !dt.deleteMemberRecord(t) {
+		t.Fatal("retry = false; want retry when the forward tombstone fails")
+	}
+	dt.assertMapping(t, delTestForwardKey, delTestCommitteeUID+":"+delTestMemberUID)
+}
+
+func TestCommitteeMemberDeleteLegacyForwardUnresolvable(t *testing.T) {
+	for name, seed := range map[string]func(dt *deleteTest){
+		"reverse tombstoned": func(dt *deleteTest) { dt.seed(t, delTestReverseKey, tombstoneMarker) },
+		"reverse malformed":  func(dt *deleteTest) { dt.seed(t, delTestReverseKey, "not-a-reverse-mapping") },
+		"committee unmapped": func(dt *deleteTest) {
+			dt.seed(t, delTestReverseKey, delTestProjectSFID+":"+delTestCommitteeSFID+":"+delTestContactSFID)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dt := setupDeleteTest(t)
+			dt.seed(t, delTestForwardKey, delTestMemberUID)
+			seed(dt)
+
+			if dt.deleteMemberRecord(t) {
+				t.Fatal("retry = true; want ACK")
+			}
+			dt.assertMapping(t, delTestForwardKey, tombstoneMarker)
+			if dt.getMemberCalls != 0 || dt.deleteCalls != 0 {
+				t.Errorf("v2 calls = %d GET, %d DELETE; want none", dt.getMemberCalls, dt.deleteCalls)
+			}
+		})
+	}
+}
+
+func TestCommitteeMemberDeleteLegacyForwardStoreErrorRetries(t *testing.T) {
+	dt := setupDeleteTest(t)
+	dt.seedMember(t, delTestMemberUID)
+	mappingStore = &failingStore{fakeMappingStore: dt.store, getKey: "committee.sfid." + delTestCommitteeSFID}
+
+	if !dt.deleteMemberRecord(t) {
+		t.Fatal("retry = false; want retry when the committee mapping cannot be read")
+	}
+	dt.assertMapping(t, delTestForwardKey, delTestMemberUID)
+}
+
+func TestCommitteeDeleteGoneKeepsReassignedForward(t *testing.T) {
+	dt := setupDeleteTest(t)
+	other := "00000000-0000-4000-8000-0000000000c2"
+	dt.seed(t, "committee.sfid."+delTestCommitteeSFID, delTestCommitteeUID)
+	dt.seed(t, "committee.uid."+delTestCommitteeUID, delTestProjectSFID+":"+delTestCommitteeSFID)
+	dt.getBase = func() error {
+		dt.seed(t, "committee.sfid."+delTestCommitteeSFID, other)
+		return notFound("committee not found")
+	}
+
+	if !handleCommitteeDelete(t.Context(), "platform-collaboration__c."+delTestCommitteeSFID, delTestCommitteeSFID, "") {
+		t.Fatal("retry = false; want retry after the forward mapping changed")
+	}
+	dt.assertMapping(t, "committee.sfid."+delTestCommitteeSFID, other)
+	dt.assertMapping(t, "committee.uid."+delTestCommitteeUID, delTestProjectSFID+":"+delTestCommitteeSFID)
+}

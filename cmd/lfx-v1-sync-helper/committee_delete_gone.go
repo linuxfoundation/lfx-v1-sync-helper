@@ -15,12 +15,20 @@ import (
 // lfx-self-serve#5759), and the UPDATE + DELETE race on an unmapped member row.
 
 // tombstoneGoneCommitteeMemberMappings finishes a v1 → v2 member delete whose v2
-// member (or committee) no longer exists. The forward mapping is tombstoned
-// with a revision check against the entry that named this member, so a mapping
-// another member claimed since is never overwritten; the reverse mapping and
-// the record-sfid companion are keyed by memberUID and so are this member's.
+// member (or committee) no longer exists. The reverse mapping and the
+// record-sfid companion are keyed by memberUID and so are this member's; they
+// are tombstoned first, and a failure redelivers. The forward mapping goes
+// last, with a revision check against the entry that named this member, so a
+// mapping another member claimed since is never overwritten and the forward
+// key stays live (the retry anchor) until the member's own keys are done.
 // Returns true when the event should be redelivered.
 func tombstoneGoneCommitteeMemberMappings(ctx context.Context, log *slog.Logger, forwardKey string, forward MappingEntry, memberUID string) bool {
+	for _, key := range []string{"committee_member.uid." + memberUID, committeeMemberRecordSFIDKey(memberUID)} {
+		if err := tombstoneMapping(ctx, key); err != nil {
+			log.With(errKey, err).ErrorContext(ctx, "failed to tombstone mapping of a committee member gone in v2; redelivering")
+			return true
+		}
+	}
 	if _, err := mappingStore.Update(ctx, forwardKey, []byte(tombstoneMarker), forward.Revision); err != nil {
 		if errors.Is(err, ErrRevisionMismatch) {
 			log.WarnContext(ctx, "committee member forward mapping changed since it was read; redelivering instead of tombstoning")
@@ -28,12 +36,6 @@ func tombstoneGoneCommitteeMemberMappings(ctx context.Context, log *slog.Logger,
 			log.With(errKey, err).ErrorContext(ctx, "failed to tombstone committee member forward mapping; redelivering")
 		}
 		return true
-	}
-	if err := tombstoneMapping(ctx, "committee_member.uid."+memberUID); err != nil {
-		log.With(errKey, err).ErrorContext(ctx, "failed to tombstone committee member reverse mapping of a member gone in v2 — manual reconciliation required")
-	}
-	if err := tombstoneMapping(ctx, committeeMemberRecordSFIDKey(memberUID)); err != nil {
-		log.With(errKey, err).ErrorContext(ctx, "failed to tombstone committee member record sfid mapping of a member gone in v2 — manual reconciliation required")
 	}
 	log.InfoContext(ctx, "tombstoned mappings of committee member already gone in v2")
 	return false

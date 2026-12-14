@@ -188,3 +188,47 @@ func (s *failOnKey) Get(ctx context.Context, key string) (MappingEntry, error) {
 	}
 	return s.fakeMappingStore.Get(ctx, key)
 }
+
+func TestMemberDeleteCommitteeReadErrorRetries(t *testing.T) {
+	ct := setupClaimTest(t)
+	mappingStore = &failOnKey{fakeMappingStore: ct.store, key: "committee.sfid." + claimTestCommitteeSFID}
+
+	if !ct.deleteRow(t) {
+		t.Fatal("retry = false; want retry when the committee mapping cannot be read")
+	}
+}
+
+// TestMemberDeleteRedeliveryDeletesRacedCreate plays the whole race: the
+// delete arrives while the create holds its claim, the create finishes, and
+// the redelivered delete removes the member it made.
+func TestMemberDeleteRedeliveryDeletesRacedCreate(t *testing.T) {
+	ct := setupClaimTest(t)
+	token := claimCreate(t, claimTestRecordSFID)
+
+	if !ct.deleteRow(t) {
+		t.Fatal("first delivery: retry = false; want retry while the create holds the claim")
+	}
+
+	// The create finishes: mappings, then claim release.
+	ct.seed(t, "committee_member.sfid."+claimTestRecordSFID, claimTestCommitteeUID+":"+claimTestMemberUID)
+	ct.seed(t, committeeMemberRecordSFIDKey(claimTestMemberUID), claimTestRecordSFID)
+	ct.seed(t, "committee_member.uid."+claimTestMemberUID, claimTestProjectSFID+":"+claimTestCommitteeSFID+":"+claimTestContactSFID)
+	releaseMemberCreateClaim(t.Context(), claimTestCommitteeUID, claimTestEmail, claimTestRecordSFID, token)
+
+	deletes := 0
+	etag := "1"
+	committeeClient.GetCommitteeMemberEndpoint = func(context.Context, any) (any, error) {
+		return &committeeservice.GetCommitteeMemberResult{Member: &committeeservice.CommitteeMemberFullWithReadonlyAttributes{}, Etag: &etag}, nil
+	}
+	committeeClient.DeleteCommitteeMemberEndpoint = func(context.Context, any) (any, error) {
+		deletes++
+		return nil, nil
+	}
+	if ct.deleteRow(t) {
+		t.Fatal("redelivery: retry = true; want ACK")
+	}
+	if deletes != 1 {
+		t.Errorf("v2 member DELETE calls = %d; want 1", deletes)
+	}
+	ct.assertMapping(t, "committee_member.uid."+claimTestMemberUID, tombstoneMarker)
+}
