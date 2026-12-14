@@ -50,7 +50,7 @@ Committees are paired in two steps:
 
 The v2 → v1 mapping API (`/v1-sync-helper/mappings/...`) needs the `v1-mapping-callers` team, so the tool doesn't use it. Confirmed pairs are cached, so `--committee` and `--recheck` runs skip the project and tree calls.
 
-Members are paired by email, trimmed and lowercased, within a committee pair.
+Members are paired by email, trimmed and lowercased, within a committee pair. A member left on one side is then cross-checked by username (case-insensitive) against the other side's roster; see `known-gap:alternate-email`.
 
 ## Compared fields and normalization
 
@@ -79,6 +79,7 @@ A finding is either `real` or one of the known sync-helper gaps below. Known gap
 | `known-gap:duplicate-email` | Several v1 rows with one email on a committee. v2 rejects the duplicates with a 409. |
 | `known-gap:voting-start-not-backfilled` | v1 `votind_start_date__c` is set but v2 is empty. Fixed for new writes in #256; existing members have not been backfilled. |
 | `known-gap:role-dates-without-role` | Role dates differ on a member whose role is empty or `None` on both sides. v1 → v2 maps role dates only when `role__c` is set, and v1 doesn't keep role dates that v2 sends with a `None` role. |
+| `known-gap:alternate-email` | A member on one side only whose username is on the other side's roster under a different email: the same LF account, added with another of its emails. The finding lists the other side's email(s) in `matched_emails`. v2 can hold such a person twice, v1 once. |
 | `known-gap:username-invalid` | The v1 username contains a space or `@`, so the sync helper doesn't send it. |
 | `known-gap:username-email-lookup` | Any other username difference. On every write, committee-service replaces the username with its own lookup from email to LFID (`committee_member_writer.go`), while v1 shows the linked contact's username. |
 

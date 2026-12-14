@@ -83,6 +83,24 @@ class CompareRosters(unittest.TestCase):
         f, _ = ccm.compare_rosters([v1_row(1)], [v2_member(2)])
         self.assertEqual(fields(f), {("v1_only", "", "real"), ("v2_only", "", "real")})
 
+    def test_one_sided_alternate_email_by_username(self):
+        f, _ = ccm.compare_rosters(
+            [v1_row(1)],
+            [v2_member(1), v2_member(2, username="first-last1")],
+        )
+        self.assertEqual(fields(f), {("v2_only", "", "known-gap:alternate-email")})
+        self.assertEqual(f[0]["matched_emails"], ["first.last1@example.com"])
+        f, _ = ccm.compare_rosters(
+            [v1_row(1), v1_row(2, Username="first-last1")], [v2_member(1)]
+        )
+        self.assertEqual(fields(f), {("v1_only", "", "known-gap:alternate-email")})
+
+    def test_one_sided_without_username_stays_real(self):
+        f, _ = ccm.compare_rosters(
+            [v1_row(1, Username="")], [v2_member(2, username="")]
+        )
+        self.assertEqual(fields(f), {("v1_only", "", "real"), ("v2_only", "", "real")})
+
     def test_blank_email_is_known_gap(self):
         f, _ = ccm.compare_rosters([v1_row(1, Email="")], [])
         self.assertEqual(fields(f), {("v1_only", "", "known-gap:blank-email")})

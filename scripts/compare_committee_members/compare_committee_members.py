@@ -389,8 +389,42 @@ def compare_rosters(v1_rows, v2_rows):
                         "tag": tag_field(f, x.get(f, ""), y.get(f, ""), y, x),
                     }
                 )
+    tag_alternate_emails(findings, v1v, v2v)
     stats = {"v1_members": len(v1v), "v2_members": len(v2v)}
     return findings, stats
+
+
+def _emails_by_username(views):
+    out = collections.defaultdict(set)
+    for v in views:
+        u = s(v.get("username")).lower()
+        if u and norm_email(v["email"]):
+            out[u].add(norm_email(v["email"]))
+    return out
+
+
+def tag_alternate_emails(findings, v1v, v2v):
+    """Cross-check one-sided members by username.
+
+    A member on one side only, whose username is on the other side's roster
+    under a different email, is the same person with an alternate email:
+    tag it known-gap:alternate-email and record the other side's email(s)
+    in "matched_emails".
+    """
+    users = {"v1_only": _emails_by_username(v2v), "v2_only": _emails_by_username(v1v)}
+    username = {
+        "v1_only": {v["record_id"]: s(v.get("username")).lower() for v in v1v},
+        "v2_only": {v["uid"]: s(v.get("username")).lower() for v in v2v},
+    }
+    for f in findings:
+        if f["kind"] not in users or not f["email"] or f["tag"] != "real":
+            continue
+        rid = f["v1"] if f["kind"] == "v1_only" else f["v2"]
+        u = username[f["kind"]].get(rid, "")
+        other = users[f["kind"]].get(u, set()) - {f["email"]}
+        if u and other:
+            f["tag"] = "known-gap:alternate-email"
+            f["matched_emails"] = sorted(other)
 
 
 def match_committees(v2_committees, v1_tree):
