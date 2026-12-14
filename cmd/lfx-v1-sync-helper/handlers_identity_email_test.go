@@ -227,6 +227,109 @@ func TestEmailAddedRetriesWhileV1HasSeveralPrimaries(t *testing.T) {
 	}
 }
 
+func TestEmailAddedRestoresMissingPrimary(t *testing.T) {
+	for _, primaryExists := range []bool{false, true} {
+		for _, addingPrimary := range []bool{false, true} {
+			t.Run(fmt.Sprintf("primary_exists=%t/adding_primary=%t", primaryExists, addingPrimary), func(t *testing.T) {
+				v1 := &fakeIdentityV1{emails: []v1UserEmail{row("a2gOld", "old@example.test", false, true, true)}}
+				if primaryExists {
+					v1.emails = append(v1.emails, row("a2gPrimary", "primary@example.test", false, false, false))
+				}
+				installIdentityStubs(t, v1, v2With("primary@example.test", "primary@example.test", "added@example.test"), identityTestUserSFID)
+				address := "added@example.test"
+				if addingPrimary {
+					address = "primary@example.test"
+				}
+				evt := identityTestEvent(t, identityEmailData{Email: address})
+				if err := processEmailAdded(context.Background(), evt); err != nil {
+					t.Fatal(err)
+				}
+				if p := v1.primaries(); len(p) != 1 || p[0] != "primary@example.test" {
+					t.Fatalf("primaries = %v", p)
+				}
+				for _, email := range []string{address, "primary@example.test"} {
+					if r := v1.find(email); r == nil || !r.Active || !r.IsVerified {
+						t.Fatalf("expected active, verified row for %s: %+v", email, r)
+					}
+				}
+				writes := len(v1.writes)
+				if err := processEmailAdded(context.Background(), evt); err != nil || len(v1.writes) != writes {
+					t.Fatalf("replay: err=%v, writes=%v", err, v1.writes)
+				}
+			})
+		}
+	}
+}
+
+func TestEmailAddedMissingPrimaryRetriesWithoutVerifiedV2Primary(t *testing.T) {
+	for _, primary := range []string{"", "unverified@example.test"} {
+		t.Run(primary, func(t *testing.T) {
+			v1 := &fakeIdentityV1{emails: []v1UserEmail{row("a2gOld", "old@example.test", false, true, true)}}
+			installIdentityStubs(t, v1, v2With(primary, "added@example.test"), identityTestUserSFID)
+			err := processEmailAdded(context.Background(), identityTestEvent(t, identityEmailData{Email: "added@example.test"}))
+			if !errors.Is(err, errIdentityRetryLater) || len(v1.writes) != 0 {
+				t.Fatalf("err=%v, writes=%v; want retry without writes", err, v1.writes)
+			}
+		})
+	}
+}
+
+func TestEmailAddedRetriesFailedPrimaryRestoration(t *testing.T) {
+	v1 := &fakeIdentityV1{emails: []v1UserEmail{row("a2gPrimary", "primary@example.test", false, true, true)},
+		failBySFID: map[string]error{"a2gPrimary": errors.New("temporary failure")}}
+	installIdentityStubs(t, v1, v2With("primary@example.test", "primary@example.test", "added@example.test"), identityTestUserSFID)
+	evt := identityTestEvent(t, identityEmailData{Email: "added@example.test"})
+	if err := processEmailAdded(context.Background(), evt); err == nil || errors.Is(err, errIdentityPermanent) {
+		t.Fatalf("err=%v, want retryable failure", err)
+	}
+	if v1.find("added@example.test") != nil {
+		t.Fatal("addition must wait for primary restoration")
+	}
+	delete(v1.failBySFID, "a2gPrimary")
+	if err := processEmailAdded(context.Background(), evt); err != nil {
+		t.Fatal(err)
+	}
+	if r := v1.find("added@example.test"); r == nil || !r.Active || !r.IsVerified {
+		t.Fatalf("added row = %+v", r)
+	}
+}
+
+func TestEmailAddedRetriesAdditionAfterPrimaryRestoration(t *testing.T) {
+	for _, reactivating := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reactivating=%t", reactivating), func(t *testing.T) {
+			v1 := &fakeIdentityV1{emails: []v1UserEmail{row("a2gPrimary", "primary@example.test", false, true, true)}}
+			if reactivating {
+				v1.emails = append(v1.emails, row("a2gAdded", "added@example.test", false, false, false))
+			}
+			installIdentityStubs(t, v1, v2With("primary@example.test", "primary@example.test", "added@example.test"), identityTestUserSFID)
+			patch := patchV1UserEmails
+			patchV1UserEmails = func(context.Context, string, []v1EmailPatch) error {
+				return errors.New("temporary addition failure")
+			}
+			evt := identityTestEvent(t, identityEmailData{Email: "added@example.test"})
+			if err := processEmailAdded(context.Background(), evt); err == nil || errors.Is(err, errIdentityPermanent) {
+				t.Fatalf("err=%v, want retryable addition failure", err)
+			}
+			if p := v1.primaries(); len(p) != 1 || p[0] != "primary@example.test" {
+				t.Fatalf("primary must already be restored: %v", p)
+			}
+			if r := v1.find("added@example.test"); r != nil && r.Active {
+				t.Fatalf("failed addition unexpectedly active: %+v", r)
+			}
+			patchV1UserEmails = patch
+			if err := processEmailAdded(context.Background(), evt); err != nil {
+				t.Fatal(err)
+			}
+			if r := v1.find("added@example.test"); r == nil || !r.Active || !r.IsVerified || r.IsPrimary {
+				t.Fatalf("added row = %+v", r)
+			}
+			if p := v1.primaries(); len(p) != 1 || p[0] != "primary@example.test" {
+				t.Fatalf("primaries = %v", p)
+			}
+		})
+	}
+}
+
 func TestEmailAddedSkipsWithoutV1UserOrV2Account(t *testing.T) {
 	v1 := &fakeIdentityV1{}
 	installIdentityStubs(t, v1, v2With("", "x@example.test"), "")
@@ -414,6 +517,50 @@ func TestEmailRemovedRetriesWhenMovingPrimaryFails(t *testing.T) {
 	}
 	if p := v1.primaries(); len(p) != 1 || p[0] != "new@example.test" || v1.find("jdoe@example.test").Active {
 		t.Fatalf("primaries = %v, removed row = %+v", p, v1.find("jdoe@example.test"))
+	}
+}
+
+func TestEmailRemovedRetriesAfterRemovedRowWasDemoted(t *testing.T) {
+	for _, phase := range []string{"preparatory demotion", "final demotion"} {
+		t.Run(phase, func(t *testing.T) {
+			v1 := &fakeIdentityV1{emails: []v1UserEmail{
+				row("a2gFirst", "first@example.test", true, true, true),
+				row("a2gRemoved", "removed@example.test", true, true, true),
+				row("a2gLast", "last@example.test", true, true, true),
+			}, failBySFID: map[string]error{"a2gLast": errors.New("temporary demotion failure")}}
+			if phase == "final demotion" {
+				v1.emails = append(v1.emails, row("a2gTarget", "target@example.test", false, true, true))
+			}
+			installIdentityStubs(t, v1, v2With("target@example.test", "target@example.test"), identityTestUserSFID)
+			evt := identityTestEvent(t, identityEmailData{Email: "removed@example.test"})
+			if err := processEmailRemoved(context.Background(), evt); err == nil || errors.Is(err, errIdentityPermanent) {
+				t.Fatalf("err=%v, want retryable failure", err)
+			}
+			if r := v1.find("removed@example.test"); r.IsPrimary || !r.Active {
+				t.Fatalf("partial attempt should demote but not deactivate removed row: %+v", r)
+			}
+			// The same failure must still prevent deactivation on redelivery.
+			if err := processEmailRemoved(context.Background(), evt); err == nil {
+				t.Fatal("retry must not ACK unfinished primary convergence")
+			}
+			if !v1.find("removed@example.test").Active {
+				t.Fatal("removed row deactivated before convergence completed")
+			}
+			delete(v1.failBySFID, "a2gLast")
+			if err := processEmailRemoved(context.Background(), evt); err != nil {
+				t.Fatal(err)
+			}
+			if p := v1.primaries(); len(p) != 1 || p[0] != "target@example.test" {
+				t.Fatalf("primaries = %v", p)
+			}
+			if r := v1.find("removed@example.test"); r.Active || r.IsPrimary {
+				t.Fatalf("removed row = %+v", r)
+			}
+			writes := len(v1.writes)
+			if err := processEmailRemoved(context.Background(), evt); err != nil || len(v1.writes) != writes {
+				t.Fatalf("replay: err=%v, writes=%v", err, v1.writes)
+			}
+		})
 	}
 }
 

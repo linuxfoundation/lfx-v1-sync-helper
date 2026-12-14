@@ -607,8 +607,8 @@ Each event type has its own durable NACK `Consumer`, defined in this chart (`nat
 
 | Flag | Consumer | Filter subject | v1 change |
 | --- | --- | --- | --- |
-| `IDENTITY_EMAIL_ADDED_SYNC_ENABLED` | `v1-sync-helper-identity-email-added` | `lfx-events.identity.email_added` | Inserts or reactivates the alternate email (active, verified) |
-| `IDENTITY_EMAIL_REMOVED_SYNC_ENABLED` | `v1-sync-helper-identity-email-removed` | `lfx-events.identity.email_removed` | Deactivates the alternate email; if it is still the v1 primary, first moves the v1 primary to the v2 primary |
+| `IDENTITY_EMAIL_ADDED_SYNC_ENABLED` | `v1-sync-helper-identity-email-added` | `lfx-events.identity.email_added` | Inserts or reactivates the email (active, verified); restores v2's verified primary first if v1 has none |
+| `IDENTITY_EMAIL_REMOVED_SYNC_ENABLED` | `v1-sync-helper-identity-email-removed` | `lfx-events.identity.email_removed` | Deactivates the alternate email; first ensures v1 has exactly v2's active, verified primary when available, including retries after the removed row was already demoted |
 | `IDENTITY_PRIMARY_EMAIL_SYNC_ENABLED` | `v1-sync-helper-identity-primary-email-changed` | `lfx-events.identity.primary_email_changed` | Promotes the new primary and demotes every other primary row |
 | `IDENTITY_MEETING_EMAIL_SYNC_ENABLED` | `v1-sync-helper-identity-meeting-email-changed` | `lfx-events.identity.meeting_email_changed` | Sets, changes or deletes the `Meeting` email preference |
 

@@ -110,6 +110,8 @@ func findV1Email(emails []v1UserEmail, address string) *v1UserEmail {
 // that promoted its address but has not demoted the old one yet), the event
 // is retried later: user-service validates the primary count of every
 // stored row on PATCH /emails and would reject the write with a 400.
+// With no v1 primary, first restore v2's verified primary so the bulk write
+// can succeed without depending on a separate primary-change event.
 func processEmailAdded(ctx context.Context, evt identityEvent) error {
 	log := identityHandlerLog(evt, "email_added")
 	email, err := decodeIdentityEmail(evt)
@@ -146,6 +148,19 @@ func processEmailAdded(ctx context.Context, evt identityEvent) error {
 	if countV1Primaries(emails) > 1 {
 		return fmt.Errorf("%w: v1 has more than one primary row; a primary change is still pending", errIdentityRetryLater)
 	}
+	if countV1Primaries(emails) == 0 {
+		v2Primary := account.Verified[account.Primary]
+		if v2Primary == "" {
+			return fmt.Errorf("%w: v1 has no primary row and v2 has no verified primary", errIdentityRetryLater)
+		}
+		primaryRow, _, err := convergeV1Primary(ctx, sfid, emails, v2Primary, log)
+		if err != nil {
+			return fmt.Errorf("restore the v1 primary before addition: %w", err)
+		}
+		if primaryRow == nil || strings.EqualFold(address, v2Primary) {
+			return nil
+		}
+	}
 	if err := patchV1UserEmails(ctx, sfid, []v1EmailPatch{{
 		EmailAddress: address,
 		Active:       boolPtr(true),
@@ -159,12 +174,11 @@ func processEmailAdded(ctx context.Context, evt identityEvent) error {
 
 // processEmailRemoved applies lfx-events.identity.email_removed: the v1 row
 // is deactivated (Active false). It is stale when v2 holds the address as
-// verified again. A row that is still primary in v1 cannot be deactivated
-// first: the v1 primary is moved to v2's current primary (as
-// processPrimaryEmailChanged does), then the row is deactivated. This does
-// not wait for a primary_email_changed event, which may lag, be paused, or
-// never come (v1 and v2 already disagreed on the primary before the removal).
-// The event is retried later only when v2 has no verified primary to move to.
+// verified again. Before deactivation, v1's primary is converged to v2's
+// current verified primary when available, even if a failed earlier attempt
+// already demoted the removed row. This does not wait for a separate
+// primary_email_changed event. If the removed row is still primary and v2
+// has no verified primary to move to, the event is retried later.
 func processEmailRemoved(ctx context.Context, evt identityEvent) error {
 	log := identityHandlerLog(evt, "email_removed")
 	email, err := decodeIdentityEmail(evt)
@@ -195,11 +209,11 @@ func processEmailRemoved(ctx context.Context, evt identityEvent) error {
 		log.DebugContext(ctx, "v1 has no active row for the removed address, nothing to write")
 		return nil
 	}
-	if row.IsPrimary {
-		// The removed address is not verified in v2 (checked above), so a
-		// verified v2 primary is always another address.
-		v2Primary := account.Verified[account.Primary]
-		if account.Primary == "" || v2Primary == "" {
+	v2Primary := account.Verified[account.Primary]
+	primaryRow := findV1Email(emails, v2Primary)
+	if row.IsPrimary || (v2Primary != "" && (primaryRow == nil || !primaryRow.IsPrimary || !primaryRow.Active || !primaryRow.IsVerified || countV1Primaries(emails) != 1)) {
+		// A retry must finish the whole primary move, not just demote this row.
+		if v2Primary == "" {
 			return fmt.Errorf("%w: removed address is still primary in v1 and v2 has no verified primary", errIdentityRetryLater)
 		}
 		primaryRow, demoted, err := convergeV1Primary(ctx, sfid, emails, v2Primary, log)
