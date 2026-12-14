@@ -375,14 +375,14 @@ Boot ordering (`main.go`): NATS + KV bucket handles → when a one-shot flag is 
   6. it has never logged in: `logins_count` 0 or absent and no `last_login` (`has_logged_in`);
   7. `app_metadata.system_managed` is not true (`system_managed`).
 
-  More than one `email|` user is refused as `multiple_email_users`. A refusal is ERROR-logged (`auth0_user_id`, `email`, `candidate_user_id`, `reason`), makes no Update or Link call, and returns `errEmailUserNotAdoptable`. Verified and unverified stubs are both adoptable. Unlike auth-service's `isOrphanedEmailStub`, there is no minimum age, because the stub is verified and linked rather than deleted.
+  More than one `email|` user is refused as `multiple_email_users`. A refusal is ERROR-logged (`auth0_user_id`, `email`, `reason`, and `candidate_user_id`, or `candidate_count` for `multiple_email_users`), makes no Update or Link call, and returns `errEmailUserNotAdoptable`. Verified and unverified stubs are both adoptable. Unlike auth-service's `isOrphanedEmailStub`, there is no minimum age, because the stub is verified and linked rather than deleted.
 - **Verify, then link:** an adoptable unverified stub gets `PATCH email_verified=true` (no `connection`, since it is a primary user) before the link. The Update is not rolled back if the link fails. The next run finds the same stub, now verified and still never logged in, and links it. A fresh-read or Update error is wrapped with `%w`, so `isRetryableAuth0Error` still retries 429, 5xx and network errors.
 - **Unverified linked identities are reported, not repaired:** an email identity is verified only when `profileData.email_verified` is a JSON boolean true (`emailIdentityVerified`). `errLinkedEmailUnverified` is returned, with an ERROR log carrying `linked_identity_user_id` and `stage`, in three cases:
   - the primary already holds the address unverified (`stage=already_linked`);
   - the Lucene search finds it unverified on this primary (`stage=already_linked`);
   - the identities returned by `Link` show it unverified (`stage=after_link`).
 
-  An empty Link response counts as success. A Lucene match on another user still returns `(true, nil)`.
+  An empty Link response counts as success. A Lucene match on another user still returns `(true, nil)`. A 409 from `Link` is treated as already linked and returns `(true, nil)` without reading the identity; if that identity is unverified, the next run for the user reports it at `stage=already_linked`.
 - **Callers:** neither sentinel is a `management.Error`, so both are non-retryable. The live handler (`linkAlternateEmailToAuth0`) logs and ACKs, and the backfill (`syncSingleUser`, `--sync-user`/`--sync-users-file`) counts the user as failed. Users whose identities were linked unverified before this change will log `errLinkedEmailUnverified` on every event and backfill run until repaired.
 - **Manual repair** for `errLinkedEmailUnverified`: unlink the identity, set `email_verified=true` on the detached `email|` user, then relink (or re-run the user's sync). There is no automatic repair: a failure between the steps would leave the address unlinked.
 - **No stub deletion:** the helper's M2M grant has no `delete:users` (auth0-terraform), so it never deletes or recreates stubs the way auth-service does.

@@ -467,11 +467,14 @@ func emailIdentityVerified(identity *management.UserIdentity) bool {
 
 // emailUserAdoptability reports whether a pre-existing email-connection user,
 // freshly read from Auth0, is an unclaimed stub that may be verified and linked
-// to the primary account for email. It mirrors auth-service's
+// to the primary account for email. It is based on auth-service's
 // isOrphanedEmailStub (lfx-v2-auth-service internal/infrastructure/auth0/user.go)
-// without its minimum-age and unverified-only rules: a stub nobody has logged
-// into is adoptable whether or not it is verified. When the user is refused,
-// the second return value names the first rule it failed.
+// but differs both ways. It drops the minimum-age and unverified-only rules, so
+// a stub nobody has logged into is adoptable whether or not it is verified. It
+// adds two refusals auth-service does not have: blocked users and users who
+// have logged in. Keep these two refusals when aligning it with auth-service.
+// When the user is refused, the second return value names the first rule it
+// failed.
 func emailUserAdoptability(user *management.User, email string) (bool, string) {
 	if !strings.HasPrefix(user.GetID(), "email|") {
 		return false, adoptRefusedNotEmailConnectionUser
@@ -571,13 +574,16 @@ func adoptExistingEmailUser(ctx context.Context, primaryAuth0ID, email string) (
 // made (lfx-self-serve-ops#1934).
 //
 // It is idempotent: if the email is already linked to this user as a verified
-// identity, or is linked to another user, it returns (true, nil). If it is
-// linked to this user but unverified, before or after the link call, it returns
-// errLinkedEmailUnverified instead of success. Both sentinels are
-// non-retryable: callers log them, and the live handler ACKs while the backfill
-// counts the user as failed. The returned bool is false only for the no-op skip
-// cases (blocked account, or email matching the primary account's own email)
-// and on error.
+// identity, or is linked to another user, it returns (true, nil). If the
+// primary's identities, the linked-email search or the link response show it
+// linked to this user but unverified, it returns errLinkedEmailUnverified
+// instead of success. A 409 from the link call is treated as already linked
+// and returns (true, nil) without reading the identity; if that identity is
+// unverified, the next run reports it from the identities check. Both
+// sentinels are non-retryable: callers log them, and the live handler ACKs
+// while the backfill counts the user as failed. The returned bool is false
+// only for the no-op skip cases (blocked account, or email matching the
+// primary account's own email) and on error.
 func linkEmailIdentity(ctx context.Context, primaryUser *management.User, email string) (bool, error) {
 	primaryAuth0ID := primaryUser.GetID()
 
