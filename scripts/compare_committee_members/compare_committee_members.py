@@ -50,6 +50,7 @@ import argparse
 import collections
 import concurrent.futures as cf
 import datetime as dt
+import hashlib
 import json
 import os
 import pathlib
@@ -110,6 +111,11 @@ class ApiError(Exception):
     pass
 
 
+# Errors from a failed call or an unexpected API response shape: they mark one
+# committee or project as `error` instead of ending the run.
+BAD_DATA = (ApiError, KeyError, TypeError, AttributeError, ValueError)
+
+
 def log(*a):
     print(*a, file=sys.stderr, flush=True)
 
@@ -158,13 +164,15 @@ def v1_view(m):
         "email": s(m.get("Email")),
         "username": s(m.get("Username")),
         "job_title": s(m.get("Title")),
-        "role": s(m.get("Role")),
+        "role": "" if m.get("Role") is None else str(m.get("Role")),
         "role_start": s(m.get("RoleStartDate")),
         "role_end": s(m.get("RoleEndDate")),
         "voting_status": s(m.get("VotingStatus")),
         "voting_start": s(m.get("VotingStartDate")),
         "voting_end": s(m.get("VotingEndDate")),
-        "appointed_by": s(m.get("AppointedBy")),
+        "appointed_by": (
+            "" if m.get("AppointedBy") is None else str(m.get("AppointedBy"))
+        ),
         "status": s(m.get("Status")),
     }
 
@@ -196,13 +204,14 @@ def norm_name(v):
 
 
 def mapped_role(v1_role):
-    """What the sync helper writes to v2 for a v1 role__c."""
-    r = s(v1_role)
+    """What the sync helper writes to v2 for a v1 role__c. Like the Go
+    allowlist lookup, the value is not trimmed first."""
+    r = "" if v1_role is None else str(v1_role)
     return r if r in ALLOWED_ROLES else "None"
 
 
 def mapped_appointed_by(v1_value):
-    a = s(v1_value)
+    a = "" if v1_value is None else str(v1_value)
     return a if a in ALLOWED_APPOINTED_BY else "None"
 
 
@@ -252,6 +261,14 @@ def field_equal(field, v1v, v2v):
 def tag_field(field, v1v, v2v, v2_member, v1_member=None):
     """Classify a field difference as real or a known sync-helper gap."""
     v1_member = v1_member or {}
+    if (
+        field in ("voting_start", "voting_end")
+        and not none_empty(v1_member.get("voting_status"))
+        and not none_empty(v2_member.get("voting_status"))
+    ):
+        # v1->v2 writes the voting block only when voting_status__c is set
+        # (handlers_committees.go), so dates without a status never reach v2.
+        return "known-gap:voting-dates-without-status"
     if field == "voting_start" and s(v1v) and not s(v2v):
         # lfx-v1-sync-helper#256 reads votind_start_date__c; existing members not backfilled.
         return "known-gap:voting-start-not-backfilled"
@@ -291,7 +308,9 @@ def compare_rosters(v1_rows, v2_rows):
         by2[norm_email(v["email"])].append(v)
 
     for email in sorted(set(by1) | set(by2)):
-        a, b = by1.get(email, []), by2.get(email, [])
+        # sorted so duplicate emails always compare the same row, whatever the API order
+        a = sorted(by1.get(email, []), key=lambda v: v["record_id"])
+        b = sorted(by2.get(email, []), key=lambda v: v["uid"])
         if not email:
             for v in a:
                 findings.append(
@@ -435,8 +454,11 @@ def match_committees(v2_committees, v1_tree):
     v1_left = list(v1_tree)
     pairs, v2_left = [], []
     for c in sorted(v2_committees, key=lambda c: s(c.get("uid"))):
-        hit = next((v for v in v1_left if v.get("Name") == c.get("name")), None)
-        how = "exact"
+        exact = [v for v in v1_left if v.get("Name") == c.get("name")]
+        if len(exact) > 1:
+            v2_left.append(c)
+            continue
+        hit, how = (exact[0] if exact else None), "exact"
         if hit is None:
             cands = [
                 v
@@ -454,9 +476,9 @@ def match_committees(v2_committees, v1_tree):
 
 def flatten_tree(committees):
     out = []
-    stack = list(committees or [])
+    stack = collections.deque(committees or [])
     while stack:
-        c = stack.pop(0)
+        c = stack.popleft()
         out.append(c)
         stack.extend(c.get("Subcommittees") or [])
     return out
@@ -470,7 +492,11 @@ def finding_key(line, f):
             f["kind"],
             f.get("field", ""),
             # blank-email rows have no email; keep them distinct by record
-            s(f.get("v1")) if not f.get("email") and f["kind"] == "v1_only" else "",
+            (
+                s(f.get("v1") if f["kind"] == "v1_only" else f.get("v2"))
+                if not f.get("email") and f["kind"] in ("v1_only", "v2_only")
+                else ""
+            ),
         ]
     )
 
@@ -482,6 +508,22 @@ def committee_key(v2uid=None, v1id=None):
 # --------------------------------------------------------------------------
 # HTTP (GET only; one token shared by every thread)
 # --------------------------------------------------------------------------
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: urllib would resend the Authorization header to the
+    new location, whatever its host or scheme. These APIs do not redirect."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def seg(v):
+    """One URL path segment from an API value, escaped so it cannot change the path."""
+    t = s(v)
+    if not t:
+        raise ApiError("empty id in a request path")
+    return urllib.parse.quote(t, safe="")
+
+
 class Http:
     def __init__(self, v1_base=V1_BASE, v2_base=V2_BASE):
         for base in (v1_base, v2_base):
@@ -490,6 +532,7 @@ class Http:
         self.v1_base, self.v2_base = v1_base.rstrip("/"), v2_base.rstrip("/")
         self._tok, self._tok_at = None, 0.0
         self._lock = threading.Lock()
+        self._opener = urllib.request.build_opener(_NoRedirect)
         self.calls = collections.Counter()
 
     def token(self, force=False, seen=None):
@@ -541,8 +584,8 @@ class Http:
             with self._lock:
                 self.calls[side] += 1
             try:
-                # base URLs are checked to be https in __init__
-                with urllib.request.urlopen(req, timeout=90) as r:  # nosec B310
+                # base URLs are checked to be https in __init__; no redirects
+                with self._opener.open(req, timeout=90) as r:  # nosec B310
                     body = r.read()
                     return r.status, (json.loads(body) if body else None)
             except urllib.error.HTTPError as e:
@@ -552,7 +595,11 @@ class Http:
                     continue
                 if e.code in (429, 500, 502, 503, 504) and attempt < retries:
                     attempt += 1
-                    time.sleep(min(30, 2**attempt))
+                    wait = min(30, 2**attempt)
+                    after = (e.headers or {}).get("Retry-After", "")
+                    if e.code == 429 and after.isdigit():
+                        wait = min(60, int(after))
+                    time.sleep(wait)
                     continue
                 return e.code, None
             except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
@@ -590,7 +637,7 @@ class Http:
         d = (
             self.get_ok(
                 "v1",
-                f"project-service/v2/projects/{project_id}/committees",
+                f"project-service/v2/projects/{seg(project_id)}/committees",
                 {"pageSize": V1_TREE_PAGE, "offset": 0},
             )
             or {}
@@ -604,16 +651,24 @@ class Http:
         return tree, max(0, (total or 0) - len(tree))
 
     def v2_query(self, params):
-        out, tok = [], None
+        out, tok, seen = [], None, set()
         while True:
             q = [("v", "1"), ("page_size", str(V2_PAGE))] + list(params)
             if tok:
                 q.append(("page_token", tok))
             d = self.get_ok("v2", "/query/resources?" + urllib.parse.urlencode(q)) or {}
-            out.extend(r.get("data") or {} for r in d.get("resources") or [])
+            for r in d.get("resources") or []:
+                data = r.get("data") or {}
+                if s(data.get("uid")):
+                    out.append(data)
+                else:
+                    log("  skipped a v2 resource with no uid")
             tok = d.get("page_token")
             if not tok:
                 return out
+            if tok in seen:
+                raise ApiError("v2 query repeated a page_token")
+            seen.add(tok)
 
 
 # --------------------------------------------------------------------------
@@ -640,6 +695,19 @@ def resolve_run(name):
     if not (p / "committees.jsonl").exists():
         raise SystemExit(f"not a run directory: {p}")
     return p
+
+
+def cache_file(dd, v1_base, v2_base):
+    """The committee pairing cache for one pair of API bases."""
+    if (v1_base, v2_base) == (V1_BASE, V2_BASE):
+        return dd / "cache" / "committee-map.json"
+    h = hashlib.sha256(f"{v1_base} {v2_base}".encode()).hexdigest()[:12]
+    return dd / "cache" / f"committee-map-{h}.json"
+
+
+def run_bases(run):
+    meta = load_json(run / "meta.json", {})
+    return meta.get("v1_base"), meta.get("v2_base")
 
 
 def load_json(path, default):
@@ -684,11 +752,21 @@ def git_sha():
 def cmd_run(args):
     dd = data_dir()
     started = time.time()
-    run_dir = dd / "runs" / dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
-    run_dir.mkdir(mode=0o700)
     http = Http(args.v1_base, args.v2_base)
-    cache_path = dd / "cache" / "committee-map.json"
-    cache = {} if args.refresh_map else load_json(cache_path, {})
+    prev = resolve_run(args.recheck) if args.recheck else None
+    if prev and run_bases(prev) != (http.v1_base, http.v2_base):
+        raise ApiError(f"{prev.name} was run against other API bases")
+    stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+    run_dir = dd / "runs" / stamp
+    n = 1
+    while run_dir.exists():
+        n += 1
+        run_dir = dd / "runs" / f"{stamp}-{n}"
+    run_dir.mkdir(mode=0o700)
+    cache_path = cache_file(dd, http.v1_base, http.v2_base)
+    # a full run rebuilds the pairing cache, so stale pairs do not survive it
+    full_run = not (args.committee or args.recheck)
+    cache = {} if args.refresh_map or full_run else load_json(cache_path, {})
     cache_lock = threading.Lock()
 
     log("listing v2 committees ...")
@@ -698,8 +776,7 @@ def cmd_run(args):
     scope = None
     if args.committee:
         scope = set(args.committee)
-    elif args.recheck:
-        prev = resolve_run(args.recheck)
+    elif prev:
         scope = {
             ln["committee_uid"]
             for ln in read_lines(prev)
@@ -795,6 +872,9 @@ def cmd_run(args):
         ]
         slug, proj = v1_project(slugs)
         if proj is None:
+            with cache_lock:
+                for c in all_v2:
+                    cache.pop(c["uid"], None)
             for c in comms:
                 line = base_line(c)
                 line.update(
@@ -812,6 +892,10 @@ def cmd_run(args):
         # so v1-only committees are judged against all of its v2 committees.
         pairs, v2_left, v1_left = match_committees(all_v2, tree)
         in_scope = {c["uid"] for c in comms}
+        names = collections.Counter(v.get("Name") for v in tree)
+        with cache_lock:
+            for c in v2_left:
+                cache.pop(c["uid"], None)
         res = []
         for c, v1c, how in pairs:
             with cache_lock:
@@ -827,7 +911,11 @@ def cmd_run(args):
                 line = base_line(c, v1p=pid)
                 line.update(
                     status="unpaired_v2",
-                    reason="no v1 committee with this name"
+                    reason=(
+                        "several v1 committees have this name"
+                        if names[c.get("name")] > 1
+                        else "no v1 committee with this name"
+                    )
                     + (
                         f" (v1 API omits {hidden} of this project's committees)"
                         if hidden
@@ -853,20 +941,24 @@ def cmd_run(args):
         line["pairing"] = how
         try:
             v1_rows = http.v1_paged(
-                f"project-service/v2/projects/{pid}/committees/{s(v1c['ID'])}/members"
+                f"project-service/v2/projects/{seg(pid)}/committees/{seg(v1c['ID'])}/members"
             )
-            st, v2_rows = http.get("v2", f"/committees/{c['uid']}/members", {"v": "1"})
+            st, v2_rows = http.get(
+                "v2", f"/committees/{seg(c['uid'])}/members", {"v": "1"}
+            )
             if st == 404:
                 line.update(status="error", error="v2 committee not found")
                 return emit(line)
             if st != 200:
                 raise ApiError(f"v2 members HTTP {st}")
-            if not isinstance(v2_rows, list):
-                raise ApiError("v2 members response is not a list")
-        except ApiError as e:
-            line.update(status="error", error=str(e))
+            if not isinstance(v2_rows, list) or not all(
+                isinstance(m, dict) for m in v2_rows
+            ):
+                raise ApiError("v2 members response is not a list of objects")
+            findings, stats = compare_rosters(v1_rows, v2_rows)
+        except BAD_DATA as e:  # one bad committee must not end the run
+            line.update(status="error", error=f"{type(e).__name__}: {e}")
             return emit(line)
-        findings, stats = compare_rosters(v1_rows, v2_rows)
         line.update(stats)
         line["findings"] = findings
         line["status"] = (
@@ -890,7 +982,7 @@ def cmd_run(args):
             _pkey, comms = futs[f]
             try:
                 pairs.extend(f.result())
-            except ApiError as e:
+            except BAD_DATA as e:  # one bad project must not end the run
                 for c in comms:
                     line = base_line(c)
                     line.update(
@@ -908,7 +1000,7 @@ def cmd_run(args):
         "started": dt.datetime.fromtimestamp(started, dt.UTC).isoformat(),
         "seconds": round(time.time() - started),
         "mode": "full" if full else ("recheck" if args.recheck else "committees"),
-        "recheck_of": resolve_run(args.recheck).name if args.recheck else None,
+        "recheck_of": prev.name if prev else None,
         "scope_committees": len(committees),
         "status_counts": dict(counters),
         "v1_committees_omitted_by_api": hidden_by_project,
@@ -928,6 +1020,11 @@ def cmd_run(args):
 # --------------------------------------------------------------------------
 # summary
 # --------------------------------------------------------------------------
+def md(v):
+    """A value safe inside a Markdown table cell."""
+    return re.sub(r"\s+", " ", s(v)).replace("|", "\\|")
+
+
 def write_summary(run_dir):
     lines = read_lines(run_dir)
     meta = load_json(run_dir / "meta.json", {})
@@ -1006,7 +1103,7 @@ def write_summary(run_dir):
         "| Project | Findings |",
         "|---|---|",
     ]
-    r += [f"| {p} | {n} |" for p, n in by_project.most_common(25)]
+    r += [f"| {md(p)} | {n} |" for p, n in by_project.most_common(25)]
     r += [
         "",
         "## Committees with the most real findings",
@@ -1014,7 +1111,7 @@ def write_summary(run_dir):
         "| Findings | Project | Committee | v2 UID |",
         "|---|---|---|---|",
     ]
-    r += [f"| {n} | {p} | {nm} | {u} |" for n, p, nm, u in worst[:40]]
+    r += [f"| {n} | {md(p)} | {md(nm)} | {u} |" for n, p, nm, u in worst[:40]]
     errs = [ln for ln in lines if ln["status"] in ("error", "unpaired_v2")]
     if errs:
         r += [
@@ -1025,7 +1122,8 @@ def write_summary(run_dir):
             "|---|---|---|---|",
         ]
         r += [
-            f"| {ln['status']} | {ln['project_slug']} | {ln['name']} | {ln.get('error') or ln.get('reason', '')} |"
+            f"| {ln['status']} | {md(ln['project_slug'])} | {md(ln['name'])} "
+            f"| {md(ln.get('error') or ln.get('reason', ''))} |"
             for ln in errs[:200]
         ]
     (run_dir / "summary.md").write_text("\n".join(r) + "\n")
@@ -1063,25 +1161,37 @@ def index_findings(lines):
 
 def drift(old_lines, new_lines):
     """Compare findings of two runs. Only committees present in the new run are
-    in scope, so a recheck does not report unchecked committees as fixed."""
+    in scope, so a recheck does not report unchecked committees as fixed. A
+    committee that errored in the new run was not checked either: its old
+    findings are reported as unchecked, not fixed."""
     scope = {ln["key"] for ln in new_lines}
-    old = {k: v for k, v in index_findings(old_lines).items() if v[0]["key"] in scope}
+    errored = {ln["key"] for ln in new_lines if ln["status"] == "error"}
+    old_all = index_findings(old_lines)
+    old = {
+        k: v
+        for k, v in old_all.items()
+        if v[0]["key"] in scope and v[0]["key"] not in errored
+    }
     new = index_findings(new_lines)
+    unchecked = sorted(k for k, v in old_all.items() if v[0]["key"] in errored)
     return {
-        "new": sorted(set(new) - set(old)),
+        "new": sorted(set(new) - set(old) - set(unchecked)),
         "fixed": sorted(set(old) - set(new)),
         "persisting": sorted(set(new) & set(old)),
-        "_old": old,
+        "unchecked": unchecked,
+        "_old": old_all,
         "_new": new,
     }
 
 
 def cmd_diff(args):
     old_run, new_run = resolve_run(args.old), resolve_run(args.new)
+    if run_bases(old_run) != run_bases(new_run):
+        raise ApiError("the two runs used different API bases")
     d = drift(read_lines(old_run), read_lines(new_run))
     rows = []
-    for state in ("new", "fixed", "persisting"):
-        src = d["_new"] if state != "fixed" else d["_old"]
+    for state in ("new", "fixed", "persisting", "unchecked"):
+        src = d["_new"] if state in ("new", "persisting") else d["_old"]
         for k in d[state]:
             ln, f = src[k]
             rows.append(
@@ -1110,7 +1220,9 @@ def cmd_diff(args):
         "",
         (
             f"New {len(d['new'])}, fixed {len(d['fixed'])}, "
-            f"persisting {len(d['persisting'])} (scope: committees in {new_run.name})."
+            f"persisting {len(d['persisting'])}, unchecked {len(d['unchecked'])} "
+            f"(scope: committees in {new_run.name}; unchecked = old findings on "
+            "committees that errored in it)."
         ),
         "",
         "| State | Tag | Field / kind | Findings |",
@@ -1124,7 +1236,8 @@ def cmd_diff(args):
     os.chmod(new_run / "drift.md", 0o600)
     log(f"wrote {new_run / 'drift.md'}")
     print(
-        f"new {len(d['new'])}, fixed {len(d['fixed'])}, persisting {len(d['persisting'])}"
+        f"new {len(d['new'])}, fixed {len(d['fixed'])}, "
+        f"persisting {len(d['persisting'])}, unchecked {len(d['unchecked'])}"
     )
     return 0
 

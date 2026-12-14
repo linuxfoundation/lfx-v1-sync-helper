@@ -3,7 +3,7 @@
 
 # compare_committee_members
 
-A repeatable, read-only check that every committee roster in PCC (LFX v1) matches its LFX v2 counterpart. It sends only HTTP GET requests, using the token from `lfx auth token`, to the v1 API gateway and the v2 LFX API. It uses no NATS, Postgres, OpenSearch client or kubectl, and it makes no writes.
+A repeatable, read-only check that every committee roster in PCC (LFX v1) matches its LFX v2 counterpart. It sends only HTTP GET requests, using the token from `lfx auth token`, to the v1 API gateway and the v2 LFX API. It refuses redirects, so the token never goes to another host, and escapes every ID it puts in a request path. It uses no NATS, Postgres, OpenSearch client or kubectl, and it makes no writes.
 
 Log in first with `lfx auth login`, then:
 
@@ -23,6 +23,7 @@ Run data contains member emails and names. It is written only under `~/.local/sh
 
 ```text
 cache/committee-map.json   confirmed v2 committee → v1 project/committee pairs
+                           (committee-map-<hash>.json for non-default --v1-base/--v2-base)
 runs/<UTC timestamp>/
   committees.jsonl         one line per committee: status, counts, findings
   meta.json                mode, duration, HTTP call counts, tool git SHA
@@ -46,9 +47,9 @@ Each committee line has one of these statuses:
 Committees are paired in two steps:
 
 1. v2 committees are grouped by `project_uid`, and each slug seen on that project's committees is tried, most common first, against `project-service/v1/projects?slug=`. A committee's indexed `project_slug` is set only when the committee is written, so it can be stale after a project slug rename.
-2. The v1 committee tree is flattened, and committees are matched by name: an exact match first, then a trimmed, case-insensitive match. An ambiguous loose match is left unpaired.
+2. The v1 committee tree is flattened, and committees are matched by name: an exact match first, then a trimmed, case-insensitive match. A name that several v1 committees share is left unpaired rather than guessed.
 
-Confirmed pairs are cached, so `--committee` and `--recheck` runs skip the project and tree calls.
+Confirmed pairs are cached, so `--committee` and `--recheck` runs skip the project and tree calls. A full run rebuilds the cache, and a scoped run drops the pair of any committee it finds unpaired. The cache is kept per pair of API bases, and `--recheck` and `diff` refuse runs made against different bases.
 
 Members are paired by email, trimmed and lowercased, within a committee pair. A member left on one side is then cross-checked by username (case-insensitive) against the other side's roster; see `known-gap:alternate-email`.
 
@@ -59,10 +60,10 @@ The comparison follows the v1 → v2 mapping in `handlers_committees.go` (`mapV1
 | v1 | v2 | Treated as equal |
 |---|---|---|
 | `FirstName`, `LastName`, `Username`, `Title` | `first_name`, `last_name`, `username`, `job_title` | Values match after trimming. |
-| `Role` | `role.name` | A role outside the allowlist counts as `None`. Empty and `None` are equal. |
+| `Role` | `role.name` | A role outside the allowlist counts as `None`; as in the sync helper, the value is not trimmed before the lookup. Empty and `None` are equal. |
 | `RoleStartDate`, `RoleEndDate`, `VotingStartDate`, `VotingEndDate` | the matching dates | The first 10 characters match. The Go zero time `0001-01-01` counts as empty. |
 | `VotingStatus` | `voting.status` | An empty v2 status equals v1 empty, `None` or `Observer`. |
-| `AppointedBy` | `appointed_by` | A value outside the allowlist counts as `None`. |
+| `AppointedBy` | `appointed_by` | A value outside the allowlist, untrimmed, counts as `None`. |
 | `Status` | `status` | Empty counts as `Active`. |
 
 Emails that differ only in case are reported as `email_case`.
@@ -78,6 +79,7 @@ A finding is either `real` or one of the known sync-helper gaps below. Known gap
 | `known-gap:blank-email` | v1 member with no email. The sync helper skips it. |
 | `known-gap:duplicate-email` | Several v1 rows with one email on a committee. v2 rejects the duplicates with a 409. |
 | `known-gap:voting-start-not-backfilled` | v1 `votind_start_date__c` is set but v2 is empty. Fixed for new writes in #256; existing members have not been backfilled. |
+| `known-gap:voting-dates-without-status` | Voting dates differ on a member whose voting status is empty or `None` on both sides. v1 → v2 writes the voting block only when `voting_status__c` is set. |
 | `known-gap:role-dates-without-role` | Role dates differ on a member whose role is empty or `None` on both sides. v1 → v2 maps role dates only when `role__c` is set, and v1 doesn't keep role dates that v2 sends with a `None` role. |
 | `known-gap:alternate-email` | A member on one side only whose username is on the other side's roster under a different email: the same LF account, added with another of its emails. The finding lists the other side's email(s) in `matched_emails`. v2 can hold such a person twice, v1 once. |
 | `known-gap:username-invalid` | The v1 username contains a space or `@`, so the sync helper doesn't send it. |
@@ -85,7 +87,7 @@ A finding is either `real` or one of the known sync-helper gaps below. Known gap
 
 ## Tracking drift
 
-`diff OLD NEW` matches findings on the key committee + email + kind + field, and reports each as new, fixed or persisting. Only committees present in `NEW` are in scope, so diffing a `--recheck` run against a full run never reports unchecked committees as fixed.
+`diff OLD NEW` matches findings on the key committee + email + kind + field, and reports each as new, fixed or persisting. Only committees present in `NEW` are in scope, so diffing a `--recheck` run against a full run never reports unchecked committees as fixed. Findings on a committee that errored in `NEW` are reported as unchecked, not fixed.
 
 Typical loop:
 

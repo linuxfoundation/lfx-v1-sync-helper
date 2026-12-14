@@ -3,7 +3,12 @@
 
 """Offline tests for compare_committee_members (placeholder people, example.com emails)."""
 
+import http.client
+import io
 import unittest
+import urllib.error
+import urllib.request
+import urllib.response
 
 import compare_committee_members as ccm
 
@@ -210,6 +215,34 @@ class CompareRosters(unittest.TestCase):
             fields(f), {("field", "role_start", "known-gap:role-dates-without-role")}
         )
 
+    def test_voting_dates_without_status(self):
+        f, _ = ccm.compare_rosters(
+            [v1_row(1, VotingStatus="None")], [v2_member(1, voting=None)]
+        )
+        self.assertEqual(
+            fields(f),
+            {
+                ("field", "voting_start", "known-gap:voting-dates-without-status"),
+                ("field", "voting_end", "known-gap:voting-dates-without-status"),
+            },
+        )
+
+    def test_role_allowlist_is_not_trimmed(self):
+        # Go looks up the raw value, so "Chair " is written to v2 as None
+        f, _ = ccm.compare_rosters(
+            [v1_row(1, Role="Chair ", RoleStartDate=None)],
+            [v2_member(1, role={"name": "None"})],
+        )
+        self.assertEqual(f, [])
+
+    def test_duplicate_email_compares_lowest_record(self):
+        rows = [v1_row(1, ID=REC.format(9), Title="Director"), v1_row(1)]
+        for order in (rows, rows[::-1]):
+            f, _ = ccm.compare_rosters(order, [v2_member(1)])
+            self.assertEqual(
+                fields(f), {("duplicate_email", "v1", "known-gap:duplicate-email")}
+            )
+
     def test_real_field_difference(self):
         f, _ = ccm.compare_rosters([v1_row(1, Title="Director")], [v2_member(1)])
         self.assertEqual(fields(f), {("field", "job_title", "real")})
@@ -239,6 +272,15 @@ class MatchCommittees(unittest.TestCase):
         )
         self.assertEqual([c["uid"] for c in v2_left], ["c"])
         self.assertEqual([v["ID"] for v in v1_left], ["3"])
+
+    def test_ambiguous_exact_match_is_unpaired(self):
+        pairs, v2_left, v1_left = ccm.match_committees(
+            [{"uid": "a", "name": "TSC"}],
+            [{"ID": "1", "Name": "TSC"}, {"ID": "2", "Name": "TSC"}],
+        )
+        self.assertEqual(pairs, [])
+        self.assertEqual([c["uid"] for c in v2_left], ["a"])
+        self.assertEqual(len(v1_left), 2)
 
     def test_ambiguous_loose_match_is_unpaired(self):
         pairs, v2_left, _ = ccm.match_committees(
@@ -271,6 +313,46 @@ def finding(email, field="job_title"):
     }
 
 
+class FindingKey(unittest.TestCase):
+    def test_blank_email_v2_only_rows_stay_distinct(self):
+        ln = line("u1", [])
+        keys = {
+            ccm.finding_key(ln, {"kind": "v2_only", "field": "", "email": "", "v2": u})
+            for u in ("x", "y")
+        }
+        self.assertEqual(len(keys), 2)
+
+
+class Http(unittest.TestCase):
+    def test_path_segment_is_escaped(self):
+        self.assertEqual(ccm.seg("a/../b?x#y"), "a%2F..%2Fb%3Fx%23y")
+        with self.assertRaises(ccm.ApiError):
+            ccm.seg(" ")
+
+    def test_redirect_is_refused(self):
+        class Redirect(urllib.request.BaseHandler):
+            handler_order = 100  # answer before the real HTTPS handler
+
+            def https_open(self, req):
+                hdrs = http.client.HTTPMessage()
+                hdrs["Location"] = "http://other.example.com/"
+                resp = urllib.response.addinfourl(
+                    io.BytesIO(b""), hdrs, req.full_url, 302
+                )
+                resp.msg = "Found"
+                return resp
+
+        opener = urllib.request.build_opener(ccm._NoRedirect, Redirect)
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            opener.open("https://api.example.com/x")
+        self.assertEqual(cm.exception.code, 302)
+
+
+class Summary(unittest.TestCase):
+    def test_markdown_cell_is_escaped(self):
+        self.assertEqual(ccm.md("a | b\nc"), "a \\| b c")
+
+
 class Drift(unittest.TestCase):
     def test_new_fixed_persisting(self):
         old = [
@@ -295,6 +377,14 @@ class Drift(unittest.TestCase):
         d = ccm.drift(old, new)
         self.assertEqual(
             (len(d["new"]), len(d["fixed"]), len(d["persisting"])), (0, 0, 1)
+        )
+
+    def test_errored_committee_is_unchecked_not_fixed(self):
+        old = [line("u1", [finding("a@example.com")])]
+        new = [line("u1", [], "error")]
+        d = ccm.drift(old, new)
+        self.assertEqual(
+            (len(d["fixed"]), len(d["unchecked"]), len(d["new"])), (0, 1, 1)
         )
 
     def test_committee_level_status_tracked(self):
