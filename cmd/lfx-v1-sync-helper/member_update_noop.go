@@ -303,7 +303,7 @@ func committeeMemberPatchDiffs(p projectServiceCommitteeMemberUpdate, record map
 	}))
 	// project-management stores the voting start date in the misspelled
 	// "votind_start_date__c" column; "voting_start_date__c" is a fallback.
-	check("VotingStartDate", p.VotingStartDate != nil, date(p.VotingStartDate, "votind_start_date__c", "voting_start_date__c"))
+	check("VotingStartDate", p.VotingStartDate != nil, date(p.VotingStartDate, v1VotingStartDateColumns...))
 	check("VotingEndDate", p.VotingEndDate != nil, date(p.VotingEndDate, "voting_end_date__c"))
 	check("Agency", p.Agency != "", str("agency", p.Agency, exact))
 	check("Country", p.Country != "", str("country", p.Country, exact))

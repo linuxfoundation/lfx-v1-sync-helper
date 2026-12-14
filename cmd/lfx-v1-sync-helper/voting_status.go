@@ -54,3 +54,20 @@ func v1VotingFromV2EventData(data map[string]any) (status, startDate, endDate st
 	endDate, _ = voting["end_date"].(string)
 	return status, startDate, endDate, true
 }
+
+// v1VotingStartDateColumns lists the v1 columns that hold a member's voting
+// start date, in order of preference. project-management stores it in the
+// misspelled "votind_start_date__c" column; "voting_start_date__c" is a
+// fallback.
+var v1VotingStartDateColumns = []string{"votind_start_date__c", "voting_start_date__c"}
+
+// v1VotingStartDate returns the first non-empty string value among
+// v1VotingStartDateColumns in a v1 platform-community__c record, or "".
+func v1VotingStartDate(v1Data map[string]any) string {
+	for _, column := range v1VotingStartDateColumns {
+		if v, ok := v1Data[column].(string); ok && v != "" {
+			return v
+		}
+	}
+	return ""
+}

@@ -606,6 +606,66 @@ func TestMapV1DataToCommitteeMemberVotingNone(t *testing.T) {
 	}
 }
 
+// TestMapV1DataToCommitteeMemberVotingStartDate verifies that both member
+// mappers read the voting start date from v1's misspelled
+// "votind_start_date__c" column, falling back to "voting_start_date__c".
+func TestMapV1DataToCommitteeMemberVotingStartDate(t *testing.T) {
+	origLogger := logger
+	defer func() { logger = origLogger }()
+	logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := context.Background()
+
+	tests := []struct {
+		name    string
+		columns map[string]any
+		want    string // "" means a nil StartDate is expected
+	}{
+		{name: "votind_start_date__c only", columns: map[string]any{"votind_start_date__c": "2015-11-25"}, want: "2015-11-25"},
+		{name: "voting_start_date__c only (fallback)", columns: map[string]any{"voting_start_date__c": "2024-02-02"}, want: "2024-02-02"},
+		{name: "both, votind wins", columns: map[string]any{"votind_start_date__c": "2015-11-25", "voting_start_date__c": "2024-02-02"}, want: "2015-11-25"},
+		{name: "neither", columns: map[string]any{}, want: ""},
+		{name: "votind empty falls back", columns: map[string]any{"votind_start_date__c": "", "voting_start_date__c": "2024-02-02"}, want: "2024-02-02"},
+		{name: "votind null falls back", columns: map[string]any{"votind_start_date__c": nil, "voting_start_date__c": "2024-02-02"}, want: "2024-02-02"},
+		{name: "timestamp is truncated to date", columns: map[string]any{"votind_start_date__c": "2024-02-02T00:00:00Z"}, want: "2024-02-02"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v1Data := map[string]any{
+				"sfid":                  "a0000000-0000-0000-0000-00000000000a",
+				"collaboration_name__c": "c0000000-0000-0000-0000-000000000001",
+				"contactemail__c":       "member@example.com",
+				"voting_status__c":      "Voting Rep",
+			}
+			for k, v := range tt.columns {
+				v1Data[k] = v
+			}
+
+			create, err := mapV1DataToCommitteeMemberCreatePayload(ctx, "00000000-0000-4000-8000-0000000000c1", v1Data)
+			if err != nil {
+				t.Fatalf("create mapper: %v", err)
+			}
+			update, err := mapV1DataToCommitteeMemberUpdatePayload(ctx, "00000000-0000-4000-8000-0000000000c1", "00000000-0000-4000-8000-0000000000e1", v1Data)
+			if err != nil {
+				t.Fatalf("update mapper: %v", err)
+			}
+			if create.Voting == nil || update.Voting == nil {
+				t.Fatalf("expected Voting set, got create=%+v update=%+v", create.Voting, update.Voting)
+			}
+			for label, got := range map[string]*string{"create": create.Voting.StartDate, "update": update.Voting.StartDate} {
+				if tt.want == "" {
+					if got != nil {
+						t.Errorf("%s: StartDate = %q, want nil", label, *got)
+					}
+					continue
+				}
+				if got == nil || *got != tt.want {
+					t.Errorf("%s: StartDate = %v, want %q", label, got, tt.want)
+				}
+			}
+		})
+	}
+}
+
 // TestMapV1DataToCommitteeMemberOrganization verifies that both member mappers
 // build the organization from account__c as before: the raw account__c as
 // the ID, the account name, and a website from account_domain__c only. An
