@@ -460,10 +460,15 @@ func handleCommitteeMemberDelete(ctx context.Context, key string, sfid string, v
 	}
 	if committeeUID == "" {
 		// No committee ID and none recoverable from the reverse mapping, so
-		// the v2 delete cannot be sent. Tombstone the forward mapping anyhow.
+		// the v2 delete cannot be sent. Tombstone the forward mapping anyhow,
+		// revision-checked against the entry read above. This is also the
+		// redelivery of a gone-in-v2 legacy delete whose reverse mapping was
+		// already tombstoned, so a failure redelivers instead of leaving the
+		// forward mapping live.
 		logger.With("member_uid", mappingValue, "sfid", sfid, "key", key).WarnContext(ctx, "committee member deletion with old mapping format, deletion cannot be synced")
-		if err := tombstoneMapping(ctx, mappingKey); err != nil {
-			logger.With(errKey, err, "sfid", sfid).WarnContext(ctx, "failed to tombstone old format committee member mapping")
+		if _, err := mappingStore.Update(ctx, mappingKey, []byte(tombstoneMarker), entry.Revision); err != nil {
+			logger.With(errKey, err, "sfid", sfid).ErrorContext(ctx, "failed to tombstone old format committee member mapping; redelivering")
+			return true
 		}
 		return false
 	}

@@ -17,13 +17,16 @@ import (
 // tombstoneGoneCommitteeMemberMappings finishes a v1 → v2 member delete whose v2
 // member (or committee) no longer exists. The reverse mapping and the
 // record-sfid companion are keyed by memberUID and so are this member's; they
-// are tombstoned first, and a failure redelivers. The forward mapping goes
+// are tombstoned first, and a failure redelivers. The companion goes before
+// the reverse mapping, because a legacy bare-UID forward mapping resolves its
+// committee through the reverse mapping, so a live reverse mapping is what
+// lets a redelivery finish the companion. The forward mapping goes
 // last, with a revision check against the entry that named this member, so a
 // mapping another member claimed since is never overwritten and the forward
 // key stays live (the retry anchor) until the member's own keys are done.
 // Returns true when the event should be redelivered.
 func tombstoneGoneCommitteeMemberMappings(ctx context.Context, log *slog.Logger, forwardKey string, forward MappingEntry, memberUID string) bool {
-	for _, key := range []string{"committee_member.uid." + memberUID, committeeMemberRecordSFIDKey(memberUID)} {
+	for _, key := range []string{committeeMemberRecordSFIDKey(memberUID), "committee_member.uid." + memberUID} {
 		if err := tombstoneMapping(ctx, key); err != nil {
 			log.With(errKey, err).ErrorContext(ctx, "failed to tombstone mapping of a committee member gone in v2; redelivering")
 			return true
@@ -42,9 +45,15 @@ func tombstoneGoneCommitteeMemberMappings(ctx context.Context, log *slog.Logger,
 }
 
 // tombstoneGoneCommitteeMappings finishes a v1 → v2 committee delete whose v2
-// committee no longer exists, with the same forward revision check. Returns
+// committee no longer exists. As for members, the reverse mapping (keyed by
+// committeeUID) goes first and a failure redelivers; the forward mapping goes
+// last with a revision check, so it stays live as the retry anchor. Returns
 // true when the event should be redelivered.
 func tombstoneGoneCommitteeMappings(ctx context.Context, log *slog.Logger, forwardKey string, forward MappingEntry, committeeUID string) bool {
+	if err := tombstoneMapping(ctx, "committee.uid."+committeeUID); err != nil {
+		log.With(errKey, err).ErrorContext(ctx, "failed to tombstone committee reverse mapping of a committee gone in v2; redelivering")
+		return true
+	}
 	if _, err := mappingStore.Update(ctx, forwardKey, []byte(tombstoneMarker), forward.Revision); err != nil {
 		if errors.Is(err, ErrRevisionMismatch) {
 			log.WarnContext(ctx, "committee forward mapping changed since it was read; redelivering instead of tombstoning")
@@ -52,9 +61,6 @@ func tombstoneGoneCommitteeMappings(ctx context.Context, log *slog.Logger, forwa
 			log.With(errKey, err).ErrorContext(ctx, "failed to tombstone committee forward mapping; redelivering")
 		}
 		return true
-	}
-	if err := tombstoneMapping(ctx, "committee.uid."+committeeUID); err != nil {
-		log.With(errKey, err).ErrorContext(ctx, "failed to tombstone committee reverse mapping of a committee gone in v2 — manual reconciliation required")
 	}
 	log.InfoContext(ctx, "tombstoned mappings of committee already gone in v2")
 	return false

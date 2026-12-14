@@ -383,5 +383,84 @@ func TestCommitteeDeleteGoneKeepsReassignedForward(t *testing.T) {
 		t.Fatal("retry = false; want retry after the forward mapping changed")
 	}
 	dt.assertMapping(t, "committee.sfid."+delTestCommitteeSFID, other)
-	dt.assertMapping(t, "committee.uid."+delTestCommitteeUID, delTestProjectSFID+":"+delTestCommitteeSFID)
+	// The gone committee's own reverse mapping is tombstoned before the
+	// forward check.
+	dt.assertMapping(t, "committee.uid."+delTestCommitteeUID, tombstoneMarker)
+}
+
+func TestCommitteeDeleteGoneReverseTombstoneFailureRetries(t *testing.T) {
+	dt := setupDeleteTest(t)
+	dt.seed(t, "committee.sfid."+delTestCommitteeSFID, delTestCommitteeUID)
+	dt.seed(t, "committee.uid."+delTestCommitteeUID, delTestProjectSFID+":"+delTestCommitteeSFID)
+	dt.getBase = func() error { return notFound("committee not found") }
+	mappingStore = &failingStore{fakeMappingStore: dt.store, putKey: "committee.uid." + delTestCommitteeUID}
+
+	if !handleCommitteeDelete(t.Context(), "platform-collaboration__c."+delTestCommitteeSFID, delTestCommitteeSFID, "") {
+		t.Fatal("retry = false; want retry when the reverse mapping cannot be tombstoned")
+	}
+	// The forward key stays live so the redelivery finds the committee again.
+	dt.assertMapping(t, "committee.sfid."+delTestCommitteeSFID, delTestCommitteeUID)
+}
+
+func TestCommitteeMemberDeleteLegacyGoneCompanionFailureKeepsReverse(t *testing.T) {
+	dt := setupDeleteTest(t)
+	dt.seedMember(t, delTestMemberUID)
+	dt.seed(t, "committee.sfid."+delTestCommitteeSFID, delTestCommitteeUID)
+	dt.getMember = func() error { return notFound("committee not found") }
+	failing := &failingStore{fakeMappingStore: dt.store, putKey: delTestCompanionKey}
+	mappingStore = failing
+
+	if !dt.deleteMemberRecord(t) {
+		t.Fatal("retry = false; want retry when the companion cannot be tombstoned")
+	}
+	// The reverse mapping stays live so the redelivery can still resolve the
+	// committee of the legacy forward mapping.
+	dt.assertMapping(t, delTestReverseKey, delTestProjectSFID+":"+delTestCommitteeSFID+":"+delTestContactSFID)
+	dt.assertMapping(t, delTestForwardKey, delTestMemberUID)
+
+	failing.putKey = ""
+	if dt.deleteMemberRecord(t) {
+		t.Fatal("retry = true on redelivery; want ACK")
+	}
+	dt.assertMemberTombstoned(t)
+}
+
+func TestCommitteeMemberDeleteLegacyForwardTombstonedReverseUpdateFailureRetries(t *testing.T) {
+	dt := setupDeleteTest(t)
+	dt.seed(t, delTestForwardKey, delTestMemberUID)
+	dt.seed(t, delTestReverseKey, tombstoneMarker)
+	failing := &failingStore{fakeMappingStore: dt.store, updateKey: delTestForwardKey}
+	mappingStore = failing
+
+	if !dt.deleteMemberRecord(t) {
+		t.Fatal("retry = false; want retry when the legacy forward mapping cannot be tombstoned")
+	}
+	dt.assertMapping(t, delTestForwardKey, delTestMemberUID)
+
+	failing.updateKey = ""
+	if dt.deleteMemberRecord(t) {
+		t.Fatal("retry = true on redelivery; want ACK")
+	}
+	dt.assertMapping(t, delTestForwardKey, tombstoneMarker)
+}
+
+func TestCommitteeDeleteGoneForwardUpdateFailureRedeliveryFinishes(t *testing.T) {
+	dt := setupDeleteTest(t)
+	dt.seed(t, "committee.sfid."+delTestCommitteeSFID, delTestCommitteeUID)
+	dt.seed(t, "committee.uid."+delTestCommitteeUID, delTestProjectSFID+":"+delTestCommitteeSFID)
+	dt.getBase = func() error { return notFound("committee not found") }
+	failing := &failingStore{fakeMappingStore: dt.store, updateKey: "committee.sfid." + delTestCommitteeSFID}
+	mappingStore = failing
+
+	if !handleCommitteeDelete(t.Context(), "platform-collaboration__c."+delTestCommitteeSFID, delTestCommitteeSFID, "") {
+		t.Fatal("retry = false; want retry when the forward tombstone fails")
+	}
+	dt.assertMapping(t, "committee.sfid."+delTestCommitteeSFID, delTestCommitteeUID)
+
+	failing.updateKey = ""
+	if handleCommitteeDelete(t.Context(), "platform-collaboration__c."+delTestCommitteeSFID, delTestCommitteeSFID, "") {
+		t.Fatal("retry = true on redelivery; want ACK")
+	}
+	dt.assertMapping(t, "committee.sfid."+delTestCommitteeSFID, tombstoneMarker)
+	dt.assertMapping(t, "committee.uid."+delTestCommitteeUID, tombstoneMarker)
 }
