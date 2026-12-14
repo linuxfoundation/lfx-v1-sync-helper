@@ -106,12 +106,11 @@ func findV1Email(emails []v1UserEmail, address string) *v1UserEmail {
 // made an active, verified v1 row (inserted, or reactivated if inactive).
 // It is stale, and nothing is written, when v2 no longer holds the address
 // as verified (for example a remove that was applied while this handler
-// was paused). While v1 has more than one primary row (a primary change
-// that promoted its address but has not demoted the old one yet), the event
-// is retried later: user-service validates the primary count of every
-// stored row on PATCH /emails and would reject the write with a 400.
-// With no v1 primary, first restore v2's verified primary so the bulk write
-// can succeed without depending on a separate primary-change event.
+// was paused). Before returning or adding, restore v2's verified primary
+// whenever v1 differs, including missing or multiple primary rows left by
+// an interrupted bootstrap. Without a verified v2 primary, a roster with
+// zero or multiple primaries retries without a bulk write, which user-service
+// would reject with a 400.
 func processEmailAdded(ctx context.Context, evt identityEvent) error {
 	log := identityHandlerLog(evt, "email_added")
 	email, err := decodeIdentityEmail(evt)
@@ -137,6 +136,20 @@ func processEmailAdded(ctx context.Context, evt identityEvent) error {
 	if err != nil || !ok {
 		return err
 	}
+	v2Primary := account.Verified[account.Primary]
+	primaryRow := findV1Email(emails, v2Primary)
+	if v2Primary == "" && countV1Primaries(emails) != 1 {
+		return fmt.Errorf("%w: v1 does not have exactly one primary and v2 has no verified primary", errIdentityRetryLater)
+	}
+	if v2Primary != "" && (countV1Primaries(emails) != 1 || primaryRow == nil || !primaryRow.IsPrimary || !primaryRow.Active || !primaryRow.IsVerified) {
+		primaryRow, _, err = convergeV1Primary(ctx, sfid, emails, v2Primary, account, log)
+		if err != nil {
+			return fmt.Errorf("restore the v1 primary before addition: %w", err)
+		}
+		if primaryRow == nil || strings.EqualFold(email, v2Primary) {
+			return nil
+		}
+	}
 	address := email
 	if row := findV1Email(emails, email); row != nil {
 		if row.Active && row.IsVerified {
@@ -144,22 +157,6 @@ func processEmailAdded(ctx context.Context, evt identityEvent) error {
 			return nil
 		}
 		address = row.EmailAddress
-	}
-	if countV1Primaries(emails) > 1 {
-		return fmt.Errorf("%w: v1 has more than one primary row; a primary change is still pending", errIdentityRetryLater)
-	}
-	if countV1Primaries(emails) == 0 {
-		v2Primary := account.Verified[account.Primary]
-		if v2Primary == "" {
-			return fmt.Errorf("%w: v1 has no primary row and v2 has no verified primary", errIdentityRetryLater)
-		}
-		primaryRow, _, err := convergeV1Primary(ctx, sfid, emails, v2Primary, log)
-		if err != nil {
-			return fmt.Errorf("restore the v1 primary before addition: %w", err)
-		}
-		if primaryRow == nil || strings.EqualFold(address, v2Primary) {
-			return nil
-		}
 	}
 	if err := patchV1UserEmails(ctx, sfid, []v1EmailPatch{{
 		EmailAddress: address,
@@ -216,7 +213,7 @@ func processEmailRemoved(ctx context.Context, evt identityEvent) error {
 		if v2Primary == "" {
 			return fmt.Errorf("%w: removed address is still primary in v1 and v2 has no verified primary", errIdentityRetryLater)
 		}
-		primaryRow, demoted, err := convergeV1Primary(ctx, sfid, emails, v2Primary, log)
+		primaryRow, demoted, err := convergeV1Primary(ctx, sfid, emails, v2Primary, account, log)
 		if err != nil {
 			return fmt.Errorf("move the v1 primary before removal: %w", err)
 		}
@@ -244,7 +241,7 @@ func processEmailRemoved(ctx context.Context, evt identityEvent) error {
 //  1. insert new_email as an active, verified row if v1 has none. v1
 //     rejects that insert unless the result holds exactly one primary, so
 //     extra primary rows are first demoted by their SFID down to one, and
-//     with no primary row the address is inserted as primary;
+//     with no primary, an existing active row verified in v2 is promoted first;
 //  2. promote the new row (IsPrimary, Active and IsVerified true) by its SFID;
 //  3. demote every other primary row by its SFID. The old address stays active.
 //
@@ -291,7 +288,7 @@ func processPrimaryEmailChanged(ctx context.Context, evt identityEvent) error {
 		return nil
 	}
 
-	newRow, demoted, err := convergeV1Primary(ctx, sfid, emails, newEmail, log)
+	newRow, demoted, err := convergeV1Primary(ctx, sfid, emails, newEmail, account, log)
 	if err != nil || newRow == nil {
 		return err
 	}
@@ -305,19 +302,32 @@ func processPrimaryEmailChanged(ctx context.Context, evt identityEvent) error {
 // other primary row by its SFID. It returns the primary row and the number of
 // rows demoted. A nil row with a nil error means the v1 user is gone (404,
 // already logged): the caller ACKs the event.
-func convergeV1Primary(ctx context.Context, sfid string, emails []v1UserEmail, address string, log *slog.Logger) (*v1UserEmail, int, error) {
+func convergeV1Primary(ctx context.Context, sfid string, emails []v1UserEmail, address string, account v2Account, log *slog.Logger) (*v1UserEmail, int, error) {
 	newRow := findV1Email(emails, address)
 
-	// Step 1: insert the address. PATCH /emails checks that the stored rows
-	// plus the payload hold exactly one primary, and keeps the stored primary
-	// flag of every stored address. So v1 must hold exactly one primary row
-	// before the insert, unless the address is inserted as the only primary.
+	// Step 1: insert the address. PATCH /emails overwrites the primary flag
+	// even for unknown addresses, so the stored roster must have one primary.
 	if newRow == nil {
-		var insertAsPrimary *bool
 		switch primaries := countV1Primaries(emails); {
 		case primaries == 0:
-			// A new address keeps the IsPrimary it is sent with.
-			insertAsPrimary = boolPtr(true)
+			var bootstrap *v1UserEmail
+			for i := range emails {
+				row := &emails[i]
+				_, verified := account.Verified[strings.ToLower(strings.TrimSpace(row.EmailAddress))]
+				if row.ID != "" && row.Active && row.IsVerified && verified {
+					bootstrap = row
+					break
+				}
+			}
+			if bootstrap == nil {
+				return nil, 0, fmt.Errorf("%w: no safe existing row to bootstrap the v1 primary; manual repair required", errIdentityRetryLater)
+			}
+			if err := patchV1UserEmailBySFID(ctx, sfid, bootstrap.ID, v1EmailPatch{
+				EmailAddress: bootstrap.EmailAddress,
+				IsPrimary:    boolPtr(true),
+			}); err != nil {
+				return nil, 0, fmt.Errorf("bootstrap the v1 primary: %w", err)
+			}
 		case primaries > 1:
 			// An earlier change stopped between promote and demote. Keep one
 			// primary until the address is promoted, and demote the rest.
@@ -327,7 +337,6 @@ func convergeV1Primary(ctx context.Context, sfid string, emails []v1UserEmail, a
 		}
 		if err := patchV1UserEmails(ctx, sfid, []v1EmailPatch{{
 			EmailAddress: address,
-			IsPrimary:    insertAsPrimary,
 			Active:       boolPtr(true),
 			IsVerified:   boolPtr(true),
 		}}); err != nil {

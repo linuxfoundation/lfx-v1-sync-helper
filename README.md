@@ -607,12 +607,14 @@ Each event type has its own durable NACK `Consumer`, defined in this chart (`nat
 
 | Flag | Consumer | Filter subject | v1 change |
 | --- | --- | --- | --- |
-| `IDENTITY_EMAIL_ADDED_SYNC_ENABLED` | `v1-sync-helper-identity-email-added` | `lfx-events.identity.email_added` | Inserts or reactivates the email (active, verified); restores v2's verified primary first if v1 has none |
+| `IDENTITY_EMAIL_ADDED_SYNC_ENABLED` | `v1-sync-helper-identity-email-added` | `lfx-events.identity.email_added` | Inserts or reactivates the email (active, verified); first restores v2's verified primary if v1 differs, even when the added address already matches |
 | `IDENTITY_EMAIL_REMOVED_SYNC_ENABLED` | `v1-sync-helper-identity-email-removed` | `lfx-events.identity.email_removed` | Deactivates the alternate email; first ensures v1 has exactly v2's active, verified primary when available, including retries after the removed row was already demoted |
 | `IDENTITY_PRIMARY_EMAIL_SYNC_ENABLED` | `v1-sync-helper-identity-primary-email-changed` | `lfx-events.identity.primary_email_changed` | Promotes the new primary and demotes every other primary row |
 | `IDENTITY_MEETING_EMAIL_SYNC_ENABLED` | `v1-sync-helper-identity-meeting-email-changed` | `lfx-events.identity.meeting_email_changed` | Sets, changes or deletes the `Meeting` email preference |
 
 Each consumer delivers one event at a time (`maxAckPending: 1`), in stream order. The email handlers re-read the user's current v2 emails from the auth service before writing, and write only what v1 is missing, so a replayed or late event changes nothing. A transient failure is retried with a delay (2s, 10s, 30s) up to five deliveries, then logged at ERROR and terminated. A v1 user-service 400 counts as transient, because user-service also returns 400 for its own database errors; other 4xx responses except 401, 404, 408 and 429 terminate the event at once. Logs identify the user by a hash of the Auth0 subject, never by email address.
+
+**Zero-primary recovery.** If the verified v2 primary is missing in v1 and v1 has no primary, the helper first promotes an existing active, verified v1 address that is also verified in current v2 state by SFID. It then inserts and promotes the target and demotes the temporary primary. The bulk email route resets unknown addresses' primary flags and cannot create the first primary. With no eligible existing row (including an empty roster), the handler retries without writing; exhausted deliveries need manual repair. Each write can be retried from fresh v1 state; an add retry completes primary convergence before returning, even when a previous attempt left a temporary primary, an already-inserted target or multiple primaries after a failed demotion. With zero or multiple v1 primaries but no verified v2 primary, it retries without writing.
 
 **Pausing.** A handler whose flag is `"false"` does not bind its consumer, so the consumer keeps its position and its events wait in the stream. Enabling the flag again applies them in order. The stream keeps events for 7 days: resume a paused handler within 7 days, or the oldest events are lost. Changing a flag restarts the pod.
 

@@ -15,9 +15,9 @@ import (
 // fakeIdentityV1 is an in-memory v1 user for the identity handler tests. Its
 // PATCH /emails keeps every stored primary flag, as user-service does for
 // non-/me callers (setPrimaryEmailStatuses), so a test cannot pass by
-// "swapping" the primary through that route. A new address keeps the
-// IsPrimary it is sent with, and the write is rejected with a 400 unless the
-// stored rows plus the payload hold exactly one primary (validateEmailsCount).
+// "swapping" the primary through that route. Unknown addresses have their
+// supplied IsPrimary replaced with false, and the write is rejected with a
+// 400 unless the stored roster holds exactly one primary (validateEmailsCount).
 type fakeIdentityV1 struct {
 	emails      []v1UserEmail
 	writes      []string
@@ -67,11 +67,6 @@ func installIdentityStubs(t *testing.T, v1 *fakeIdentityV1, v2 *v2Account, v1SFI
 				primaries++
 			}
 		}
-		for _, p := range patches {
-			if v1.find(p.EmailAddress) == nil && p.IsPrimary != nil && *p.IsPrimary {
-				primaries++
-			}
-		}
 		if primaries != 1 {
 			v1.writes = append(v1.writes, "patch-emails-rejected")
 			return errors.New("user-service returned status 400")
@@ -81,7 +76,7 @@ func installIdentityStubs(t *testing.T, v1 *fakeIdentityV1, v2 *v2Account, v1SFI
 			row := v1.find(p.EmailAddress)
 			if row == nil {
 				v1.nextID++
-				v1.emails = append(v1.emails, v1UserEmail{ID: fmt.Sprintf("a2gNEW%012d", v1.nextID), EmailAddress: strings.ToLower(p.EmailAddress), Active: true, IsPrimary: p.IsPrimary != nil && *p.IsPrimary})
+				v1.emails = append(v1.emails, v1UserEmail{ID: fmt.Sprintf("a2gNEW%012d", v1.nextID), EmailAddress: strings.ToLower(p.EmailAddress), Active: true})
 				row = &v1.emails[len(v1.emails)-1]
 			}
 			if p.Active != nil {
@@ -202,13 +197,12 @@ func TestEmailAddedStaleWhenNoLongerVerifiedInV2(t *testing.T) {
 }
 
 func TestEmailAddedRetriesWhileV1HasSeveralPrimaries(t *testing.T) {
-	// A primary change promoted new@ but has not demoted old@ yet. user-service
-	// would reject a PATCH /emails with a 400 while both rows are primary.
+	// Without a verified v2 primary, a bulk insert cannot repair two primaries.
 	v1 := &fakeIdentityV1{emails: []v1UserEmail{
 		row("a2g1", "old@example.test", true, true, true),
 		row("a2g2", "new@example.test", true, true, true),
 	}}
-	installIdentityStubs(t, v1, v2With("new@example.test", "new@example.test", "old@example.test", "added@example.test"), identityTestUserSFID)
+	installIdentityStubs(t, v1, v2With("", "added@example.test"), identityTestUserSFID)
 	err := processEmailAdded(context.Background(), identityTestEvent(t, identityEmailData{Email: "added@example.test"}))
 	if !errors.Is(err, errIdentityRetryLater) {
 		t.Fatalf("err = %v, want errIdentityRetryLater", err)
@@ -217,10 +211,13 @@ func TestEmailAddedRetriesWhileV1HasSeveralPrimaries(t *testing.T) {
 		t.Fatalf("writes = %v, want none while v1 has several primaries", v1.writes)
 	}
 
-	// Once the primary change has demoted old@, the add is written.
-	v1.emails[0].IsPrimary = false
+	// Once v2 provides a verified target, the add completes the primary move.
+	installIdentityStubs(t, v1, v2With("new@example.test", "new@example.test", "old@example.test", "added@example.test"), identityTestUserSFID)
 	if err := processEmailAdded(context.Background(), identityTestEvent(t, identityEmailData{Email: "added@example.test"})); err != nil {
 		t.Fatal(err)
+	}
+	if p := v1.primaries(); len(p) != 1 || p[0] != "new@example.test" {
+		t.Fatalf("primaries = %v", p)
 	}
 	if r := v1.find("added@example.test"); r == nil || !r.Active || !r.IsVerified {
 		t.Fatalf("added row = %+v", r)
@@ -235,7 +232,7 @@ func TestEmailAddedRestoresMissingPrimary(t *testing.T) {
 				if primaryExists {
 					v1.emails = append(v1.emails, row("a2gPrimary", "primary@example.test", false, false, false))
 				}
-				installIdentityStubs(t, v1, v2With("primary@example.test", "primary@example.test", "added@example.test"), identityTestUserSFID)
+				installIdentityStubs(t, v1, v2With("primary@example.test", "old@example.test", "primary@example.test", "added@example.test"), identityTestUserSFID)
 				address := "added@example.test"
 				if addingPrimary {
 					address = "primary@example.test"
@@ -672,9 +669,8 @@ func TestPrimaryEmailChangedInsertsAfterSupersededPartialChange(t *testing.T) {
 	}
 }
 
-// With no primary row in v1, the missing address is inserted as the primary:
-// user-service rejects a non-primary insert into a roster without one.
-func TestPrimaryEmailChangedInsertsAsPrimaryWhenV1HasNone(t *testing.T) {
+// With no primary in v1, promote a safe existing row before inserting the target.
+func TestPrimaryEmailChangedBootstrapsWhenV1HasNone(t *testing.T) {
 	v1 := &fakeIdentityV1{emails: []v1UserEmail{row("a2g1", "a@example.test", false, true, true)}}
 	installIdentityStubs(t, v1, v2With("c@example.test", "a@example.test", "c@example.test"), identityTestUserSFID)
 	if err := processPrimaryEmailChanged(context.Background(), identityTestEvent(t, identityEmailChangeData{NewEmail: "c@example.test"})); err != nil {
@@ -683,8 +679,9 @@ func TestPrimaryEmailChangedInsertsAsPrimaryWhenV1HasNone(t *testing.T) {
 	if p := v1.primaries(); len(p) != 1 || p[0] != "c@example.test" {
 		t.Fatalf("primaries = %v", p)
 	}
-	if len(v1.writes) != 1 || v1.writes[0] != "patch-emails" {
-		t.Fatalf("writes = %v, want one insert", v1.writes)
+	want := []string{"patch-by-sfid:a2g1", "patch-emails", "patch-by-sfid:" + v1.find("c@example.test").ID, "patch-by-sfid:a2g1"}
+	if fmt.Sprint(v1.writes) != fmt.Sprint(want) {
+		t.Fatalf("writes = %v, want %v", v1.writes, want)
 	}
 }
 
@@ -728,5 +725,121 @@ func TestPrimaryEmailChangedMalformedData(t *testing.T) {
 	installIdentityStubs(t, &fakeIdentityV1{}, v2With(""), identityTestUserSFID)
 	if err := processPrimaryEmailChanged(context.Background(), identityTestEvent(t, identityEmailChangeData{OldEmail: "old@example.test"})); !errors.Is(err, errIdentityMalformed) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestIdentityPrimaryBootstrapFailsClosedWithoutSafeRow(t *testing.T) {
+	for name, emails := range map[string][]v1UserEmail{
+		"empty":            nil,
+		"inactive":         {row("a2g1", "old@example.test", false, true, false)},
+		"unverified in v1": {row("a2g1", "old@example.test", false, false, true)},
+		"unverified in v2": {row("a2g1", "unknown@example.test", false, true, true)},
+		"missing id":       {row("", "old@example.test", false, true, true)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, handler := range []string{"primary", "add", "remove"} {
+				t.Run(handler, func(t *testing.T) {
+					v1 := &fakeIdentityV1{emails: append([]v1UserEmail(nil), emails...)}
+					account := v2With("new@example.test", "old@example.test", "new@example.test", "added@example.test")
+					installIdentityStubs(t, v1, account, identityTestUserSFID)
+					var err error
+					switch handler {
+					case "primary":
+						err = processPrimaryEmailChanged(context.Background(), identityTestEvent(t, identityEmailChangeData{NewEmail: "new@example.test"}))
+					case "add":
+						err = processEmailAdded(context.Background(), identityTestEvent(t, identityEmailData{Email: "added@example.test"}))
+					case "remove":
+						v1.emails = append(v1.emails, row("a2gRemoved", "removed@example.test", false, true, true))
+						err = processEmailRemoved(context.Background(), identityTestEvent(t, identityEmailData{Email: "removed@example.test"}))
+					}
+					if !errors.Is(err, errIdentityRetryLater) || len(v1.writes) != 0 {
+						t.Fatalf("err=%v writes=%v, want retry without writes", err, v1.writes)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestPrimaryBootstrapRetriesPartialFailure(t *testing.T) {
+	for _, phase := range []string{"bootstrap", "insert", "demote"} {
+		t.Run(phase, func(t *testing.T) {
+			v1 := &fakeIdentityV1{emails: []v1UserEmail{row("a2g1", "old@example.test", false, true, true)}, failBySFID: map[string]error{}}
+			installIdentityStubs(t, v1, v2With("new@example.test", "old@example.test", "new@example.test"), identityTestUserSFID)
+			bySFID, bulk := patchV1UserEmailBySFID, patchV1UserEmails
+			patchV1UserEmailBySFID = func(ctx context.Context, sfid, id string, p v1EmailPatch) error {
+				if id == "a2g1" && p.IsPrimary != nil && ((phase == "bootstrap" && *p.IsPrimary) || (phase == "demote" && !*p.IsPrimary)) {
+					return errors.New("temporary write failure")
+				}
+				return bySFID(ctx, sfid, id, p)
+			}
+			patchV1UserEmails = func(ctx context.Context, sfid string, p []v1EmailPatch) error {
+				if phase == "insert" {
+					return errors.New("temporary insert failure")
+				}
+				return bulk(ctx, sfid, p)
+			}
+			evt := identityTestEvent(t, identityEmailChangeData{NewEmail: "new@example.test"})
+			if err := processPrimaryEmailChanged(context.Background(), evt); err == nil || errors.Is(err, errIdentityPermanent) {
+				t.Fatalf("err=%v, want retryable failure", err)
+			}
+			patchV1UserEmailBySFID, patchV1UserEmails = bySFID, bulk
+			if err := processPrimaryEmailChanged(context.Background(), evt); err != nil {
+				t.Fatal(err)
+			}
+			if p := v1.primaries(); len(p) != 1 || p[0] != "new@example.test" {
+				t.Fatalf("primaries=%v", p)
+			}
+			writes := len(v1.writes)
+			if err := processPrimaryEmailChanged(context.Background(), evt); err != nil || len(v1.writes) != writes {
+				t.Fatalf("replay err=%v writes=%v", err, v1.writes)
+			}
+		})
+	}
+}
+
+func TestEmailAddedCompletesInterruptedBootstrap(t *testing.T) {
+	for _, phase := range []string{"insert", "promote", "demote"} {
+		for _, addingPrimary := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/adding_primary=%t", phase, addingPrimary), func(t *testing.T) {
+				v1 := &fakeIdentityV1{emails: []v1UserEmail{row("a2gOld", "old@example.test", false, true, true)}}
+				installIdentityStubs(t, v1, v2With("primary@example.test", "old@example.test", "primary@example.test", "added@example.test"), identityTestUserSFID)
+				bulk, bySFID := patchV1UserEmails, patchV1UserEmailBySFID
+				patchV1UserEmails = func(ctx context.Context, sfid string, p []v1EmailPatch) error {
+					if phase == "insert" {
+						return errors.New("temporary insert failure")
+					}
+					return bulk(ctx, sfid, p)
+				}
+				patchV1UserEmailBySFID = func(ctx context.Context, sfid, id string, p v1EmailPatch) error {
+					if (phase == "promote" && id != "a2gOld") || (phase == "demote" && id == "a2gOld" && p.IsPrimary != nil && !*p.IsPrimary) {
+						return errors.New("temporary promotion failure")
+					}
+					return bySFID(ctx, sfid, id, p)
+				}
+				address := "added@example.test"
+				if addingPrimary {
+					address = "primary@example.test"
+				}
+				evt := identityTestEvent(t, identityEmailData{Email: address})
+				if err := processEmailAdded(context.Background(), evt); err == nil {
+					t.Fatal("partial bootstrap must retry")
+				}
+				if p := v1.primaries(); (phase != "demote" && (len(p) != 1 || p[0] != "old@example.test")) || (phase == "demote" && len(p) != 2) {
+					t.Fatalf("partial primary state=%v", p)
+				}
+				patchV1UserEmails, patchV1UserEmailBySFID = bulk, bySFID
+				if err := processEmailAdded(context.Background(), evt); err != nil {
+					t.Fatal(err)
+				}
+				if p := v1.primaries(); len(p) != 1 || p[0] != "primary@example.test" {
+					t.Fatalf("primary after retry=%v", p)
+				}
+				writes := len(v1.writes)
+				if err := processEmailAdded(context.Background(), evt); err != nil || len(v1.writes) != writes {
+					t.Fatalf("replay err=%v writes=%v", err, v1.writes)
+				}
+			})
+		}
 	}
 }
