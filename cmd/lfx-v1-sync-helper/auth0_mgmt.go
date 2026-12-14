@@ -424,13 +424,160 @@ func emailLinkEligibility(ctx context.Context, primaryUser *management.User, ema
 	return true
 }
 
+// errEmailUserNotAdoptable is returned when Create reports that an
+// email-connection user already exists for the address but that user is not an
+// unclaimed stub that is safe to verify and link (lfx-self-serve-ops#1934). It
+// is not a management.Error, so isRetryableAuth0Error treats it as
+// non-retryable: the live handler logs and ACKs, and the backfill counts the
+// user as failed. Retrying would refuse the same user again, so the condition
+// needs manual review.
+var errEmailUserNotAdoptable = errors.New("existing Auth0 email user is not safe to adopt")
+
+// errLinkedEmailUnverified is returned when the address is linked to the
+// primary account as an email identity whose profileData.email_verified is not
+// true. auth-service ignores unverified identities, so reporting success would
+// hide an address its owner cannot use. It is non-retryable for the same reason
+// as errEmailUserNotAdoptable: a retry sees the same identity. The repair is
+// manual (unlink the identity, verify the email user, relink).
+var errLinkedEmailUnverified = errors.New("linked Auth0 email identity is not verified")
+
+// Reasons logged when a pre-existing email-connection user is refused.
+const (
+	adoptRefusedNotEmailConnectionUser = "not_email_connection_user"
+	adoptRefusedEmailMismatch          = "email_mismatch"
+	adoptRefusedIdentityCount          = "identity_count"
+	adoptRefusedNotEmailConnection     = "not_email_connection"
+	adoptRefusedBlocked                = "blocked"
+	adoptRefusedHasLoggedIn            = "has_logged_in"
+	adoptRefusedSystemManaged          = "system_managed"
+	adoptRefusedMultipleEmailUsers     = "multiple_email_users"
+)
+
+// emailIdentityVerified reports whether a linked identity's profileData marks
+// its email as verified. Only a JSON boolean true counts; a missing key or any
+// other type is unverified, matching auth-service's hasVerifiedEmail
+// (lfx-v2-auth-service internal/infrastructure/auth0/filter.go).
+func emailIdentityVerified(identity *management.UserIdentity) bool {
+	if identity == nil {
+		return false
+	}
+	verified, ok := identity.GetProfileData()["email_verified"].(bool)
+	return ok && verified
+}
+
+// emailUserAdoptability reports whether a pre-existing email-connection user,
+// freshly read from Auth0, is an unclaimed stub that may be verified and linked
+// to the primary account for email. It mirrors auth-service's
+// isOrphanedEmailStub (lfx-v2-auth-service internal/infrastructure/auth0/user.go)
+// without its minimum-age and unverified-only rules: a stub nobody has logged
+// into is adoptable whether or not it is verified. When the user is refused,
+// the second return value names the first rule it failed.
+func emailUserAdoptability(user *management.User, email string) (bool, string) {
+	if !strings.HasPrefix(user.GetID(), "email|") {
+		return false, adoptRefusedNotEmailConnectionUser
+	}
+	if !strings.EqualFold(strings.TrimSpace(user.GetEmail()), strings.TrimSpace(email)) {
+		return false, adoptRefusedEmailMismatch
+	}
+	if len(user.Identities) != 1 {
+		return false, adoptRefusedIdentityCount
+	}
+	if user.Identities[0].GetConnection() != "email" {
+		return false, adoptRefusedNotEmailConnection
+	}
+	if user.GetBlocked() {
+		return false, adoptRefusedBlocked
+	}
+	if user.GetLoginsCount() > 0 || user.LastLogin != nil {
+		return false, adoptRefusedHasLoggedIn
+	}
+	if systemManaged, _ := user.GetAppMetadata()["system_managed"].(bool); systemManaged {
+		return false, adoptRefusedSystemManaged
+	}
+	return true, ""
+}
+
+// linkedEmailUnverifiedError logs that email is linked to the primary account
+// as an unverified identity and returns a wrapped errLinkedEmailUnverified.
+// stage says where it was found: "already_linked" (an idempotency check) or
+// "after_link" (the identities returned by the link call).
+func linkedEmailUnverifiedError(ctx context.Context, primaryAuth0ID, email, linkedUserID, stage string) error {
+	logger.With("auth0_user_id", primaryAuth0ID, "email", email, "linked_identity_user_id", linkedUserID, "stage", stage).
+		ErrorContext(ctx, "linked email identity is unverified; auth-service will not recognise it; manual repair: unlink the identity, verify the email user and relink")
+	return fmt.Errorf("email %s on user %s: %w", email, primaryAuth0ID, errLinkedEmailUnverified)
+}
+
+// adoptExistingEmailUser resolves the email-connection user that made Create
+// return 409 for email and decides whether it may be linked to the primary
+// account. It reads the user afresh, refuses it unless emailUserAdoptability
+// accepts it (no Update or Link is made for a refused user), and marks an
+// adoptable unverified stub email_verified=true before returning it, so the
+// identity the caller links is verified. The Update is not rolled back if the
+// link then fails; the next run adopts the same stub again. Read and Update
+// errors are wrapped with %w so isRetryableAuth0Error still classifies them.
+func adoptExistingEmailUser(ctx context.Context, primaryAuth0ID, email string) (*management.User, error) {
+	users, err := auth0Users.ListByEmail(ctx, email)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find existing email user for %s: %w", email, err)
+	}
+	var candidates []*management.User
+	for _, u := range users {
+		if strings.HasPrefix(u.GetID(), "email|") {
+			candidates = append(candidates, u)
+		}
+	}
+	switch len(candidates) {
+	case 0:
+		return nil, fmt.Errorf("email user conflict for %s but could not find existing email| user", email)
+	case 1:
+	default:
+		logger.With("auth0_user_id", primaryAuth0ID, "email", email, "candidate_count", len(candidates), "reason", adoptRefusedMultipleEmailUsers).
+			ErrorContext(ctx, "refusing to link pre-existing Auth0 email user: manual review required")
+		return nil, fmt.Errorf("email %s for user %s: %s: %w", email, primaryAuth0ID, adoptRefusedMultipleEmailUsers, errEmailUserNotAdoptable)
+	}
+
+	candidateID := candidates[0].GetID()
+	fresh, err := auth0Users.Read(ctx, candidateID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read existing email user %s for %s: %w", candidateID, email, err)
+	}
+	if ok, reason := emailUserAdoptability(fresh, email); !ok {
+		logger.With("auth0_user_id", primaryAuth0ID, "email", email, "candidate_user_id", candidateID, "reason", reason).
+			ErrorContext(ctx, "refusing to link pre-existing Auth0 email user: manual review required")
+		return nil, fmt.Errorf("email %s for user %s: candidate %s: %s: %w", email, primaryAuth0ID, candidateID, reason, errEmailUserNotAdoptable)
+	}
+
+	if !fresh.GetEmailVerified() {
+		if err := auth0Users.Update(ctx, candidateID, &management.User{EmailVerified: auth0.Bool(true)}); err != nil {
+			return nil, fmt.Errorf("failed to mark existing email user %s verified for %s: %w", candidateID, email, err)
+		}
+		logger.With("auth0_user_id", primaryAuth0ID, "email", email, "candidate_user_id", candidateID).
+			InfoContext(ctx, "marked pre-existing email user verified before link")
+	}
+	return fresh, nil
+}
+
 // linkEmailIdentity creates an email connection user in Auth0 and links it to the
-// primary account. This is the two-step M2M flow: create secondary user, then link.
-// It is idempotent: if the email is already linked to this user, it returns
-// (true, nil). The caller must pass the pre-fetched primary Auth0 user so that
-// multiple link operations on the same user share a single Management API read.
-// The returned bool is false only for the no-op skip cases (blocked account,
-// or email matching the primary account's own email).
+// primary account. This is the two-step M2M flow: create secondary user (with
+// email_verified=true), then link. The caller must pass the pre-fetched primary
+// Auth0 user so that multiple link operations on the same user share a single
+// Management API read.
+//
+// If Create reports that an email-connection user already exists for the
+// address (409), adoptExistingEmailUser reads it afresh and links it only if it
+// is an unclaimed stub (one email identity, not blocked, never logged in, not
+// system_managed, matching email), marking it verified first when needed.
+// Anything else is refused with errEmailUserNotAdoptable and no link call is
+// made (lfx-self-serve-ops#1934).
+//
+// It is idempotent: if the email is already linked to this user as a verified
+// identity, or is linked to another user, it returns (true, nil). If it is
+// linked to this user but unverified, before or after the link call, it returns
+// errLinkedEmailUnverified instead of success. Both sentinels are
+// non-retryable: callers log them, and the live handler ACKs while the backfill
+// counts the user as failed. The returned bool is false only for the no-op skip
+// cases (blocked account, or email matching the primary account's own email)
+// and on error.
 func linkEmailIdentity(ctx context.Context, primaryUser *management.User, email string) (bool, error) {
 	primaryAuth0ID := primaryUser.GetID()
 
@@ -439,10 +586,15 @@ func linkEmailIdentity(ctx context.Context, primaryUser *management.User, email 
 		return false, nil
 	}
 
-	// Check if the email is already linked to this user.
+	// Check if the email is already linked to this user. A linked identity
+	// that is not verified is reported rather than treated as success:
+	// auth-service ignores it, so the address would stay unusable.
 	for _, identity := range primaryUser.Identities {
 		if identity.GetProvider() == "email" && identity.GetConnection() == "email" {
 			if profileEmail, _ := identity.GetProfileData()["email"].(string); strings.EqualFold(profileEmail, email) {
+				if !emailIdentityVerified(identity) {
+					return false, linkedEmailUnverifiedError(ctx, primaryAuth0ID, email, identity.GetUserID(), "already_linked")
+				}
 				logger.With("auth0_user_id", primaryAuth0ID, "email", email).
 					DebugContext(ctx, "email already linked to user, skipping")
 				return true, nil
@@ -474,9 +626,13 @@ func linkEmailIdentity(ctx context.Context, primaryUser *management.User, email 
 			if !strings.EqualFold(profileEmail, email) {
 				continue
 			}
+			// Linked to our primary user (rare race after the Read above)
+			// but unverified: report it like the identities check above.
+			if u.GetID() == primaryAuth0ID && !emailIdentityVerified(identity) {
+				return false, linkedEmailUnverifiedError(ctx, primaryAuth0ID, email, identity.GetUserID(), "already_linked")
+			}
 			// Email is already linked somewhere. Even if it happens to be
-			// to our primary user (rare race after the Read above), abort:
-			// idempotency is satisfied either way.
+			// to our primary user, abort: idempotency is satisfied either way.
 			logger.With("auth0_user_id", primaryAuth0ID, "email", email, "other_user", u.GetID()).
 				WarnContext(ctx, "email already linked as a secondary identity, aborting link")
 			return true, nil
@@ -492,28 +648,16 @@ func linkEmailIdentity(ctx context.Context, primaryUser *management.User, email 
 	// Create unmarshals the API response back into secondaryUser, populating user_id.
 	err = auth0Users.Create(ctx, secondaryUser)
 	if err != nil {
-		// If user already exists (409), find it and proceed to link.
+		// If the user already exists (409), adopt it only if it is safe to.
 		var mgmtErr management.Error
-		if errors.As(err, &mgmtErr) && mgmtErr.Status() == http.StatusConflict {
-			// Find the existing email user to get its ID for linking.
-			users, listErr := auth0Users.ListByEmail(ctx, email)
-			if listErr != nil {
-				return false, fmt.Errorf("failed to find existing email user for %s: %w", email, listErr)
-			}
-			var found bool
-			for _, u := range users {
-				if strings.HasPrefix(u.GetID(), "email|") {
-					secondaryUser = u
-					found = true
-					break
-				}
-			}
-			if !found {
-				return false, fmt.Errorf("email user conflict for %s but could not find existing email| user", email)
-			}
-		} else {
+		if !errors.As(err, &mgmtErr) || mgmtErr.Status() != http.StatusConflict {
 			return false, fmt.Errorf("failed to create email user for %s: %w", email, err)
 		}
+		existing, adoptErr := adoptExistingEmailUser(ctx, primaryAuth0ID, email)
+		if adoptErr != nil {
+			return false, adoptErr
+		}
+		secondaryUser = existing
 	}
 
 	// Extract the secondary user ID (strip the "email|" prefix for the link call).
@@ -521,7 +665,7 @@ func linkEmailIdentity(ctx context.Context, primaryUser *management.User, email 
 	secondaryID = strings.TrimPrefix(secondaryID, "email|")
 
 	// Step 2: Link the secondary user to the primary.
-	_, err = auth0Users.Link(ctx, primaryAuth0ID, &management.UserIdentityLink{
+	identities, err := auth0Users.Link(ctx, primaryAuth0ID, &management.UserIdentityLink{
 		Provider: auth0.String("email"),
 		UserID:   auth0.String(secondaryID),
 	})
@@ -536,6 +680,23 @@ func linkEmailIdentity(ctx context.Context, primaryUser *management.User, email 
 			return true, nil
 		}
 		return false, fmt.Errorf("failed to link email %s to user %s: %w", email, primaryAuth0ID, err)
+	}
+
+	// Link returns the primary's identities. If the new identity is there but
+	// not verified, the verified flag did not carry over to the link: report
+	// it rather than leave an identity auth-service ignores. An empty response
+	// cannot confirm either way and is treated as success.
+	for i := range identities {
+		identity := &identities[i]
+		if identity.GetProvider() != "email" {
+			continue
+		}
+		if profileEmail, _ := identity.GetProfileData()["email"].(string); !strings.EqualFold(profileEmail, email) {
+			continue
+		}
+		if !emailIdentityVerified(identity) {
+			return false, linkedEmailUnverifiedError(ctx, primaryAuth0ID, email, identity.GetUserID(), "after_link")
+		}
 	}
 
 	logger.With("auth0_user_id", primaryAuth0ID, "email", email).

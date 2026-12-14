@@ -363,6 +363,30 @@ Boot ordering (`main.go`): NATS + KV bucket handles → when a one-shot flag is 
 - A checkpoint older than stream retention (`TrimmedDataAccessException`) resumes from `TRIM_HORIZON`, with an ERROR log naming the stale checkpoint.
 - `handleDynamoDBRemove` (`ingest_dynamodb.go`): a REMOVE without `old_image` marks the stored `v1-objects` entry deleted (adds the `_sdc_*` markers to the stored value). It is a no-op if no entry is stored or the entry is already deleted. A failed read of the stored entry NAKs the message for redelivery rather than ACKing it.
 
+#### Auth0 alternate email link adoption (`auth0_mgmt.go`) — lfx-self-serve-ops#1934
+
+- **Why:** `linkEmailIdentity` creates an `email`-connection user (`email_verified=true`) and links it to the primary account. When `Create` returned 409, it used to link whichever `email|` user `ListByEmail` returned, unchecked. Anyone can leave an unverified passwordless stub for someone else's address (by requesting a one-time code and abandoning it). The helper then linked it as an unverified identity, which auth-service ignores (`hasVerifiedEmail`), so the owner could not use the address (CWE-283). The idempotency checks matched on email only, so that identity was reported as success on every later run.
+- **Adoption gate (`adoptExistingEmailUser`, `emailUserAdoptability`):** on a create 409, the single `email|` user is read afresh and linked only if it is an unclaimed stub. The checks run in this order, and the first failure names the refusal `reason`:
+  1. the ID has the `email|` prefix (`not_email_connection_user`);
+  2. its email matches, trimmed and case-insensitive (`email_mismatch`);
+  3. it has exactly one identity (`identity_count`);
+  4. that identity is on the `email` connection (`not_email_connection`);
+  5. it is not blocked (`blocked`);
+  6. it has never logged in: `logins_count` 0 or absent and no `last_login` (`has_logged_in`);
+  7. `app_metadata.system_managed` is not true (`system_managed`).
+
+  More than one `email|` user is refused as `multiple_email_users`. A refusal is ERROR-logged (`auth0_user_id`, `email`, `candidate_user_id`, `reason`), makes no Update or Link call, and returns `errEmailUserNotAdoptable`. Verified and unverified stubs are both adoptable. Unlike auth-service's `isOrphanedEmailStub`, there is no minimum age, because the stub is verified and linked rather than deleted.
+- **Verify, then link:** an adoptable unverified stub gets `PATCH email_verified=true` (no `connection`, since it is a primary user) before the link. The Update is not rolled back if the link fails. The next run finds the same stub, now verified and still never logged in, and links it. A fresh-read or Update error is wrapped with `%w`, so `isRetryableAuth0Error` still retries 429, 5xx and network errors.
+- **Unverified linked identities are reported, not repaired:** an email identity is verified only when `profileData.email_verified` is a JSON boolean true (`emailIdentityVerified`). `errLinkedEmailUnverified` is returned, with an ERROR log carrying `linked_identity_user_id` and `stage`, in three cases:
+  - the primary already holds the address unverified (`stage=already_linked`);
+  - the Lucene search finds it unverified on this primary (`stage=already_linked`);
+  - the identities returned by `Link` show it unverified (`stage=after_link`).
+
+  An empty Link response counts as success. A Lucene match on another user still returns `(true, nil)`.
+- **Callers:** neither sentinel is a `management.Error`, so both are non-retryable. The live handler (`linkAlternateEmailToAuth0`) logs and ACKs, and the backfill (`syncSingleUser`, `--sync-user`/`--sync-users-file`) counts the user as failed. Users whose identities were linked unverified before this change will log `errLinkedEmailUnverified` on every event and backfill run until repaired.
+- **Manual repair** for `errLinkedEmailUnverified`: unlink the identity, set `email_verified=true` on the detached `email|` user, then relink (or re-run the user's sync). There is no automatic repair: a failure between the steps would leave the address unlinked.
+- **No stub deletion:** the helper's M2M grant has no `delete:users` (auth0-terraform), so it never deletes or recreates stubs the way auth-service does.
+
 ### Python ETL (Meltano)
 
 #### Configuration Structure
