@@ -105,8 +105,6 @@ ALLOWED_APPOINTED_BY = {
     "None",
 }
 
-SF_ID_RE = re.compile(r"^[A-Za-z0-9]{15}([A-Za-z0-9]{3})?$")
-
 
 class ApiError(Exception):
     pass
@@ -134,24 +132,11 @@ def norm_email(v):
     return s(v).lower()
 
 
-def norm_sfid(v):
-    """Salesforce ids compare on their 15-char case-sensitive prefix; other ids exactly."""
-    t = s(v)
-    return t[:15] if SF_ID_RE.match(t) else t
-
-
 def norm_date(v):
     """First 10 chars of an ISO date; the Go zero time (0001-01-01) means empty."""
     t = none_empty(v)
     t = t[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", t) else t
     return "" if t == "0001-01-01" else t
-
-
-def norm_website(v):
-    w = s(v).lower()
-    w = re.sub(r"^[a-z][a-z0-9+.-]*://", "", w)
-    w = w.split("/")[0].split("?")[0].split("#")[0].split(":")[0]
-    return w.removeprefix("www.").strip(". ")
 
 
 def voting_equal(v1, v2):
@@ -165,7 +150,6 @@ def voting_equal(v1, v2):
 
 def v1_view(m):
     """Flatten a PCC committee member row to comparable fields."""
-    org = m.get("Organization") or {}
     return {
         "record_id": s(m.get("ID")),
         "contact_id": s(m.get("MemberID")),
@@ -173,9 +157,6 @@ def v1_view(m):
         "last_name": s(m.get("LastName")),
         "email": s(m.get("Email")),
         "username": s(m.get("Username")),
-        "org_id": s(m.get("OrganizationID") or org.get("ID")),
-        "org_name": s(org.get("Name")),
-        "org_website": s(org.get("Website")),
         "job_title": s(m.get("Title")),
         "role": s(m.get("Role")),
         "role_start": s(m.get("RoleStartDate")),
@@ -190,20 +171,13 @@ def v1_view(m):
 
 def v2_view(m):
     """Flatten a v2 committee member to comparable fields."""
-    org, role, voting = (
-        m.get("organization") or {},
-        m.get("role") or {},
-        m.get("voting") or {},
-    )
+    role, voting = m.get("role") or {}, m.get("voting") or {}
     return {
         "uid": s(m.get("uid")),
         "first_name": s(m.get("first_name")),
         "last_name": s(m.get("last_name")),
         "email": s(m.get("email")),
         "username": s(m.get("username")),
-        "org_id": s(org.get("id")),
-        "org_name": s(org.get("name")),
-        "org_website": s(org.get("website")),
         "job_title": s(m.get("job_title")),
         "role": s(role.get("name")),
         "role_start": s(role.get("start_date")),
@@ -259,9 +233,6 @@ FIELD_EQ = {
     "last_name": _plain,
     "username": _plain,
     "job_title": _plain,
-    "org_id": lambda a, b: norm_sfid(a) == norm_sfid(b),
-    "org_name": _plain,
-    "org_website": lambda a, b: norm_website(a) == norm_website(b),
     "role": _role_eq,
     "role_start": _date_eq,
     "role_end": _date_eq,
@@ -281,24 +252,9 @@ def field_equal(field, v1v, v2v):
 def tag_field(field, v1v, v2v, v2_member, v1_member=None):
     """Classify a field difference as real or a known sync-helper gap."""
     v1_member = v1_member or {}
-    org = (
-        v2_member.get("org_id")
-        or v2_member.get("org_name")
-        or v2_member.get("org_website")
-    )
     if field == "voting_start" and s(v1v) and not s(v2v):
         # lfx-v1-sync-helper#256 reads votind_start_date__c; existing members not backfilled.
         return "known-gap:voting-start-not-backfilled"
-    if field in ("org_id", "org_name", "org_website") and s(v1v) and not org:
-        # lookupV1Org: account missing, soft-deleted, other record type or empty name.
-        return "known-gap:org-unresolved"
-    if field == "org_id" and s(v1v) and not s(v2v) and v2_member.get("org_name"):
-        # committee-service clears an organization id that is not a b2b_org.
-        return "known-gap:org-id-not-b2b"
-    if field == "org_website" and s(v1v) and (s(v2v) or org):
-        # v1 shows account.website, v2 gets account_domain__c (empty when the
-        # account has no domain).
-        return "known-gap:org-website-source"
     if (
         field in ("role_start", "role_end")
         and not none_empty(v1_member.get("role"))

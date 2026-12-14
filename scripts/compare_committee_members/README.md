@@ -59,9 +59,6 @@ The comparison follows the v1 → v2 mapping in `handlers_committees.go` (`mapV1
 | v1 | v2 | Treated as equal |
 |---|---|---|
 | `FirstName`, `LastName`, `Username`, `Title` | `first_name`, `last_name`, `username`, `job_title` | Values match after trimming. |
-| `OrganizationID` | `organization.id` | Salesforce ids match on their first 15 characters. |
-| `Organization.Name` | `organization.name` | Values match after trimming. |
-| `Organization.Website` | `organization.website` | Same host, ignoring the scheme and `www.`. |
 | `Role` | `role.name` | A role outside the allowlist counts as `None`. Empty and `None` are equal. |
 | `RoleStartDate`, `RoleEndDate`, `VotingStartDate`, `VotingEndDate` | the matching dates | The first 10 characters match. The Go zero time `0001-01-01` counts as empty. |
 | `VotingStatus` | `voting.status` | An empty v2 status equals v1 empty, `None` or `Observer`. |
@@ -69,6 +66,8 @@ The comparison follows the v1 → v2 mapping in `handlers_committees.go` (`mapV1
 | `Status` | `status` | Empty counts as `Active`. |
 
 Emails that differ only in case are reported as `email_case`.
+
+Organization (`organization.id`, `name` and `website`) is not compared. v2 organizations are b2b_org records that committee maintainers manage, so they legitimately differ from the v1 Salesforce account.
 
 ## Finding tags
 
@@ -79,9 +78,6 @@ A finding is either `real` or one of the known sync-helper gaps below. Known gap
 | `known-gap:blank-email` | v1 member with no email. The sync helper skips it. |
 | `known-gap:duplicate-email` | Several v1 rows with one email on a committee. v2 rejects the duplicates with a 409. |
 | `known-gap:voting-start-not-backfilled` | v1 `votind_start_date__c` is set but v2 is empty. Fixed for new writes in #256; existing members have not been backfilled. |
-| `known-gap:org-unresolved` | v2 has no organization: the account is missing, soft-deleted, of another record type, or has no name. |
-| `known-gap:org-id-not-b2b` | committee-service cleared an organization id that is not a b2b_org, and kept the name. |
-| `known-gap:org-website-source` | v1 shows `account.website`; v2 gets `account_domain__c`, which is empty for many accounts. |
 | `known-gap:role-dates-without-role` | Role dates differ on a member whose role is empty or `None` on both sides. v1 → v2 maps role dates only when `role__c` is set, and v1 doesn't keep role dates that v2 sends with a `None` role. |
 | `known-gap:username-invalid` | The v1 username contains a space or `@`, so the sync helper doesn't send it. |
 | `known-gap:username-email-lookup` | Any other username difference. On every write, committee-service replaces the username with its own lookup from email to LFID (`committee_member_writer.go`), while v1 shows the linked contact's username. |

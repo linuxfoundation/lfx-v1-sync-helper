@@ -136,46 +136,14 @@ class CompareRosters(unittest.TestCase):
             {("field", "voting_start", "known-gap:voting-start-not-backfilled")},
         )
 
-    def test_org_unresolved(self):
+    def test_organization_not_compared(self):
+        f, _ = ccm.compare_rosters(
+            [v1_row(1)],
+            [v2_member(1, organization={"name": "Other Org", "website": "other.org"})],
+        )
+        self.assertEqual(f, [])
         f, _ = ccm.compare_rosters([v1_row(1)], [v2_member(1, organization=None)])
-        self.assertEqual({x[2] for x in fields(f)}, {"known-gap:org-unresolved"})
-
-    def test_org_id_not_b2b(self):
-        f, _ = ccm.compare_rosters(
-            [v1_row(1)],
-            [
-                v2_member(
-                    1, organization={"name": "Example Org", "website": "example.com"}
-                )
-            ],
-        )
-        self.assertEqual(fields(f), {("field", "org_id", "known-gap:org-id-not-b2b")})
-
-    def test_org_website_source(self):
-        f, _ = ccm.compare_rosters(
-            [v1_row(1)],
-            [
-                v2_member(
-                    1,
-                    organization={
-                        "id": ORG,
-                        "name": "Example Org",
-                        "website": "http://example.org",
-                    },
-                )
-            ],
-        )
-        self.assertEqual(
-            fields(f), {("field", "org_website", "known-gap:org-website-source")}
-        )
-
-    def test_org_website_source_when_v2_website_empty(self):
-        f, _ = ccm.compare_rosters(
-            [v1_row(1)], [v2_member(1, organization={"id": ORG, "name": "Example Org"})]
-        )
-        self.assertEqual(
-            fields(f), {("field", "org_website", "known-gap:org-website-source")}
-        )
+        self.assertEqual(f, [])
 
     def test_go_zero_date_is_empty(self):
         f, _ = ccm.compare_rosters(
