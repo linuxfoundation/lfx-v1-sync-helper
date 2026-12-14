@@ -383,7 +383,7 @@ Boot ordering (`main.go`): NATS + KV bucket handles → when a one-shot flag is 
   - the identities returned by `Link` show it unverified (`stage=after_link`).
 
   An empty Link response counts as success. A Lucene match on another user still returns `(true, nil)`. A 409 from `Link` is treated as already linked and returns `(true, nil)` without reading the identity; if that identity is unverified, the next run for the user reports it at `stage=already_linked`.
-- **Callers:** neither sentinel is a `management.Error`, so both are non-retryable. The live handler (`linkAlternateEmailToAuth0`) logs and ACKs, and the backfill (`syncSingleUser`, `--sync-user`/`--sync-users-file`) counts the user as failed. Users whose identities were linked unverified before this change will log `errLinkedEmailUnverified` on every event and backfill run until repaired.
+- **Callers:** neither sentinel is a `management.Error`, so both are non-retryable. The live handler (`linkAlternateEmailToAuth0`) logs and ACKs, and the backfill (`syncSingleUser`, `--sync-user`/`--sync-users-file`) counts the user as failed; its `--dry-run` preview (`previewEmailLink`) reports the same errors without writing. Users whose identities were linked unverified before this change will log `errLinkedEmailUnverified` on every event and backfill run until repaired.
 - **Manual repair** for `errLinkedEmailUnverified`: unlink the identity, set `email_verified=true` on the detached `email|` user, then relink (or re-run the user's sync). There is no automatic repair: a failure between the steps would leave the address unlinked.
 - **No stub deletion:** the helper's M2M grant has no `delete:users` (auth0-terraform), so it never deletes or recreates stubs the way auth-service does.
 
@@ -722,6 +722,8 @@ Marks stale `platform-community__c` keys in `v1-objects` as deleted. In prod, 77
 ### `--sync-user <username> [--dry-run]` (`backfill_email_profile.go`)
 
 Performs a full sync (profile + alternate emails) for a single user identified by their Auth0 username. Useful for debugging or targeted re-sync without a full backfill run.
+
+- **Dry run** (also for `--sync-users-file`): alternate emails are previewed by `previewEmailLink`, which makes only Management API reads. It runs the live eligibility and idempotency checks, then, in place of `Create`, looks up an existing `email|` user with the same adoption gate (`findExistingEmailUser`). Each address logs its `action`: `skip`, `already_linked`, `create_and_link`, `adopt_and_link` or `verify_adopt_and_link`. A predicted `errLinkedEmailUnverified` or `errEmailUserNotAdoptable` is logged as the live run logs it and counts the user as failed, like a live run. The preview assumes `Create` returns 409 exactly when an `email|` user exists, and cannot predict the `Link` response (`stage=after_link`).
 
 > **The username is not the part after `auth0|`.** An Auth0 `user_id` of the form `auth0|<suffix>` is minted by the LDAP REST Proxy (the custom component fronting LDAP and Drupal for Auth0), which sanitizes the LDAP uid so the resulting identifier is within Auth0's spec. For uids that need no sanitizing the suffix happens to equal the username, which makes the two look interchangeable — but any uid that did need sanitizing (for example one containing a space, or a UTF-8 symbol, which may be present from historical, less-conservative signup requirements) is replaced by an opaque hash. Deriving a username by stripping the `auth0|` prefix has never been safe.
 >

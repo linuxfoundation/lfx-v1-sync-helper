@@ -166,13 +166,17 @@ func syncSingleUser(ctx context.Context, username string, dryRun bool) error {
 
 	for _, c := range candidates {
 		if dryRun {
-			if !emailLinkEligibility(ctx, auth0User, c.email) {
-				logger.With("auth0_user_id", auth0UserID, "email", c.email).
-					Info("[dry-run] email link not eligible, would skip")
+			// Read-only preview: a predicted refusal or unverified link is
+			// counted as an error, as the live run would count it.
+			action, err := previewEmailLink(ctx, auth0User, c.email)
+			if err != nil {
+				logger.With("error", err, "auth0_user_id", auth0UserID, "email", c.email).
+					Warn("[dry-run] email link would fail")
+				errs = append(errs, fmt.Errorf("linking email %s: %w", c.email, err))
 				continue
 			}
-			logger.With("auth0_user_id", auth0UserID, "email", c.email).
-				Info("[dry-run] would link alternate email to Auth0 user")
+			logger.With("auth0_user_id", auth0UserID, "email", c.email, "action", action).
+				Info("[dry-run] email link preview")
 			continue
 		}
 

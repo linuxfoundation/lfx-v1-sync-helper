@@ -912,6 +912,134 @@ func TestLinkEmailIdentity(t *testing.T) {
 	})
 }
 
+func TestPreviewEmailLink(t *testing.T) {
+	// assertNoWrites fails the test if the preview created, updated or linked
+	// anything: a dry run makes only reads.
+	assertNoWrites := func(t *testing.T, fake *fakeAuth0Users) {
+		t.Helper()
+		if len(fake.created) != 0 || len(fake.calls) != 0 || len(fake.unlinked) != 0 {
+			t.Errorf("expected no writes, got created=%d calls=%v unlinked=%d", len(fake.created), fake.calls, len(fake.unlinked))
+		}
+	}
+
+	t.Run("no email user: would create and link", func(t *testing.T) {
+		fake := &fakeAuth0Users{
+			users:        map[string]*management.User{"auth0|primary": {ID: auth0.String("auth0|primary")}},
+			usersByEmail: map[string][]*management.User{},
+		}
+		defer setupLinkTest(t, fake)()
+
+		action, err := previewEmailLink(context.Background(), fake.users["auth0|primary"], "alt@example.com")
+		if err != nil || action != emailLinkPreviewCreate {
+			t.Fatalf("got (%q, %v), want (%q, nil)", action, err, emailLinkPreviewCreate)
+		}
+		assertNoWrites(t, fake)
+	})
+
+	t.Run("verified adoptable stub: would adopt and link", func(t *testing.T) {
+		fake := newStubConflictFake(newEmailStubUser("email|stub1", "alt@example.com", true))
+		defer setupLinkTest(t, fake)()
+
+		action, err := previewEmailLink(context.Background(), fake.users["auth0|primary"], "alt@example.com")
+		if err != nil || action != emailLinkPreviewAdopt {
+			t.Fatalf("got (%q, %v), want (%q, nil)", action, err, emailLinkPreviewAdopt)
+		}
+		assertNoWrites(t, fake)
+	})
+
+	t.Run("unverified adoptable stub: would verify, adopt and link without updating", func(t *testing.T) {
+		fake := newStubConflictFake(newEmailStubUser("email|stub1", "alt@example.com", false))
+		defer setupLinkTest(t, fake)()
+
+		action, err := previewEmailLink(context.Background(), fake.users["auth0|primary"], "alt@example.com")
+		if err != nil || action != emailLinkPreviewVerifyAdopt {
+			t.Fatalf("got (%q, %v), want (%q, nil)", action, err, emailLinkPreviewVerifyAdopt)
+		}
+		assertNoWrites(t, fake)
+	})
+
+	t.Run("stub that has logged in: reports the refusal a live run would return", func(t *testing.T) {
+		stub := newEmailStubUser("email|stub1", "alt@example.com", false)
+		stub.LoginsCount = ptr(int64(2))
+		fake := newStubConflictFake(stub)
+		defer setupLinkTest(t, fake)()
+
+		action, err := previewEmailLink(context.Background(), fake.users["auth0|primary"], "alt@example.com")
+		if !errors.Is(err, errEmailUserNotAdoptable) {
+			t.Fatalf("expected errEmailUserNotAdoptable, got (%q, %v)", action, err)
+		}
+		if isRetryableAuth0Error(err) {
+			t.Error("errEmailUserNotAdoptable must not be retryable")
+		}
+		assertNoWrites(t, fake)
+	})
+
+	t.Run("multiple email users: reports the refusal", func(t *testing.T) {
+		fake := newStubConflictFake(newEmailStubUser("email|stub1", "alt@example.com", false))
+		fake.users["email|stub2"] = newEmailStubUser("email|stub2", "alt@example.com", false)
+		fake.usersByEmail["alt@example.com"] = append(fake.usersByEmail["alt@example.com"], &management.User{ID: auth0.String("email|stub2")})
+		defer setupLinkTest(t, fake)()
+
+		if _, err := previewEmailLink(context.Background(), fake.users["auth0|primary"], "alt@example.com"); !errors.Is(err, errEmailUserNotAdoptable) {
+			t.Fatalf("expected errEmailUserNotAdoptable, got %v", err)
+		}
+		assertNoWrites(t, fake)
+	})
+
+	t.Run("linked to the primary unverified: reports errLinkedEmailUnverified", func(t *testing.T) {
+		primary := &management.User{
+			ID:         auth0.String("auth0|primary"),
+			Identities: []*management.UserIdentity{ptr(newUnverifiedEmailIdentity("linked1", "alt@example.com"))},
+		}
+		fake := &fakeAuth0Users{users: map[string]*management.User{"auth0|primary": primary}}
+		defer setupLinkTest(t, fake)()
+
+		if _, err := previewEmailLink(context.Background(), primary, "alt@example.com"); !errors.Is(err, errLinkedEmailUnverified) {
+			t.Fatalf("expected errLinkedEmailUnverified, got %v", err)
+		}
+		assertNoWrites(t, fake)
+	})
+
+	t.Run("linked to the primary verified: already linked", func(t *testing.T) {
+		primary := &management.User{
+			ID:         auth0.String("auth0|primary"),
+			Identities: []*management.UserIdentity{ptr(newEmailIdentity("linked1", "alt@example.com"))},
+		}
+		fake := &fakeAuth0Users{users: map[string]*management.User{"auth0|primary": primary}}
+		defer setupLinkTest(t, fake)()
+
+		action, err := previewEmailLink(context.Background(), primary, "alt@example.com")
+		if err != nil || action != emailLinkPreviewAlreadyLinked {
+			t.Fatalf("got (%q, %v), want (%q, nil)", action, err, emailLinkPreviewAlreadyLinked)
+		}
+		assertNoWrites(t, fake)
+	})
+
+	t.Run("primary's own email: skip", func(t *testing.T) {
+		primary := &management.User{ID: auth0.String("auth0|primary"), Email: auth0.String("Alt@Example.com")}
+		fake := &fakeAuth0Users{users: map[string]*management.User{"auth0|primary": primary}}
+		defer setupLinkTest(t, fake)()
+
+		action, err := previewEmailLink(context.Background(), primary, "alt@example.com")
+		if err != nil || action != emailLinkPreviewSkip {
+			t.Fatalf("got (%q, %v), want (%q, nil)", action, err, emailLinkPreviewSkip)
+		}
+		assertNoWrites(t, fake)
+	})
+
+	t.Run("fresh read 429 stays retryable", func(t *testing.T) {
+		fake := newStubConflictFake(newEmailStubUser("email|stub1", "alt@example.com", false))
+		fake.readErrByID = map[string]error{"email|stub1": &mgmtError{status: http.StatusTooManyRequests, message: "rate limited"}}
+		defer setupLinkTest(t, fake)()
+
+		_, err := previewEmailLink(context.Background(), fake.users["auth0|primary"], "alt@example.com")
+		if err == nil || !isRetryableAuth0Error(err) {
+			t.Fatalf("expected a retryable wrapped 429, got %v", err)
+		}
+		assertNoWrites(t, fake)
+	})
+}
+
 func TestEmailIdentityVerified(t *testing.T) {
 	withProfile := func(profile map[string]interface{}) *management.UserIdentity {
 		return &management.UserIdentity{Provider: auth0.String("email"), ProfileData: &profile}
