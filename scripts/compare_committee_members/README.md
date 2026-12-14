@@ -1,0 +1,115 @@
+<!-- Copyright The Linux Foundation and each contributor to LFX. -->
+<!-- SPDX-License-Identifier: MIT -->
+
+# compare_committee_members
+
+A repeatable, read-only check that every committee roster in PCC (LFX v1) matches its LFX v2 counterpart. It sends only HTTP GET requests, using the token from `lfx auth token`, to the v1 API gateway and the v2 LFX API. It uses no NATS, Postgres, OpenSearch client or kubectl, and it makes no writes.
+
+Log in first with `lfx auth login`, then:
+
+```sh
+uv run compare_committee_members.py run                      # full sweep
+uv run compare_committee_members.py run --committee <v2 uid> # one committee (repeatable)
+uv run compare_committee_members.py run --recheck latest     # only the last run's problems
+uv run compare_committee_members.py summary latest           # rewrite summary.md
+uv run compare_committee_members.py diff <old run> latest    # drift: new / fixed / persisting
+```
+
+`run` also writes `summary.md` when it finishes. A run directory can be named by its timestamp, by its full path, or as `latest`.
+
+## Run data
+
+Run data contains member emails and names. It is written only under `~/.local/share/lfx-v1v2-member-check/` (directory mode 0700, files 0600). Set `LFX_V1V2_CHECK_DIR` to use a different directory. Never commit run data.
+
+```text
+cache/committee-map.json   confirmed v2 committee → v1 project/committee pairs
+runs/<UTC timestamp>/
+  committees.jsonl         one line per committee: status, counts, findings
+  meta.json                mode, duration, HTTP call counts, tool git SHA
+  summary.md               totals, findings by tag and field, worst committees
+  drift.md, drift.jsonl    written by `diff` into the newer run
+```
+
+Each committee line has one of these statuses:
+
+| Status | Meaning |
+|---|---|
+| `match` | No findings. |
+| `known_gaps_only` | Every finding is tagged `known-gap:*`. |
+| `mismatch` | At least one `real` finding. |
+| `unpaired_v2` | No v1 committee was found for this v2 committee: no v1 project for its slug, or no committee with its name. |
+| `v1_only_committee` | A v1 committee under a paired project that has no v2 committee with the same name. Full runs only. |
+| `error` | An API call failed after retries. |
+
+## How it pairs records
+
+Committees are paired in two steps:
+
+1. v2 committees are grouped by `project_uid`, and each slug seen on that project's committees is tried, most common first, against `project-service/v1/projects?slug=`. A committee's indexed `project_slug` is set only when the committee is written, so it can be stale after a project slug rename.
+2. The v1 committee tree is flattened, and committees are matched by name: an exact match first, then a trimmed, case-insensitive match. An ambiguous loose match is left unpaired.
+
+The v2 → v1 mapping API (`/v1-sync-helper/mappings/...`) needs the `v1-mapping-callers` team, so the tool doesn't use it. Confirmed pairs are cached, so `--committee` and `--recheck` runs skip the project and tree calls.
+
+Members are paired by email, trimmed and lowercased, within a committee pair.
+
+## Compared fields and normalization
+
+The comparison follows the v1 → v2 mapping in `handlers_committees.go` (`mapV1DataToCommitteeMember*Payload`).
+
+| v1 | v2 | Treated as equal |
+|---|---|---|
+| `FirstName`, `LastName`, `Username`, `Title` | `first_name`, `last_name`, `username`, `job_title` | Values match after trimming. |
+| `OrganizationID` | `organization.id` | Salesforce ids match on their first 15 characters. |
+| `Organization.Name` | `organization.name` | Values match after trimming. |
+| `Organization.Website` | `organization.website` | Same host, ignoring the scheme and `www.`. |
+| `Role` | `role.name` | A role outside the allowlist counts as `None`. Empty and `None` are equal. |
+| `RoleStartDate`, `RoleEndDate`, `VotingStartDate`, `VotingEndDate` | the matching dates | The first 10 characters match. The Go zero time `0001-01-01` counts as empty. |
+| `VotingStatus` | `voting.status` | An empty v2 status equals v1 empty, `None` or `Observer`. |
+| `AppointedBy` | `appointed_by` | A value outside the allowlist counts as `None`. |
+| `Status` | `status` | Empty counts as `Active`. |
+
+Emails that differ only in case are reported as `email_case`.
+
+## Finding tags
+
+A finding is either `real` or one of the known sync-helper gaps below. Known gaps are reported, not hidden, so `diff` shows them closing when they are repaired.
+
+| Tag | Cause |
+|---|---|
+| `known-gap:blank-email` | v1 member with no email. The sync helper skips it. |
+| `known-gap:duplicate-email` | Several v1 rows with one email on a committee. v2 rejects the duplicates with a 409. |
+| `known-gap:voting-start-not-backfilled` | v1 `votind_start_date__c` is set but v2 is empty. Fixed for new writes in #256; existing members have not been backfilled. |
+| `known-gap:org-unresolved` | v2 has no organization: the account is missing, soft-deleted, of another record type, or has no name. |
+| `known-gap:org-id-not-b2b` | committee-service cleared an organization id that is not a b2b_org, and kept the name. |
+| `known-gap:org-website-source` | v1 shows `account.website`; v2 gets `account_domain__c`, which is empty for many accounts. |
+| `known-gap:role-dates-without-role` | Role dates differ on a member whose role is empty or `None` on both sides. v1 → v2 maps role dates only when `role__c` is set, and v1 doesn't keep role dates that v2 sends with a `None` role. |
+| `known-gap:username-invalid` | The v1 username contains a space or `@`, so the sync helper doesn't send it. |
+| `known-gap:username-email-lookup` | Any other username difference. On every write, committee-service replaces the username with its own lookup from email to LFID (`committee_member_writer.go`), while v1 shows the linked contact's username. |
+
+## Tracking drift
+
+`diff OLD NEW` matches findings on the key committee + email + kind + field, and reports each as new, fixed or persisting. Only committees present in `NEW` are in scope, so diffing a `--recheck` run against a full run never reports unchecked committees as fixed.
+
+Typical loop:
+
+1. A full `run` gives the baseline.
+2. Repair data.
+3. `run --recheck latest`, then `diff <baseline> latest`.
+
+## Expected time
+
+Measured on production on 2026-12-14 with 24 workers:
+
+| Run | Time |
+|---|---|
+| Full run: 3,129 v2 committees, about 75k members per side, about 7.6k GETs | About 2 minutes. |
+| `--recheck` of 1,730 committees, using the pairing cache | About 1 minute. |
+| `summary`, `diff` | Seconds. |
+
+The v1 committee-tree endpoint omits some committees from every page while still counting them in `TotalSize`; cncf, for example, returns 35 of 36. `meta.json` lists the shortfall per project in `v1_committees_omitted_by_api`.
+
+## Tests
+
+```sh
+python3 -m unittest test_compare_committee_members
+```

@@ -1,0 +1,1175 @@
+#!/usr/bin/env python3
+# Copyright The Linux Foundation and each contributor to LFX.
+# SPDX-License-Identifier: MIT
+# /// script
+# requires-python = ">=3.12"
+# dependencies = []
+# ///
+
+"""Compare every committee roster between PCC (LFX v1) and LFX v2, repeatably.
+
+READ-ONLY. Only HTTP GET requests, with the bearer token from `lfx auth token`
+(never printed): the v1 API gateway and the v2 LFX API. No NATS, Postgres,
+OpenSearch client or kubectl, and no writes to any API.
+
+Subcommands:
+  run      Fetch both sides and write a run directory (committees.jsonl, meta.json).
+  summary  Write summary.md for a run.
+  diff     Track drift between two runs: new, fixed and persisting findings.
+
+  uv run compare_committee_members.py run                      # full sweep
+  uv run compare_committee_members.py run --committee <v2 uid> # pilot / one committee
+  uv run compare_committee_members.py run --recheck latest     # only last run's problems
+  uv run compare_committee_members.py summary latest
+  uv run compare_committee_members.py diff <old run> latest
+
+Endpoints (all GET):
+  v2  /query/resources?v=1&type=committee        list every committee (paginated)
+  v2  /committees/{uid}/members?v=1              full roster, unpaginated
+  v1  project-service/v1/projects?slug=<slug>    v1 project for a v2 project slug
+  v1  project-service/v2/projects/{p}/committees committee tree (subcommittees nested)
+  v1  project-service/v2/projects/{p}/committees/{c}/members?pageSize=&offset=
+
+Pairing:
+  Committees: v2 project slug -> v1 project; then committee name, exact first,
+  then trimmed and case-insensitive. The v2 -> v1 mapping API
+  (/v1-sync-helper/mappings/...) needs the v1-mapping-callers team, so it is
+  not used. Confirmed pairs are cached in <data dir>/cache/committee-map.json.
+  Members: by email (trimmed, lowercased) within a committee pair.
+
+Every finding has the stable key (committee, email, field) and a tag: `real`
+or `known-gap:<reason>` for differences the sync helper produces by design or
+by a known, not yet repaired, defect. `diff` matches findings on that key.
+
+Run data holds member emails and names. It is written only under the data
+directory (default ~/.local/share/lfx-v1v2-member-check, mode 0700, override
+with LFX_V1V2_CHECK_DIR) and must never be committed.
+"""
+
+import argparse
+import collections
+import concurrent.futures as cf
+import datetime as dt
+import json
+import os
+import pathlib
+import re
+import subprocess  # nosec B404: fixed argv only (lfx auth token, git rev-parse)
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+HERE = pathlib.Path(__file__).resolve().parent
+V1_BASE = "https://api-gw.platform.linuxfoundation.org"
+V2_BASE = "https://lfx-api.v2.cluster.lfx.dev"
+DEFAULT_DIR = pathlib.Path.home() / ".local" / "share" / "lfx-v1v2-member-check"
+TOKEN_MAX_AGE = 600  # seconds
+V1_PAGE = 500
+V1_TREE_PAGE = 1000
+V2_PAGE = 100
+
+# handlers_committees.go allowedRoleNames / allowedAppointedByValues: anything
+# else is written to v2 as "None".
+ALLOWED_ROLES = {
+    "Chair",
+    "Counsel",
+    "Developer Seat",
+    "TAC/TOC Representative",
+    "Director",
+    "Lead",
+    "None",
+    "Secretary",
+    "Treasurer",
+    "Vice Chair",
+    "LF Staff",
+}
+ALLOWED_APPOINTED_BY = {
+    "Community",
+    "Membership Entitlement",
+    "Vote of End User Member Class",
+    "Vote of TSC Committee",
+    "Vote of TAC Committee",
+    "Vote of Academic Member Class",
+    "Vote of Lab Member Class",
+    "Vote of Marketing Committee",
+    "Vote of Governing Board",
+    "Vote of General Member Class",
+    "Vote of End User Committee",
+    "Vote of TOC Committee",
+    "Vote of Gold Member Class",
+    "Vote of Silver Member Class",
+    "Vote of Strategic Membership Class",
+    "None",
+}
+
+SF_ID_RE = re.compile(r"^[A-Za-z0-9]{15}([A-Za-z0-9]{3})?$")
+
+
+class ApiError(Exception):
+    pass
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------
+# Normalization and comparison (pure; unit-tested)
+# --------------------------------------------------------------------------
+def s(v):
+    """Trimmed string; None -> ''."""
+    return "" if v is None else str(v).strip()
+
+
+def none_empty(v):
+    """'None' (any case), 'null' and '' all mean empty."""
+    t = s(v)
+    return "" if t.lower() in ("none", "null") else t
+
+
+def norm_email(v):
+    return s(v).lower()
+
+
+def norm_sfid(v):
+    """Salesforce ids compare on their 15-char case-sensitive prefix; other ids exactly."""
+    t = s(v)
+    return t[:15] if SF_ID_RE.match(t) else t
+
+
+def norm_date(v):
+    """First 10 chars of an ISO date; the Go zero time (0001-01-01) means empty."""
+    t = none_empty(v)
+    t = t[:10] if re.match(r"^\d{4}-\d{2}-\d{2}", t) else t
+    return "" if t == "0001-01-01" else t
+
+
+def norm_website(v):
+    w = s(v).lower()
+    w = re.sub(r"^[a-z][a-z0-9+.-]*://", "", w)
+    w = w.split("/")[0].split("?")[0].split("#")[0].split(":")[0]
+    return w.removeprefix("www.").strip(". ")
+
+
+def voting_equal(v1, v2):
+    """v2 empty matches v1 '', 'None' or 'Observer' (what v2->v1 writes for an
+    empty v2 status); otherwise case-insensitive equal."""
+    a, b = none_empty(v1).lower(), none_empty(v2).lower()
+    if b == "":
+        return a in ("", "observer")
+    return a == b
+
+
+def v1_view(m):
+    """Flatten a PCC committee member row to comparable fields."""
+    org = m.get("Organization") or {}
+    return {
+        "record_id": s(m.get("ID")),
+        "contact_id": s(m.get("MemberID")),
+        "first_name": s(m.get("FirstName")),
+        "last_name": s(m.get("LastName")),
+        "email": s(m.get("Email")),
+        "username": s(m.get("Username")),
+        "org_id": s(m.get("OrganizationID") or org.get("ID")),
+        "org_name": s(org.get("Name")),
+        "org_website": s(org.get("Website")),
+        "job_title": s(m.get("Title")),
+        "role": s(m.get("Role")),
+        "role_start": s(m.get("RoleStartDate")),
+        "role_end": s(m.get("RoleEndDate")),
+        "voting_status": s(m.get("VotingStatus")),
+        "voting_start": s(m.get("VotingStartDate")),
+        "voting_end": s(m.get("VotingEndDate")),
+        "appointed_by": s(m.get("AppointedBy")),
+        "status": s(m.get("Status")),
+    }
+
+
+def v2_view(m):
+    """Flatten a v2 committee member to comparable fields."""
+    org, role, voting = (
+        m.get("organization") or {},
+        m.get("role") or {},
+        m.get("voting") or {},
+    )
+    return {
+        "uid": s(m.get("uid")),
+        "first_name": s(m.get("first_name")),
+        "last_name": s(m.get("last_name")),
+        "email": s(m.get("email")),
+        "username": s(m.get("username")),
+        "org_id": s(org.get("id")),
+        "org_name": s(org.get("name")),
+        "org_website": s(org.get("website")),
+        "job_title": s(m.get("job_title")),
+        "role": s(role.get("name")),
+        "role_start": s(role.get("start_date")),
+        "role_end": s(role.get("end_date")),
+        "voting_status": s(voting.get("status")),
+        "voting_start": s(voting.get("start_date")),
+        "voting_end": s(voting.get("end_date")),
+        "appointed_by": s(m.get("appointed_by")),
+        "status": s(m.get("status")),
+    }
+
+
+def norm_name(v):
+    """Committee name key for the loose match: trimmed, inner space collapsed, casefolded."""
+    return re.sub(r"\s+", " ", s(v)).casefold()
+
+
+def mapped_role(v1_role):
+    """What the sync helper writes to v2 for a v1 role__c."""
+    r = s(v1_role)
+    return r if r in ALLOWED_ROLES else "None"
+
+
+def mapped_appointed_by(v1_value):
+    a = s(v1_value)
+    return a if a in ALLOWED_APPOINTED_BY else "None"
+
+
+def _plain(a, b):
+    return s(a) == s(b)
+
+
+def _role_eq(a, b):
+    return none_empty(mapped_role(a) if s(a) else "") == none_empty(b)
+
+
+def _appointed_eq(a, b):
+    return none_empty(mapped_appointed_by(a)) == none_empty(b)
+
+
+def _status_eq(a, b):
+    return (s(a) or "Active").lower() == (s(b) or "Active").lower()
+
+
+def _date_eq(a, b):
+    return norm_date(a) == norm_date(b)
+
+
+# Fields compared on a paired member (v1 -> v2 mapping in handlers_committees.go).
+# email is the pairing key, so it is only checked for its exact spelling.
+FIELD_EQ = {
+    "first_name": _plain,
+    "last_name": _plain,
+    "username": _plain,
+    "job_title": _plain,
+    "org_id": lambda a, b: norm_sfid(a) == norm_sfid(b),
+    "org_name": _plain,
+    "org_website": lambda a, b: norm_website(a) == norm_website(b),
+    "role": _role_eq,
+    "role_start": _date_eq,
+    "role_end": _date_eq,
+    "voting_status": voting_equal,
+    "voting_start": _date_eq,
+    "voting_end": _date_eq,
+    "appointed_by": _appointed_eq,
+    "status": _status_eq,
+}
+COMPARED = list(FIELD_EQ)
+
+
+def field_equal(field, v1v, v2v):
+    return FIELD_EQ[field](v1v, v2v)
+
+
+def tag_field(field, v1v, v2v, v2_member, v1_member=None):
+    """Classify a field difference as real or a known sync-helper gap."""
+    v1_member = v1_member or {}
+    org = (
+        v2_member.get("org_id")
+        or v2_member.get("org_name")
+        or v2_member.get("org_website")
+    )
+    if field == "voting_start" and s(v1v) and not s(v2v):
+        # lfx-v1-sync-helper#256 reads votind_start_date__c; existing members not backfilled.
+        return "known-gap:voting-start-not-backfilled"
+    if field in ("org_id", "org_name", "org_website") and s(v1v) and not org:
+        # lookupV1Org: account missing, soft-deleted, other record type or empty name.
+        return "known-gap:org-unresolved"
+    if field == "org_id" and s(v1v) and not s(v2v) and v2_member.get("org_name"):
+        # committee-service clears an organization id that is not a b2b_org.
+        return "known-gap:org-id-not-b2b"
+    if field == "org_website" and s(v1v) and (s(v2v) or org):
+        # v1 shows account.website, v2 gets account_domain__c (empty when the
+        # account has no domain).
+        return "known-gap:org-website-source"
+    if (
+        field in ("role_start", "role_end")
+        and not none_empty(v1_member.get("role"))
+        and not none_empty(v2_member.get("role"))
+    ):
+        # v1->v2 maps role dates only inside the role block (role__c non-empty),
+        # and v1 does not keep role dates sent with an empty/None role.
+        return "known-gap:role-dates-without-role"
+    if field == "username":
+        # committee-service replaces the username with its email -> LFID lookup
+        # on every write (committee_member_writer.go); v1 shows the contact's.
+        return (
+            "known-gap:username-invalid"
+            if s(v1v) and not s(v2v) and re.search(r"[\s@]", s(v1v))
+            else "known-gap:username-email-lookup"
+        )
+    return "real"
+
+
+def compare_rosters(v1_rows, v2_rows):
+    """Compare one committee pair. Returns (findings, stats).
+
+    findings: list of dicts with kind (field|v1_only|v2_only|duplicate_email),
+    field, email (lowercased), v1, v2 and tag.
+    """
+    v1v = [v1_view(r) for r in v1_rows]
+    v2v = [v2_view(r) for r in v2_rows]
+    findings = []
+    by1 = collections.defaultdict(list)
+    for v in v1v:
+        by1[norm_email(v["email"])].append(v)
+    by2 = collections.defaultdict(list)
+    for v in v2v:
+        by2[norm_email(v["email"])].append(v)
+
+    for email in sorted(set(by1) | set(by2)):
+        a, b = by1.get(email, []), by2.get(email, [])
+        if not email:
+            for v in a:
+                findings.append(
+                    {
+                        "kind": "v1_only",
+                        "field": "",
+                        "email": "",
+                        "v1": v["record_id"],
+                        "v2": None,
+                        "tag": "known-gap:blank-email",
+                    }
+                )
+            for v in b:
+                findings.append(
+                    {
+                        "kind": "v2_only",
+                        "field": "",
+                        "email": "",
+                        "v1": None,
+                        "v2": v["uid"],
+                        "tag": "real",
+                    }
+                )
+            continue
+        if len(a) > 1:
+            findings.append(
+                {
+                    "kind": "duplicate_email",
+                    "field": "v1",
+                    "email": email,
+                    "v1": [v["record_id"] for v in a],
+                    "v2": None,
+                    "tag": "known-gap:duplicate-email",
+                }
+            )
+        if len(b) > 1:
+            findings.append(
+                {
+                    "kind": "duplicate_email",
+                    "field": "v2",
+                    "email": email,
+                    "v1": None,
+                    "v2": [v["uid"] for v in b],
+                    "tag": "real",
+                }
+            )
+        if a and not b:
+            findings.append(
+                {
+                    "kind": "v1_only",
+                    "field": "",
+                    "email": email,
+                    "v1": a[0]["record_id"],
+                    "v2": None,
+                    "tag": "real",
+                }
+            )
+            continue
+        if b and not a:
+            findings.append(
+                {
+                    "kind": "v2_only",
+                    "field": "",
+                    "email": email,
+                    "v1": None,
+                    "v2": b[0]["uid"],
+                    "tag": "real",
+                }
+            )
+            continue
+        x, y = a[0], b[0]
+        if (
+            s(x["email"]) != s(y["email"])
+            and s(x["email"]).lower() == s(y["email"]).lower()
+        ):
+            findings.append(
+                {
+                    "kind": "field",
+                    "field": "email_case",
+                    "email": email,
+                    "v1": x["email"],
+                    "v2": y["email"],
+                    "tag": "real",
+                }
+            )
+        for f in COMPARED:
+            if not field_equal(f, x.get(f, ""), y.get(f, "")):
+                findings.append(
+                    {
+                        "kind": "field",
+                        "field": f,
+                        "email": email,
+                        "v1": x.get(f) or None,
+                        "v2": y.get(f) or None,
+                        "tag": tag_field(f, x.get(f, ""), y.get(f, ""), y, x),
+                    }
+                )
+    stats = {"v1_members": len(v1v), "v2_members": len(v2v)}
+    return findings, stats
+
+
+def match_committees(v2_committees, v1_tree):
+    """Pair one project's v2 committees with its flattened v1 committees.
+
+    Returns (pairs [(v2, v1, how)], v2_unpaired, v1_unpaired).
+    """
+    v1_left = list(v1_tree)
+    pairs, v2_left = [], []
+    for c in sorted(v2_committees, key=lambda c: s(c.get("uid"))):
+        hit = next((v for v in v1_left if v.get("Name") == c.get("name")), None)
+        how = "exact"
+        if hit is None:
+            cands = [
+                v
+                for v in v1_left
+                if norm_name(v.get("Name")) == norm_name(c.get("name"))
+            ]
+            hit, how = (cands[0], "loose") if len(cands) == 1 else (None, "")
+        if hit is None:
+            v2_left.append(c)
+            continue
+        v1_left.remove(hit)
+        pairs.append((c, hit, how))
+    return pairs, v2_left, v1_left
+
+
+def flatten_tree(committees):
+    out = []
+    stack = list(committees or [])
+    while stack:
+        c = stack.pop(0)
+        out.append(c)
+        stack.extend(c.get("Subcommittees") or [])
+    return out
+
+
+def finding_key(line, f):
+    return "|".join(
+        [
+            line["key"],
+            f.get("email", ""),
+            f["kind"],
+            f.get("field", ""),
+            # blank-email rows have no email; keep them distinct by record
+            s(f.get("v1")) if not f.get("email") and f["kind"] == "v1_only" else "",
+        ]
+    )
+
+
+def committee_key(v2uid=None, v1id=None):
+    return f"v2:{v2uid}" if v2uid else f"v1:{v1id}"
+
+
+# --------------------------------------------------------------------------
+# HTTP (GET only; one token shared by every thread)
+# --------------------------------------------------------------------------
+class Http:
+    def __init__(self, v1_base=V1_BASE, v2_base=V2_BASE):
+        for base in (v1_base, v2_base):
+            if not base.startswith("https://"):
+                raise ApiError(f"base URL must be https: {base}")
+        self.v1_base, self.v2_base = v1_base.rstrip("/"), v2_base.rstrip("/")
+        self._tok, self._tok_at = None, 0.0
+        self._lock = threading.Lock()
+        self.calls = collections.Counter()
+
+    def token(self, force=False, seen=None):
+        with self._lock:
+            stale = time.time() - self._tok_at > TOKEN_MAX_AGE
+            if self._tok is None or stale or (force and self._tok == seen):
+                try:
+                    out = subprocess.run(  # nosec B603 B607: fixed argv, lfx on PATH
+                        ["lfx", "auth", "token"],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        timeout=60,
+                        stdin=subprocess.DEVNULL,
+                    )
+                except (
+                    subprocess.CalledProcessError,
+                    subprocess.TimeoutExpired,
+                    FileNotFoundError,
+                ) as e:
+                    raise ApiError(
+                        "`lfx auth token` failed; log in with `lfx auth login`"
+                    ) from e
+                tok = out.stdout.strip()
+                if not tok:
+                    raise ApiError("`lfx auth token` returned an empty token")
+                self._tok, self._tok_at = tok, time.time()
+            return self._tok
+
+    def get(self, side, path, params=None, retries=5):
+        """GET <base>/path. Returns (status, json). 404 returns (404, None)."""
+        base = self.v1_base if side == "v1" else self.v2_base
+        url = f"{base}/{path.lstrip('/')}"
+        if params:
+            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
+        attempt, refreshed = 0, False
+        while True:
+            tok = self.token()
+            req = urllib.request.Request(
+                url,
+                method="GET",
+                headers={
+                    "Authorization": f"Bearer {tok}",
+                    "Accept": "application/json",
+                },
+            )
+            if req.get_method() != "GET":
+                raise ApiError("refusing a non-GET request")
+            with self._lock:
+                self.calls[side] += 1
+            try:
+                # base URLs are checked to be https in __init__
+                with urllib.request.urlopen(req, timeout=90) as r:  # nosec B310
+                    body = r.read()
+                    return r.status, (json.loads(body) if body else None)
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and not refreshed:
+                    self.token(force=True, seen=tok)
+                    refreshed = True
+                    continue
+                if e.code in (429, 500, 502, 503, 504) and attempt < retries:
+                    attempt += 1
+                    time.sleep(min(30, 2**attempt))
+                    continue
+                return e.code, None
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+                if attempt < retries:
+                    attempt += 1
+                    time.sleep(min(30, 2**attempt))
+                    continue
+                raise ApiError(f"{side} GET {path.split('?')[0]}: {e}") from e
+
+    def get_ok(self, side, path, params=None):
+        st, d = self.get(side, path, params)
+        if st != 200:
+            raise ApiError(f"{side} GET {path.split('?')[0]} returned HTTP {st}")
+        return d
+
+    def v1_paged(self, path, page_size=V1_PAGE):
+        out, offset = [], 0
+        while True:
+            d = self.get_ok("v1", path, {"pageSize": page_size, "offset": offset}) or {}
+            data = d.get("Data") or []
+            out.extend(data)
+            total = (d.get("Metadata") or {}).get("TotalSize")
+            offset += len(data)
+            if not data or total is None or offset >= total:
+                if total is not None and len(out) != total:
+                    raise ApiError(f"v1 GET {path}: read {len(out)} of {total} rows")
+                return out
+
+    def v1_tree(self, project_id):
+        """A v1 project's committees, subcommittees flattened, and the shortfall
+        against TotalSize. Data holds only top-level committees with their
+        subcommittees nested; TotalSize also counts committees the endpoint
+        never returns on any page (seen on prod, e.g. 35 of 36), so a shortfall
+        is recorded rather than treated as a failed read."""
+        d = (
+            self.get_ok(
+                "v1",
+                f"project-service/v2/projects/{project_id}/committees",
+                {"pageSize": V1_TREE_PAGE, "offset": 0},
+            )
+            or {}
+        )
+        tree = flatten_tree(d.get("Data") or [])
+        total = (d.get("Metadata") or {}).get("TotalSize")
+        if len(d.get("Data") or []) >= V1_TREE_PAGE:
+            raise ApiError(
+                f"v1 committees of {project_id}: more than {V1_TREE_PAGE} top-level committees"
+            )
+        return tree, max(0, (total or 0) - len(tree))
+
+    def v2_query(self, params):
+        out, tok = [], None
+        while True:
+            q = [("v", "1"), ("page_size", str(V2_PAGE))] + list(params)
+            if tok:
+                q.append(("page_token", tok))
+            d = self.get_ok("v2", "/query/resources?" + urllib.parse.urlencode(q)) or {}
+            out.extend(r.get("data") or {} for r in d.get("resources") or [])
+            tok = d.get("page_token")
+            if not tok:
+                return out
+
+
+# --------------------------------------------------------------------------
+# Data directory
+# --------------------------------------------------------------------------
+def data_dir():
+    d = pathlib.Path(os.environ.get("LFX_V1V2_CHECK_DIR") or DEFAULT_DIR)
+    for sub in ("", "runs", "cache"):
+        (d / sub).mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(d, 0o700)
+    return d
+
+
+def resolve_run(name):
+    runs = data_dir() / "runs"
+    if name == "latest":
+        done = sorted(p for p in runs.iterdir() if (p / "meta.json").exists())
+        if not done:
+            raise SystemExit("no completed runs")
+        return done[-1]
+    p = pathlib.Path(name)
+    if not p.is_absolute():
+        p = runs / name
+    if not (p / "committees.jsonl").exists():
+        raise SystemExit(f"not a run directory: {p}")
+    return p
+
+
+def load_json(path, default):
+    try:
+        return json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return default
+
+
+def save_json(path, obj):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj, indent=1, sort_keys=True))
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def read_lines(run):
+    with open(run / "committees.jsonl") as f:
+        return [json.loads(x) for x in f if x.strip()]
+
+
+def git_sha():
+    try:
+        return subprocess.run(  # nosec B603 B607: fixed argv, git on PATH
+            ["git", "-C", str(HERE), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        ).stdout.strip()
+    except (
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+        FileNotFoundError,
+    ):
+        return ""
+
+
+# --------------------------------------------------------------------------
+# run
+# --------------------------------------------------------------------------
+def cmd_run(args):
+    dd = data_dir()
+    started = time.time()
+    run_dir = dd / "runs" / dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
+    run_dir.mkdir(mode=0o700)
+    http = Http(args.v1_base, args.v2_base)
+    cache_path = dd / "cache" / "committee-map.json"
+    cache = {} if args.refresh_map else load_json(cache_path, {})
+    cache_lock = threading.Lock()
+
+    log("listing v2 committees ...")
+    v2_all = http.v2_query([("type", "committee")])
+    log(f"  {len(v2_all)} v2 committees")
+
+    scope = None
+    if args.committee:
+        scope = set(args.committee)
+    elif args.recheck:
+        prev = resolve_run(args.recheck)
+        scope = {
+            ln["committee_uid"]
+            for ln in read_lines(prev)
+            if ln.get("committee_uid") and ln["status"] not in ("match",)
+        }
+        log(f"  recheck of {prev.name}: {len(scope)} committees")
+    full = scope is None
+    committees = [c for c in v2_all if full or c.get("uid") in scope]
+    if scope:
+        missing = scope - {c.get("uid") for c in committees}
+        for uid in sorted(missing):
+            log(f"  {uid}: not in the v2 committee list (deleted or not visible)")
+
+    # Group by project UID: a committee's indexed project_slug is only set when
+    # the committee is written, so it can be stale after a slug rename.
+    def project_key(c):
+        return s(c.get("project_uid")) or "slug:" + s(c.get("project_slug"))
+
+    v2_by_project = collections.defaultdict(list)
+    for c in v2_all:
+        v2_by_project[project_key(c)].append(c)
+    by_project = collections.defaultdict(list)
+    for c in committees:
+        by_project[project_key(c)].append(c)
+
+    out_lock = threading.Lock()
+    out_path = run_dir / "committees.jsonl"
+    out_path.touch(mode=0o600)
+    os.chmod(out_path, 0o600)
+    counters = collections.Counter()
+    hidden_by_project = {}
+
+    def emit(line):
+        with out_lock, open(out_path, "a") as out:
+            out.write(json.dumps(line, sort_keys=True) + "\n")
+            counters[line["status"]] += 1
+            n = sum(counters.values())
+            if n % 100 == 0:
+                log(f"  {n} committees written ({dict(counters)})")
+
+    def base_line(c=None, v1c=None, v1p=""):
+        line = {
+            "key": committee_key(
+                c.get("uid") if c else None, v1c.get("ID") if v1c else None
+            ),
+            "committee_uid": s(c.get("uid")) if c else "",
+            "name": s((c or {}).get("name") or (v1c or {}).get("Name")),
+            "project_slug": s((c or {}).get("project_slug")),
+            "project_uid": s((c or {}).get("project_uid")),
+            "project_name": s((c or {}).get("project_name")),
+            "category": s((c or {}).get("category")),
+            "v1_project_id": v1p,
+            "v1_committee_id": s((v1c or {}).get("ID")),
+            "findings": [],
+        }
+        return line
+
+    def v1_project(slugs):
+        """The v1 project for the first candidate slug with exactly one match."""
+        for slug in slugs:
+            proj = (
+                http.get_ok("v1", "project-service/v1/projects", {"slug": slug}) or {}
+            )
+            data = [
+                p
+                for p in proj.get("Data") or []
+                if s(p.get("Slug")).lower() == slug.lower()
+            ]
+            if len(data) == 1:
+                return slug, data[0]
+        return None, None
+
+    def resolve_project(pkey, comms):
+        """Return [(v2 committee, v1 project id, v1 committee, how)] plus emitted unpaired lines."""
+        cached = [(c, cache.get(c["uid"])) for c in comms]
+        if not full and all(v for _c, v in cached):
+            return [
+                (
+                    c,
+                    v["v1_project_id"],
+                    {"ID": v["v1_committee_id"], "Name": v["v1_name"]},
+                    "cache",
+                )
+                for c, v in cached
+            ]
+        all_v2 = v2_by_project[pkey]
+        slugs = [
+            x
+            for x, _n in collections.Counter(
+                s(c.get("project_slug")) for c in all_v2
+            ).most_common()
+            if x
+        ]
+        slug, proj = v1_project(slugs)
+        if proj is None:
+            for c in comms:
+                line = base_line(c)
+                line.update(
+                    status="unpaired_v2",
+                    reason=f"no v1 project with slug {' or '.join(map(repr, slugs))}",
+                )
+                emit(line)
+            return []
+        pid = s(proj.get("ID"))
+        tree, hidden = http.v1_tree(pid)
+        if hidden:
+            with cache_lock:
+                hidden_by_project[slug] = hidden
+        # In a scoped run only this project's in-scope committees are compared,
+        # so v1-only committees are judged against all of its v2 committees.
+        pairs, v2_left, v1_left = match_committees(all_v2, tree)
+        in_scope = {c["uid"] for c in comms}
+        res = []
+        for c, v1c, how in pairs:
+            with cache_lock:
+                cache[c["uid"]] = {
+                    "v1_project_id": pid,
+                    "v1_committee_id": s(v1c.get("ID")),
+                    "v1_name": s(v1c.get("Name")),
+                }
+            if c["uid"] in in_scope:
+                res.append((c, pid, v1c, how))
+        for c in v2_left:
+            if c["uid"] in in_scope:
+                line = base_line(c, v1p=pid)
+                line.update(
+                    status="unpaired_v2",
+                    reason="no v1 committee with this name"
+                    + (
+                        f" (v1 API omits {hidden} of this project's committees)"
+                        if hidden
+                        else ""
+                    ),
+                )
+                emit(line)
+        if full:
+            for v1c in v1_left:
+                line = base_line(None, v1c, pid)
+                line.update(
+                    project_slug=slug,
+                    project_uid=s(comms[0].get("project_uid")),
+                    project_name=s(comms[0].get("project_name")),
+                    status="v1_only_committee",
+                    v1_total_members=v1c.get("TotalMembers"),
+                )
+                emit(line)
+        return res
+
+    def compare_one(c, pid, v1c, how):
+        line = base_line(c, v1c, pid)
+        line["pairing"] = how
+        try:
+            v1_rows = http.v1_paged(
+                f"project-service/v2/projects/{pid}/committees/{s(v1c['ID'])}/members"
+            )
+            st, v2_rows = http.get("v2", f"/committees/{c['uid']}/members", {"v": "1"})
+            if st == 404:
+                line.update(status="error", error="v2 committee not found")
+                return emit(line)
+            if st != 200:
+                raise ApiError(f"v2 members HTTP {st}")
+            if not isinstance(v2_rows, list):
+                raise ApiError("v2 members response is not a list")
+        except ApiError as e:
+            line.update(status="error", error=str(e))
+            return emit(line)
+        findings, stats = compare_rosters(v1_rows, v2_rows)
+        line.update(stats)
+        line["findings"] = findings
+        line["status"] = (
+            "match"
+            if not findings
+            else (
+                "mismatch"
+                if any(f["tag"] == "real" for f in findings)
+                else "known_gaps_only"
+            )
+        )
+        emit(line)
+
+    pairs = []
+    with cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
+        futs = {
+            ex.submit(resolve_project, pkey, comms): (pkey, comms)
+            for pkey, comms in by_project.items()
+        }
+        for f in cf.as_completed(futs):
+            _pkey, comms = futs[f]
+            try:
+                pairs.extend(f.result())
+            except ApiError as e:
+                for c in comms:
+                    line = base_line(c)
+                    line.update(
+                        status="error",
+                        error=f"project {s(comms[0].get('project_slug'))}: {e}",
+                    )
+                    emit(line)
+    log(f"  {len(pairs)} committee pairs; comparing rosters ...")
+    with cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
+        list(ex.map(lambda p: compare_one(*p), pairs))
+    with cache_lock:
+        save_json(cache_path, cache)
+
+    meta = {
+        "started": dt.datetime.fromtimestamp(started, dt.UTC).isoformat(),
+        "seconds": round(time.time() - started),
+        "mode": "full" if full else ("recheck" if args.recheck else "committees"),
+        "recheck_of": resolve_run(args.recheck).name if args.recheck else None,
+        "scope_committees": len(committees),
+        "status_counts": dict(counters),
+        "v1_committees_omitted_by_api": hidden_by_project,
+        "http_calls": dict(http.calls),
+        "workers": args.workers,
+        "tool_sha": git_sha(),
+        "v1_base": http.v1_base,
+        "v2_base": http.v2_base,
+    }
+    save_json(run_dir / "meta.json", meta)
+    log(f"done in {meta['seconds']}s: {dict(counters)}; calls {dict(http.calls)}")
+    print(run_dir)
+    write_summary(run_dir)
+    return 0
+
+
+# --------------------------------------------------------------------------
+# summary
+# --------------------------------------------------------------------------
+def write_summary(run_dir):
+    lines = read_lines(run_dir)
+    meta = load_json(run_dir / "meta.json", {})
+    st = collections.Counter(ln["status"] for ln in lines)
+    tags, fields_real, kinds = (
+        collections.Counter(),
+        collections.Counter(),
+        collections.Counter(),
+    )
+    by_project = collections.Counter()
+    worst = []
+    members = collections.Counter()
+    for ln in lines:
+        members["v1"] += ln.get("v1_members") or 0
+        members["v2"] += ln.get("v2_members") or 0
+        real = 0
+        for f in ln["findings"]:
+            tags[f["tag"]] += 1
+            kinds[(f["kind"], f["tag"] == "real")] += 1
+            if f["tag"] == "real":
+                real += 1
+                fields_real[f["field"] or f["kind"]] += 1
+        if real:
+            by_project[ln["project_slug"]] += real
+            worst.append((real, ln["project_slug"], ln["name"], ln["committee_uid"]))
+    worst.sort(reverse=True)
+    paired = st["match"] + st["mismatch"] + st["known_gaps_only"]
+    r = [
+        f"# v1 ↔ v2 committee member check: {run_dir.name}",
+        "",
+        (
+            f"Mode {meta.get('mode')}, {meta.get('seconds')}s, "
+            f"HTTP calls {meta.get('http_calls')}, tool {meta.get('tool_sha') or '?'}."
+        ),
+        "",
+        "| Committees | Count |",
+        "|---|---|",
+    ]
+    for k in (
+        "match",
+        "known_gaps_only",
+        "mismatch",
+        "unpaired_v2",
+        "v1_only_committee",
+        "error",
+    ):
+        r.append(f"| {k} | {st[k]} |")
+    r += [
+        "",
+        f"Paired committees: {paired}; members compared v1 {members['v1']}, v2 {members['v2']}. "
+        f"Committees fully matching: {st['match'] + st['known_gaps_only']} of {paired}"
+        + (
+            f" ({100 * (st['match'] + st['known_gaps_only']) / paired:.1f}%)."
+            if paired
+            else "."
+        ),
+        "",
+        "## Findings by tag",
+        "",
+        "| Tag | Findings |",
+        "|---|---|",
+    ]
+    r += [f"| {t} | {n} |" for t, n in tags.most_common()]
+    r += [
+        "",
+        "## Real findings by field or kind",
+        "",
+        "| Field / kind | Findings |",
+        "|---|---|",
+    ]
+    r += [f"| {f} | {n} |" for f, n in fields_real.most_common()]
+    r += [
+        "",
+        "## Projects with the most real findings",
+        "",
+        "| Project | Findings |",
+        "|---|---|",
+    ]
+    r += [f"| {p} | {n} |" for p, n in by_project.most_common(25)]
+    r += [
+        "",
+        "## Committees with the most real findings",
+        "",
+        "| Findings | Project | Committee | v2 UID |",
+        "|---|---|---|---|",
+    ]
+    r += [f"| {n} | {p} | {nm} | {u} |" for n, p, nm, u in worst[:40]]
+    errs = [ln for ln in lines if ln["status"] in ("error", "unpaired_v2")]
+    if errs:
+        r += [
+            "",
+            "## Errors and unpaired v2 committees",
+            "",
+            "| Status | Project | Committee | Detail |",
+            "|---|---|---|---|",
+        ]
+        r += [
+            f"| {ln['status']} | {ln['project_slug']} | {ln['name']} | {ln.get('error') or ln.get('reason', '')} |"
+            for ln in errs[:200]
+        ]
+    (run_dir / "summary.md").write_text("\n".join(r) + "\n")
+    os.chmod(run_dir / "summary.md", 0o600)
+    log(f"wrote {run_dir / 'summary.md'}")
+
+
+def cmd_summary(args):
+    write_summary(resolve_run(args.run))
+    return 0
+
+
+# --------------------------------------------------------------------------
+# diff (drift between runs)
+# --------------------------------------------------------------------------
+def index_findings(lines):
+    idx = {}
+    for ln in lines:
+        for f in ln["findings"]:
+            idx[finding_key(ln, f)] = (ln, f)
+        if ln["status"] in ("unpaired_v2", "v1_only_committee", "error"):
+            idx[f"{ln['key']}|||{ln['status']}|"] = (
+                ln,
+                {
+                    "kind": ln["status"],
+                    "field": "",
+                    "email": "",
+                    "tag": "real",
+                    "v1": None,
+                    "v2": None,
+                },
+            )
+    return idx
+
+
+def drift(old_lines, new_lines):
+    """Compare findings of two runs. Only committees present in the new run are
+    in scope, so a recheck does not report unchecked committees as fixed."""
+    scope = {ln["key"] for ln in new_lines}
+    old = {k: v for k, v in index_findings(old_lines).items() if v[0]["key"] in scope}
+    new = index_findings(new_lines)
+    return {
+        "new": sorted(set(new) - set(old)),
+        "fixed": sorted(set(old) - set(new)),
+        "persisting": sorted(set(new) & set(old)),
+        "_old": old,
+        "_new": new,
+    }
+
+
+def cmd_diff(args):
+    old_run, new_run = resolve_run(args.old), resolve_run(args.new)
+    d = drift(read_lines(old_run), read_lines(new_run))
+    rows = []
+    for state in ("new", "fixed", "persisting"):
+        src = d["_new"] if state != "fixed" else d["_old"]
+        for k in d[state]:
+            ln, f = src[k]
+            rows.append(
+                {
+                    "state": state,
+                    "key": k,
+                    "project_slug": ln["project_slug"],
+                    "committee": ln["name"],
+                    "committee_uid": ln["committee_uid"],
+                    "kind": f["kind"],
+                    "field": f.get("field", ""),
+                    "email": f.get("email", ""),
+                    "tag": f["tag"],
+                    "v1": f.get("v1"),
+                    "v2": f.get("v2"),
+                }
+            )
+    with open(new_run / "drift.jsonl", "w") as fh:
+        fh.writelines(json.dumps(row, sort_keys=True) + "\n" for row in rows)
+    os.chmod(new_run / "drift.jsonl", 0o600)
+    c = collections.Counter(
+        (r["state"], r["tag"], r["field"] or r["kind"]) for r in rows
+    )
+    r = [
+        f"# Drift {old_run.name} → {new_run.name}",
+        "",
+        (
+            f"New {len(d['new'])}, fixed {len(d['fixed'])}, "
+            f"persisting {len(d['persisting'])} (scope: committees in {new_run.name})."
+        ),
+        "",
+        "| State | Tag | Field / kind | Findings |",
+        "|---|---|---|---|",
+    ]
+    r += [
+        f"| {a} | {b} | {f} | {n} |"
+        for (a, b, f), n in sorted(c.items(), key=lambda x: (x[0][0], -x[1]))
+    ]
+    (new_run / "drift.md").write_text("\n".join(r) + "\n")
+    os.chmod(new_run / "drift.md", 0o600)
+    log(f"wrote {new_run / 'drift.md'}")
+    print(
+        f"new {len(d['new'])}, fixed {len(d['fixed'])}, persisting {len(d['persisting'])}"
+    )
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="fetch both sides and write a run directory")
+    g = r.add_mutually_exclusive_group()
+    g.add_argument("--committee", action="append", help="v2 committee UID (repeatable)")
+    g.add_argument(
+        "--recheck",
+        metavar="RUN",
+        help="only committees that were not a full match in RUN ('latest')",
+    )
+    r.add_argument("--workers", type=int, default=24)
+    r.add_argument(
+        "--refresh-map", action="store_true", help="ignore the cached committee pairing"
+    )
+    r.add_argument("--v1-base", default=V1_BASE)
+    r.add_argument("--v2-base", default=V2_BASE)
+    sm = sub.add_parser("summary", help="write summary.md for a run")
+    sm.add_argument("run")
+    df = sub.add_parser("diff", help="drift between two runs")
+    df.add_argument("old")
+    df.add_argument("new")
+    args = ap.parse_args(argv)
+    try:
+        return {"run": cmd_run, "summary": cmd_summary, "diff": cmd_diff}[args.cmd](
+            args
+        )
+    except ApiError as e:
+        log(f"error: {e}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
