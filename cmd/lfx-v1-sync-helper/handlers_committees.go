@@ -381,8 +381,9 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 }
 
 // handleCommitteeMemberDelete processes a committee member deletion.
-// Returns true if the operation should be retried, false otherwise.
-func handleCommitteeMemberDelete(ctx context.Context, key string, sfid string, v1Principal string) bool {
+// Returns true if the operation should be retried, false otherwise. v1Data is
+// the deleted row's last image (nil for a KV tombstone without one).
+func handleCommitteeMemberDelete(ctx context.Context, key string, sfid string, v1Principal string, v1Data map[string]any) bool {
 	// Suppress the WAL echo of our own v2→v1 DELETE. syncCommitteeMemberDeleteToV1
 	// writes this marker (keyed by the platform-community__c record
 	// SFID) before it calls the v1 project-service DELETE; the v1 side
@@ -411,12 +412,22 @@ func handleCommitteeMemberDelete(ctx context.Context, key string, sfid string, v
 	mappingKey := fmt.Sprintf("committee_member.sfid.%s", sfid)
 	entry, err := mappingStore.Get(ctx, mappingKey)
 	if err != nil {
-		if errors.Is(err, ErrKeyNotFound) {
+		if !errors.Is(err, ErrKeyNotFound) {
+			logger.With(errKey, err, "sfid", sfid, "key", key).ErrorContext(ctx, "failed to get committee member mapping for deletion")
+			return true // Retry on error.
+		}
+		// PCC writes a member delete as an UPDATE then a DELETE. On an
+		// unmapped row the UPDATE half can be creating a v2 member right now,
+		// on another pod, with its forward mapping not yet written.
+		found, retry := awaitInFlightMemberCreate(ctx, mappingKey, sfid, v1Data)
+		if retry {
+			return true
+		}
+		if found == nil {
 			logger.With("sfid", sfid, "key", key).InfoContext(ctx, "committee member mapping not found, nothing to delete")
 			return false
 		}
-		logger.With(errKey, err, "sfid", sfid, "key", key).ErrorContext(ctx, "failed to get committee member mapping for deletion")
-		return true // Retry on error.
+		entry = *found
 	}
 
 	mappingValue := string(entry.Value)
@@ -425,19 +436,37 @@ func handleCommitteeMemberDelete(ctx context.Context, key string, sfid string, v
 		return false
 	}
 
-	// Parse the new mapping format: "{committee_uuid}:{member_uuid}".
+	// Parse the mapping format: "{committee_uuid}:{member_uuid}", or the
+	// legacy bare "{member_uuid}".
+	var committeeUID, memberUID string
 	parts := strings.Split(mappingValue, ":")
-	if len(parts) != 2 {
-		// Old format (no committee ID) means we cannot delete the committee member. Tombstone it anyhow..
+	switch len(parts) {
+	case 2:
+		committeeUID, memberUID = parts[0], parts[1]
+	case 1:
+		memberUID = mappingValue
+		log := logger.With("member_uid", memberUID, "sfid", sfid, "key", key)
+		resolvedUID, state, resolveErr := resolveLegacyMemberCommittee(ctx, memberUID)
+		switch {
+		case resolveErr != nil:
+			log.With(errKey, resolveErr).ErrorContext(ctx, "failed to resolve committee of legacy committee member mapping; redelivering")
+			return true
+		case state == legacyCommitteeDeleted:
+			log.InfoContext(ctx, "committee of legacy committee member mapping is deleted, tombstoning member mappings")
+			return tombstoneGoneCommitteeMemberMappings(ctx, log, mappingKey, entry, memberUID)
+		case state == legacyCommitteeLive:
+			committeeUID = resolvedUID
+		}
+	}
+	if committeeUID == "" {
+		// No committee ID and none recoverable from the reverse mapping, so
+		// the v2 delete cannot be sent. Tombstone the forward mapping anyhow.
 		logger.With("member_uid", mappingValue, "sfid", sfid, "key", key).WarnContext(ctx, "committee member deletion with old mapping format, deletion cannot be synced")
 		if err := tombstoneMapping(ctx, mappingKey); err != nil {
 			logger.With(errKey, err, "sfid", sfid).WarnContext(ctx, "failed to tombstone old format committee member mapping")
 		}
 		return false
 	}
-
-	committeeUID := parts[0]
-	memberUID := parts[1]
 
 	// Delete the committee member using the API.
 	logger.With("committee_uid", committeeUID, "member_uid", memberUID, "sfid", sfid, "key", key, "v1_principal", v1Principal).InfoContext(ctx, "deleting committee member")
@@ -457,7 +486,16 @@ func handleCommitteeMemberDelete(ctx context.Context, key string, sfid string, v
 		// freshness window. See handleProjectDelete for the equivalent
 		// block.
 		deletePendingMarker(ctx, markerV1ToV2, markerOpDelete, markerResourceCommitteeMember, memberUID)
-		logger.With(errKey, err, "committee_uid", committeeUID, "member_uid", memberUID, "sfid", sfid, "key", key).ErrorContext(ctx, "failed to delete committee member")
+		log := logger.With("committee_uid", committeeUID, "member_uid", memberUID, "sfid", sfid, "key", key)
+		if isCommitteeServiceNotFound(err) {
+			// The member, or its whole committee, is already gone in v2
+			// (committee-service does not cascade member deletes in kv/dual
+			// mode). Retrying cannot succeed; finish the delete by
+			// tombstoning (lfx-self-serve#6250).
+			log.With(errKey, err).InfoContext(ctx, "v2 committee member already gone, tombstoning mappings")
+			return tombstoneGoneCommitteeMemberMappings(ctx, log, mappingKey, entry, memberUID)
+		}
+		log.With(errKey, err).ErrorContext(ctx, "failed to delete committee member")
 		return true // Retry on error.
 	}
 
@@ -537,7 +575,13 @@ func handleCommitteeDelete(ctx context.Context, key string, sfid string, v1Princ
 		// event for the same UID within the freshness window. See
 		// handleProjectDelete for the equivalent block.
 		deletePendingMarker(ctx, markerV1ToV2, markerOpDelete, markerResourceCommittee, existingUID)
-		logger.With(errKey, err, "committee_uid", existingUID, "sfid", sfid, "key", key).ErrorContext(ctx, "failed to delete committee")
+		log := logger.With("committee_uid", existingUID, "sfid", sfid, "key", key)
+		if isCommitteeServiceNotFound(err) {
+			// Already gone in v2: retrying cannot succeed (lfx-self-serve#5759).
+			log.With(errKey, err).InfoContext(ctx, "v2 committee already gone, tombstoning mappings")
+			return tombstoneGoneCommitteeMappings(ctx, log, mappingKey, entry, existingUID)
+		}
+		log.With(errKey, err).ErrorContext(ctx, "failed to delete committee")
 		return true // Retry on error.
 	}
 
@@ -1032,6 +1076,24 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 			logger.With(errKey, claimErr, "sfid", sfid, "committee_uid", committeeUID).
 				ErrorContext(ctx, "failed to write committee member create claim; redelivering")
 			return true
+		}
+
+		// PCC writes a member delete as an UPDATE then a DELETE. This event
+		// may be the UPDATE half (or a redelivery of an older image) of a row
+		// already marked deleted. Re-read the row only now, after the claim:
+		// a delete handled after this read finds the claim and waits for the
+		// forward mapping instead of ACKing (awaitInFlightMemberCreate).
+		deleted, readErr := v1RowDeleted(ctx, key)
+		if readErr != nil || deleted {
+			releaseMemberCreateClaim(ctx, committeeUID, email, sfid, claimToken)
+			if readErr != nil {
+				logger.With(errKey, readErr, "sfid", sfid, "committee_uid", committeeUID).
+					ErrorContext(ctx, "failed to re-read v1 committee member row before create; redelivering")
+				return true
+			}
+			logger.With("sfid", sfid, "committee_uid", committeeUID).
+				InfoContext(ctx, "v1 committee member row is already deleted, skipping create")
+			return false
 		}
 
 		var response *committeeservice.CommitteeMemberFullWithReadonlyAttributes
