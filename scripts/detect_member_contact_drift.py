@@ -309,7 +309,14 @@ def resolve_record(
     companion = mappings.get(COMPANION_PREFIX + member_uid, "")
     if companion:
         return normalize_sfid(companion), "companion"
-    forwards = forward_by_member.get(member_uid, [])
+    # A forward key can hold the contact SFID instead of a record SFID
+    # (pre-#4079 members, or a create result without a record ID), so it
+    # does not name the row; leave those to the committee/contact fallback.
+    forwards = [
+        record
+        for record in forward_by_member.get(member_uid, [])
+        if record != mapped_contact
+    ]
     if len(forwards) == 1:
         return forwards[0], "forward"
     if legacy_record:

@@ -112,7 +112,9 @@ reverse mapping:
 | `ok` | The mapping and the row agree. | None. |
 
 The `record_source` column says how the script found the record: `companion`,
-`forward`, `legacy_reverse`, or `committee_contact`.
+`forward`, `legacy_reverse`, or `committee_contact`. A forward mapping keyed by
+the mapped contact SFID (older members) does not name a row, so it is ignored
+and the committee+contact fallback is used instead.
 
 `affected_users.csv` lists every merge's final surviving contact, plus the
 current contact of every drifted member. Resolve those SFIDs to usernames into a

@@ -116,6 +116,20 @@ class DetectMemberContactDriftTests(unittest.TestCase):
         self.assertEqual(rows[uid(1)]["record_source"], "committee_contact")
         self.assertEqual(rows[uid(2)]["status"], "record_unresolved")
 
+    def test_contact_keyed_forward_uses_committee_contact_fallback(self):
+        committee_uid = uid(999)
+        v1_rows = dict([v1(rec(1), NEW)])
+        mappings = {
+            REVERSE + uid(1): f"{PROJECT}:{COMMITTEE}:{NEW}",
+            # Forward keyed by the contact SFID, not the record SFID.
+            FORWARD + NEW: f"{committee_uid}:{uid(1)}",
+        }
+        rows = {r["member_uid"]: r for r in compare(v1_rows, {}, mappings)}
+        self.assertEqual(rows[uid(1)]["status"], "ok")
+        self.assertEqual(rows[uid(1)]["record_sfid"], rec(1))
+        self.assertEqual(rows[uid(1)]["record_source"], "committee_contact")
+        self.assertEqual(rows[uid(1)]["committee_uid"], committee_uid)
+
     def test_username_check(self):
         v1_rows = dict([v1(rec(1), NEW), v1(rec(2), NEW), v1(rec(3), NEW)])
         mappings = {}
