@@ -197,6 +197,27 @@ backfill to reconcile a stale NATS bucket with the active Postgres store.
 
 ## Backfill / Reindex
 
+**Meeting-invitation preference migration (`--migrate-meeting-email-file`):**
+
+Copies each listed user's v1 meeting-invitation e-mail preference into Auth0 `user_metadata.meeting_email` (lfx-self-serve-ops#2368). Run it, including every live re-run, in each environment **before** the auth-service user replica (#2278) is enabled there. The replica's backfill loads users silently (its `--silent` default), but once the replica holds a user, an Auth0 write that adds `meeting_email` is a change and emits a `meeting_email_changed` event, which leads to a v1 write and ITX re-registration for that user. Only addresses that are active in v1 and verified on the Auth0 account are written; an existing different value is never overwritten (checked against the Auth0 read made just before the write; Auth0 has no conditional update, so a value the user sets in between is replaced). Requires full service credentials (v1 platform database and Auth0 Management API).
+
+1. Build the username list (one per line; blank and `#` lines are ignored), then create its ConfigMap:
+
+   ```sh
+   kubectl --context <ctx> -n v1-sync-helper create configmap migrate-meeting-email-input --from-file=users.txt=./users.txt
+   ```
+
+2. Adapt `manifests/migrate-meeting-email-job.yaml` for the environment: pin the image containing this command by digest, set the Auth0 tenant and gateway, verify the existing Secret references, and match the deployment's mapping-store mode. Verify the namespace's NetworkPolicy, ResourceQuota and LimitRange before applying; this standalone Job does not provision them. Apply the Job with `--dry-run` as shipped:
+
+   ```sh
+   kubectl --context <ctx> -n v1-sync-helper apply -f manifests/migrate-meeting-email-job.yaml
+   kubectl --context <ctx> -n v1-sync-helper logs -f job/migrate-meeting-email
+   ```
+
+3. Review the Job's logs with operations stakeholders. Each actionable skip (`unverified_in_auth0`, `differs_in_auth0`, `v1_user_not_found`, `v1_user_ambiguous`, `auth0_user_not_found`) includes `username`, `auth0_user_id`, `outcome`, `v1_meeting_email` and `auth0_meeting_email` (empty when unavailable). Each `would_write` (dry run) and `written` line includes `v1_meeting_email`, the lower-cased value written to Auth0, so the dry-run review shows what each write sets. The summary counts every outcome and failure. These address fields enter centralized logs; restrict access and handle exports under the environment's personal-data policy. Auth0 update errors retain only the HTTP status.
+4. After review and confirming the replica is still disabled, delete the completed Job, remove `--dry-run` from the manifest, and reapply. Pacing follows `--auth0-rate` (default 2 users/s). The run exits 1 if any user failed; inspect those failures and rerun the same list. Jobs use `backoffLimit: 0` to leave reruns to the operator.
+5. Delete the completed Job and reapply with `--dry-run`: written users now count as `already_set` and `would_write` should be 0. Complete all live reruns before enabling the replica. Job logs are also available through the environment's centralized logging system; no pod-local report file is created.
+
 **ACS grant backfill (`--backfill-acs-project` / `--backfill-acs-org`):**
 
 Two independent flags are available:
