@@ -258,6 +258,9 @@ func parseUserAccountReadResponse(data []byte) (v2Account, error) {
 	if reply.Data == nil {
 		return v2Account{}, errors.New("user_account.read reply has no data")
 	}
+	if reply.Data.Emails == nil {
+		return v2Account{}, errors.New("user_account.read reply has no email array")
+	}
 	account := v2Account{Verified: make(map[string]string, len(reply.Data.Emails))}
 	for _, e := range reply.Data.Emails {
 		address := strings.TrimSpace(e.Email)

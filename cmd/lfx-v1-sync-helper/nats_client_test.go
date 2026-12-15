@@ -179,6 +179,17 @@ func TestReadV2UserAccountParse(t *testing.T) {
 			t.Fatal("want an error for a success reply without data")
 		}
 	})
+	for name, data := range map[string]string{
+		"missing emails": `{"success":true,"data":{}}`,
+		"null emails":    `{"success":true,"data":{"emails":null}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := parseUserAccountReadResponse([]byte(data))
+			if err == nil || errors.Is(err, errIdentityPermanent) || errors.Is(err, errAuthServiceUserNotFound) {
+				t.Fatalf("err = %v, want a transient malformed reply error", err)
+			}
+		})
+	}
 	t.Run("malformed JSON", func(t *testing.T) {
 		_, err := parseUserAccountReadResponse([]byte(`{"success":`))
 		if err == nil || errors.Is(err, errIdentityPermanent) {

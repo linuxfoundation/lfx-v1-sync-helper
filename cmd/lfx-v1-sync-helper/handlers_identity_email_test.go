@@ -415,6 +415,35 @@ func TestEmailRemovedDeactivatesAndReplayIsNoop(t *testing.T) {
 	}
 }
 
+func TestEmailRemovedRetriesWithoutEmailArray(t *testing.T) {
+	for name, data := range map[string]string{
+		"missing emails": `{"success":true,"data":{}}`,
+		"null emails":    `{"success":true,"data":{"emails":null}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			v1 := &fakeIdentityV1{emails: []v1UserEmail{
+				row("a2g1", "primary@example.test", true, true, true),
+				row("a2g2", "removed@example.test", false, true, true),
+			}}
+			installIdentityStubs(t, v1, v2With("", ""), identityTestUserSFID)
+			readV2UserAccount = func(context.Context, string) (v2Account, error) {
+				return parseUserAccountReadResponse([]byte(data))
+			}
+			getV1UserEmails = func(context.Context, string) ([]v1UserEmail, error) {
+				t.Fatal("malformed current v2 state must stop processing before the v1 read")
+				return nil, nil
+			}
+			err := processEmailRemoved(context.Background(), identityTestEvent(t, identityEmailData{Email: "removed@example.test"}))
+			if err == nil || errors.Is(err, errIdentityPermanent) {
+				t.Fatalf("err = %v, want a retryable error", err)
+			}
+			if len(v1.writes) != 0 || !v1.find("removed@example.test").Active {
+				t.Fatalf("malformed v2 state changed v1: writes=%v", v1.writes)
+			}
+		})
+	}
+}
+
 func TestEmailRemovedSkipsMissingRow(t *testing.T) {
 	v1 := &fakeIdentityV1{emails: []v1UserEmail{row("a2g1", "jdoe@example.test", true, true, true)}}
 	installIdentityStubs(t, v1, v2With("jdoe@example.test", "jdoe@example.test"), identityTestUserSFID)
