@@ -1121,7 +1121,8 @@ func syncCommitteeMemberUpdateToV1(ctx context.Context, memberUID, projectSFID, 
 // The current state is read like the create path's (currentMemberCreateData),
 // which yields the same PATCH fields as the event body. It returns nil, nil
 // when the member no longer exists in v2. An event without a committee_uid
-// cannot be re-read and keeps its body.
+// cannot be re-read and keeps its body. A failed read is wrapped in
+// errCommitteeMemberRefreshFailed.
 func refreshCommitteeMemberUpdateData(ctx context.Context, memberUID string, eventData map[string]any) (map[string]any, error) {
 	committeeUID, _ := eventData["committee_uid"].(string)
 	if committeeUID == "" {
@@ -1129,8 +1130,20 @@ func refreshCommitteeMemberUpdateData(ctx context.Context, memberUID string, eve
 			WarnContext(ctx, "no committee_uid in redelivered committee member update, syncing from the event body")
 		return eventData, nil
 	}
-	return readMemberCreateData(ctx, committeeUID, memberUID)
+	data, err := readMemberCreateData(ctx, committeeUID, memberUID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errCommitteeMemberRefreshFailed, err)
+	}
+	return data, nil
 }
+
+// errCommitteeMemberRefreshFailed marks a failed re-read of the current v2
+// member for a redelivered update (refreshCommitteeMemberUpdateData). The
+// committee-events consumer retries it with the delayed NAK
+// (committeeEventsMappingRetryDelay), so a short committee-service outage
+// does not use up the remaining deliveries in seconds. The stale event body
+// is never PATCHed instead.
+var errCommitteeMemberRefreshFailed = errors.New("committee member re-read failed")
 
 func mapV2MemberUpdatePayload(ctx context.Context, data map[string]any) (projectServiceCommitteeMemberUpdate, error) {
 	payload := projectServiceCommitteeMemberUpdate{}

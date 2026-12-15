@@ -582,6 +582,7 @@ func TestSyncCommitteeMemberUpdateToV1OrgFallbackKeepsAccount(t *testing.T) {
 // lets B's event run first. On a redelivery, and on the final delivery that
 // syncs without an organization, the PATCH must carry the member's current
 // v2 state, not A's body. The first delivery still PATCHes from the body.
+// A failed re-read takes the delayed NAK and never PATCHes A's body.
 func TestRedeliveredMemberUpdateDoesNotOverwriteNewerEdit(t *testing.T) {
 	const (
 		projectSFID   = "a0a000000000001AAA"
@@ -609,12 +610,16 @@ func TestRedeliveredMemberUpdateDoesNotOverwriteNewerEdit(t *testing.T) {
 		deliveries uint64
 		createErr  error
 		deleted    bool
+		fetchErr   error
+		wantNak    bool           // delayed NAK instead of ACK
 		wantBody   map[string]any // nil: no PATCH
 	}{
 		{name: "first delivery PATCHes the event body", deliveries: 1, wantBody: withOrg(staleBody)},
 		{name: "retry PATCHes the current v2 member", deliveries: 2, wantBody: withOrg(currentBody)},
 		{name: "final delivery fallback PATCHes the current v2 member", deliveries: 3, createErr: createStatusErr(http.StatusConflict, conflictBodyName), wantBody: currentBody},
 		{name: "retry of a member deleted in v2 is skipped", deliveries: 2, deleted: true},
+		{name: "retry with a failed re-read takes the delayed NAK", deliveries: 2, fetchErr: errors.New("committee-service unavailable"), wantNak: true},
+		{name: "final delivery with a failed re-read sends nothing", deliveries: 3, fetchErr: errors.New("committee-service unavailable"), wantNak: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -631,6 +636,9 @@ func TestRedeliveredMemberUpdateDoesNotOverwriteNewerEdit(t *testing.T) {
 				}
 				if tt.deleted {
 					return nil, "", &committeeservice.NotFoundError{Message: "gone"}
+				}
+				if tt.fetchErr != nil {
+					return nil, "", tt.fetchErr
 				}
 				// Edit B: the current v2 member.
 				member := &committeeservice.CommitteeMemberFullWithReadonlyAttributes{
@@ -671,7 +679,11 @@ func TestRedeliveredMemberUpdateDoesNotOverwriteNewerEdit(t *testing.T) {
 			msg := &fakeMsg{subject: "lfx.committee_member.updated", data: payload, deliveries: tt.deliveries}
 			newCommitteeEventsIngestHandler(processCommitteeIndexingEvent, processCommitteeMemberIndexingEvent, processCommitteeSettingsIndexingEvent)(msg)
 
-			if msg.ackCalls != 1 || msg.nakCalls != 0 {
+			if tt.wantNak {
+				if msg.ackCalls != 0 || msg.nakCalls != 1 || msg.nakDelay != committeeEventsMappingRetryDelay {
+					t.Fatalf("ack=%d nak=%d delay=%v; want one delayed NAK", msg.ackCalls, msg.nakCalls, msg.nakDelay)
+				}
+			} else if msg.ackCalls != 1 || msg.nakCalls != 0 {
 				t.Fatalf("ack=%d nak=%d; want ACK", msg.ackCalls, msg.nakCalls)
 			}
 			if wantFetches := map[bool]int{false: 0, true: 1}[tt.deliveries > 1]; fetches != wantFetches {

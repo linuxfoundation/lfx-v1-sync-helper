@@ -146,13 +146,15 @@ func newCommitteeEventsIngestHandler(committeeProc, memberProc, settingsProc com
 				nakErr = msg.NakWithDelay(delay)
 			} else if errors.Is(procErr, errCommitteeCreatePending) ||
 				errors.Is(procErr, errV1OrgCreateFailed) || errors.Is(procErr, errV1OrgSearchFailed) ||
+				errors.Is(procErr, errCommitteeMemberRefreshFailed) ||
 				((strings.HasPrefix(subject, "lfx.committee_settings.") || subject == "lfx.committee-api.committee_review.recorded") && errors.Is(procErr, ErrKeyNotFound)) {
 				// Settings can be indexed before a v2-originated committee has been
 				// created in v1. Don't burn all three deliveries while that HTTP
 				// request is in flight (it may use the full processing deadline).
 				// Likewise, an org created by an earlier delivery may not have
 				// reached the v1 read replica yet, and a v1 database outage
-				// during org resolution needs time to clear.
+				// during org resolution, or a committee-service outage during
+				// a redelivered member update's re-read, needs time to clear.
 				nakErr = msg.NakWithDelay(committeeEventsMappingRetryDelay)
 			} else {
 				nakErr = msg.Nak()
