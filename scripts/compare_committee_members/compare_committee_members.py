@@ -493,6 +493,24 @@ def match_committees(v2_committees, v1_tree):
     return pairs, v2_left, v1_left
 
 
+def unpaired_reason(v1_exact, v1_loose, v2_loose):
+    """Why a v2 committee is left unpaired, from the number of v1 committees
+    with its exact name, of unpaired v1 committees with its loose name, and of
+    unpaired v2 committees with its loose name."""
+    if v1_exact > 1:
+        return "several v1 committees have this name"
+    if v1_loose > 1:
+        return "several v1 committees have this name ignoring case and spacing"
+    if v1_loose and v2_loose > 1:
+        return "several v2 committees have this name ignoring case and spacing"
+    if v2_loose > 1:
+        return (
+            "no v1 committee with this name, and several v2 committees have it"
+            " ignoring case and spacing"
+        )
+    return "no v1 committee with this name"
+
+
 def flatten_tree(committees):
     out = []
     stack = collections.deque(committees or [])
@@ -888,8 +906,11 @@ def cmd_run(args):
         }
         return line
 
-    def v1_project(slugs):
-        """The v1 project for the first candidate slug with exactly one match."""
+    def v1_projects(slugs):
+        """{v1 project id: project} for every candidate slug with exactly one
+        match. Every slug is resolved, so the result does not depend on the
+        order the committees were listed in."""
+        found = {}
         for slug in slugs:
             proj = (
                 http.get_ok("v1", "project-service/v1/projects", {"slug": slug}) or {}
@@ -900,8 +921,8 @@ def cmd_run(args):
                 if s(p.get("Slug")).lower() == slug.lower()
             ]
             if len(data) == 1:
-                return slug, data[0]
-        return None, None
+                found.setdefault(s(data[0].get("ID")), data[0])
+        return found
 
     def resolve_project(pkey, comms):
         """Return [(v2 committee, v1 project id, v1 committee, how)]; unpaired
@@ -925,20 +946,27 @@ def cmd_run(args):
             ).most_common()
             if x
         ]
-        slug, proj = v1_project(slugs)
-        if proj is None:
+        found = v1_projects(slugs)
+        if len(found) != 1:
+            # A stale indexed slug can now belong to another v1 project, and
+            # v2 records carry no v1 project ID to choose between them.
+            quoted = list(map(repr, sorted(slugs)))
+            reason = (
+                f"no v1 project with slug {' or '.join(quoted)}"
+                if not found
+                else f"project slugs {' and '.join(quoted)} resolve to different"
+                f" v1 projects ({', '.join(sorted(found))})"
+            )
             with cache_lock:
                 for c in all_v2:
                     cache.pop(c["uid"], None)
             for c in comms:
                 line = base_line(c)
-                line.update(
-                    status="unpaired_v2",
-                    reason=f"no v1 project with slug {' or '.join(map(repr, slugs))}",
-                )
+                line.update(status="unpaired_v2", reason=reason)
                 emit(line)
             return []
-        pid = s(proj.get("ID"))
+        pid, proj = next(iter(found.items()))
+        slug = s(proj.get("Slug"))
         with cache_lock:
             resolved_v1_projects.add(pid)
             resolved_pkeys.add(pkey)
@@ -952,6 +980,7 @@ def cmd_run(args):
         in_scope = {c["uid"] for c in comms}
         names = collections.Counter(v.get("Name") for v in tree)
         v2_names = collections.Counter(norm_name(c.get("name")) for c in v2_left)
+        v1_names = collections.Counter(norm_name(v.get("Name")) for v in v1_left)
         with cache_lock:
             for c in v2_left:
                 cache.pop(c["uid"], None)
@@ -970,15 +999,10 @@ def cmd_run(args):
                 line = base_line(c, v1p=pid)
                 line.update(
                     status="unpaired_v2",
-                    reason=(
-                        "several v1 committees have this name"
-                        if names[c.get("name")] > 1
-                        else (
-                            "several v2 committees have this name"
-                            " ignoring case and spacing"
-                            if v2_names[norm_name(c.get("name"))] > 1
-                            else "no v1 committee with this name"
-                        )
+                    reason=unpaired_reason(
+                        names[c.get("name")],
+                        v1_names[norm_name(c.get("name"))],
+                        v2_names[norm_name(c.get("name"))],
                     )
                     + (
                         f" (v1 API omits {hidden} of this project's committees)"

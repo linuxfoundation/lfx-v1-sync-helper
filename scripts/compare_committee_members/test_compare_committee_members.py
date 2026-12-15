@@ -364,6 +364,22 @@ def finding(email, field="job_title"):
     }
 
 
+class UnpairedReason(unittest.TestCase):
+    def test_reasons(self):
+        r = ccm.unpaired_reason
+        self.assertEqual(r(2, 0, 1), "several v1 committees have this name")
+        self.assertEqual(
+            r(0, 2, 1),
+            "several v1 committees have this name ignoring case and spacing",
+        )
+        self.assertEqual(
+            r(0, 1, 2),
+            "several v2 committees have this name ignoring case and spacing",
+        )
+        self.assertTrue(r(0, 0, 2).startswith("no v1 committee with this name, and"))
+        self.assertEqual(r(0, 0, 1), "no v1 committee with this name")
+
+
 class FindingKey(unittest.TestCase):
     def test_blank_email_v2_only_rows_stay_distinct(self):
         ln = line("u1", [])
@@ -733,13 +749,30 @@ class CmdRun(unittest.TestCase):
         )
         self.assertEqual(set(self.cache()), {"u1", "u2"})
 
-    def test_stale_slug_does_not_hide_another_v1_project(self):
-        # u2 still carries proj-b, project p1's old slug, now owned by p2
-        FakeApi.world.v2_committees[1]["project_slug"] = "proj-b"
+    def test_stale_slug_with_no_v1_owner_still_resolves(self):
+        # u2 still carries proj-old, an old slug that no v1 project has now
+        FakeApi.world.v2_committees[1]["project_slug"] = "proj-old"
         _, rows = self.run_tool()
         self.assertEqual(rows["v2:u2"]["v1_project_id"], "p1")
+        self.assertEqual(rows["v2:u2"]["status"], "mismatch")
         self.assertEqual(rows["v1:c9"]["status"], "v1_only_committee")
         self.assertEqual(rows["v1:c9"]["reason"], "no v2 committee in this project")
+
+    def test_slugs_of_different_v1_projects_are_unpaired_in_any_order(self):
+        # u2 still carries proj-b, an old slug now owned by v1 project p2: the
+        # result must not depend on which committee the v2 index lists first
+        FakeApi.world.v2_committees[1]["project_slug"] = "proj-b"
+        reason = "project slugs 'proj-a' and 'proj-b' resolve to different v1 projects"
+        for order in (1, -1):
+            FakeApi.world.v2_committees.reverse()
+            _, rows = self.run_tool()
+            with self.subTest(order=order):
+                for k in ("v2:u1", "v2:u2"):
+                    self.assertEqual(rows[k]["status"], "unpaired_v2")
+                    self.assertEqual(rows[k]["reason"], f"{reason} (p1, p2)")
+                    self.assertEqual(rows[k]["v1_project_id"], "")
+                self.assertNotIn("v1:c9", rows)
+                self.assertEqual(self.cache(), {})
 
     def test_unresolved_project_slug_is_not_swept(self):
         # no v1 project matches proj-x, so its v1 namesake is not swept as v1-only
@@ -773,6 +806,26 @@ class CmdRun(unittest.TestCase):
             )
         self.assertEqual(rows["v1:c1"]["status"], "v1_only_committee")
         self.assertEqual(set(self.cache()), {"u2"})
+
+    def test_v2_duplicates_with_no_v1_namesake_say_both(self):
+        FakeApi.world.trees["p1"][0]["Name"] = "Governing Board"
+        FakeApi.world.v2_committees[0]["name"] = "board"
+        FakeApi.world.v2_committees.append(
+            {
+                "uid": "u3",
+                "name": "BOARD",
+                "project_uid": "v2p",
+                "project_slug": "proj-a",
+            }
+        )
+        _, rows = self.run_tool()
+        for k in ("v2:u1", "v2:u3"):
+            self.assertEqual(rows[k]["status"], "unpaired_v2")
+            self.assertEqual(
+                rows[k]["reason"],
+                "no v1 committee with this name, and several v2 committees have"
+                " it ignoring case and spacing",
+            )
 
     def test_scoped_run_uses_the_pairing_cache(self):
         self.run_tool()
