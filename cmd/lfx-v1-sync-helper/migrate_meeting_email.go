@@ -277,6 +277,12 @@ func migrateMeetingEmailForUser(ctx context.Context, username string, dryRun boo
 	if outcome == meetingEmailDiffers {
 		row.Auth0MeetingEmail = existing
 	}
+	if outcome == meetingEmailUnverified {
+		// Verification still prevents writes; retain known metadata for review.
+		if raw, present := user.GetUserMetadata()["meeting_email"]; present {
+			row.Auth0MeetingEmail = strings.TrimSpace(fmt.Sprint(raw))
+		}
+	}
 	if outcome != meetingEmailWouldWrite || dryRun {
 		return row, nil
 	}

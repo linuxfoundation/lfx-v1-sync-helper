@@ -312,7 +312,7 @@ func setupMeetingEmailMigration(t *testing.T) *meetingEmailMigrationFixture {
 			sub("blocked"):    blocked,
 			sub("already"):    verifiedUser("already", map[string]interface{}{"meeting_email": "Already@example.org"}),
 			sub("differs"):    verifiedUser("differs", map[string]interface{}{"meeting_email": "=other@example.org"}),
-			sub("unverified"): meetingEmailAuth0User("unverified@example.org", false, nil),
+			sub("unverified"): meetingEmailAuth0User("unverified@example.org", false, map[string]interface{}{"meeting_email": " existing@example.org "}),
 			sub("updateerr"):  verifiedUser("updateerr", nil),
 		}},
 		readErrs:   map[string]error{sub("auth0err"): &mgmtError{status: http.StatusInternalServerError, message: "synthetic Auth0 failure"}},
@@ -333,7 +333,7 @@ func checkMeetingEmailSkipLogs(t *testing.T, logged string) {
 	t.Helper()
 	want := map[string][]string{
 		"differs":    {"auth0|differs", "differs_in_auth0", "differs@example.org", "=other@example.org"},
-		"unverified": {"auth0|unverified", "unverified_in_auth0", "unverified@example.org", ""},
+		"unverified": {"auth0|unverified", "unverified_in_auth0", "unverified@example.org", "existing@example.org"},
 		"ghost":      {"auth0|ghost", "v1_user_not_found", "", ""},
 		"shared":     {"auth0|shared", "v1_user_ambiguous", "", ""},
 		"noauth0":    {"auth0|noauth0", "auth0_user_not_found", "noauth0@example.org", ""},
