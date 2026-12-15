@@ -7,7 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"encoding/csv"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -85,36 +85,36 @@ func TestPlanMeetingEmailMigration(t *testing.T) {
 		wantDesired  string
 		wantExisting string
 	}{
-		{name: "R1 no row", user: verified, wantOutcome: meetingEmailNoPreference},
-		{name: "R1 NULL address", pref: meetingEmailPreference{IsActive: sql.NullBool{Bool: true, Valid: true}}, found: true, user: verified, wantOutcome: meetingEmailNoPreference},
-		{name: "R1 blank address", pref: livePref("   "), found: true, user: verified, wantOutcome: meetingEmailNoPreference},
-		{name: "R2 active__c false", pref: inactive, found: true, user: verified, wantOutcome: meetingEmailInactiveInV1},
-		{name: "R2 active__c NULL", pref: activeNull, found: true, user: verified, wantOutcome: meetingEmailInactiveInV1},
-		{name: "R2 soft-deleted", pref: deleted, found: true, user: verified, wantOutcome: meetingEmailInactiveInV1},
-		{name: "R2 .old address", pref: livePref(addr + ".OLD"), found: true, user: verified, wantOutcome: meetingEmailInactiveInV1},
-		{name: "R3 unverified primary", pref: livePref(addr), found: true, user: meetingEmailAuth0User(lower, false, nil), wantOutcome: meetingEmailUnverified, wantDesired: lower},
-		{name: "R3 unverified email identity", pref: livePref(addr), found: true,
+		{name: "no row", user: verified, wantOutcome: meetingEmailNoPreference},
+		{name: "NULL address", pref: meetingEmailPreference{IsActive: sql.NullBool{Bool: true, Valid: true}}, found: true, user: verified, wantOutcome: meetingEmailNoPreference},
+		{name: "blank address", pref: livePref("   "), found: true, user: verified, wantOutcome: meetingEmailNoPreference},
+		{name: "active__c false", pref: inactive, found: true, user: verified, wantOutcome: meetingEmailInactiveInV1},
+		{name: "active__c NULL", pref: activeNull, found: true, user: verified, wantOutcome: meetingEmailInactiveInV1},
+		{name: "soft-deleted", pref: deleted, found: true, user: verified, wantOutcome: meetingEmailInactiveInV1},
+		{name: ".old address", pref: livePref(addr + ".OLD"), found: true, user: verified, wantOutcome: meetingEmailInactiveInV1},
+		{name: "unverified primary", pref: livePref(addr), found: true, user: meetingEmailAuth0User(lower, false, nil), wantOutcome: meetingEmailUnverified, wantDesired: lower},
+		{name: "unverified email identity", pref: livePref(addr), found: true,
 			user: meetingEmailAuth0User("other@example.org", true, nil, emailIdentity("email", lower, false)), wantOutcome: meetingEmailUnverified, wantDesired: lower},
-		{name: "R3 email identity without email_verified", pref: livePref(addr), found: true,
+		{name: "email identity without email_verified", pref: livePref(addr), found: true,
 			user: meetingEmailAuth0User("other@example.org", true, nil, emailIdentity("email", lower, nil)), wantOutcome: meetingEmailUnverified, wantDesired: lower},
-		{name: "R3 email_verified not a bool", pref: livePref(addr), found: true,
+		{name: "email_verified not a bool", pref: livePref(addr), found: true,
 			user: meetingEmailAuth0User("other@example.org", true, nil, emailIdentity("email", lower, "true")), wantOutcome: meetingEmailUnverified, wantDesired: lower},
-		{name: "R3 verified identity on a non-email connection", pref: livePref(addr), found: true,
+		{name: "verified identity on a non-email connection", pref: livePref(addr), found: true,
 			user: meetingEmailAuth0User("other@example.org", true, nil, emailIdentity("google-oauth2", lower, true)), wantOutcome: meetingEmailUnverified, wantDesired: lower},
-		{name: "R3 no Auth0 user", pref: livePref(addr), found: true, wantOutcome: meetingEmailUnverified, wantDesired: lower},
-		{name: "R4 verified primary, mixed case", pref: livePref(" " + addr + " "), found: true,
+		{name: "no Auth0 user", pref: livePref(addr), found: true, wantOutcome: meetingEmailUnverified, wantDesired: lower},
+		{name: "verified primary, mixed case", pref: livePref(" " + addr + " "), found: true,
 			user: meetingEmailAuth0User(" PERSON@example.org ", true, nil), wantOutcome: meetingEmailWouldWrite, wantDesired: lower},
-		{name: "R4 verified email identity, mixed case", pref: livePref(addr), found: true,
+		{name: "verified email identity, mixed case", pref: livePref(addr), found: true,
 			user: meetingEmailAuth0User("other@example.org", false, nil, emailIdentity("email", "pErson@example.org", true)), wantOutcome: meetingEmailWouldWrite, wantDesired: lower},
-		{name: "R4 empty existing value", pref: livePref(addr), found: true,
+		{name: "empty existing value", pref: livePref(addr), found: true,
 			user: meetingEmailAuth0User(lower, true, map[string]interface{}{"meeting_email": "  "}), wantOutcome: meetingEmailWouldWrite, wantDesired: lower},
-		{name: "R4 equal existing value, case differs", pref: livePref(addr), found: true,
+		{name: "equal existing value, case differs", pref: livePref(addr), found: true,
 			user: meetingEmailAuth0User(lower, true, map[string]interface{}{"meeting_email": " PERSON@Example.org "}), wantOutcome: meetingEmailAlreadySet, wantDesired: lower, wantExisting: "PERSON@Example.org"},
-		{name: "D2 different existing value", pref: livePref(addr), found: true,
+		{name: "different existing value", pref: livePref(addr), found: true,
 			user: meetingEmailAuth0User(lower, true, map[string]interface{}{"meeting_email": "other@example.org"}), wantOutcome: meetingEmailDiffers, wantDesired: lower, wantExisting: "other@example.org"},
-		{name: "D2 non-string existing value", pref: livePref(addr), found: true,
+		{name: "non-string existing value", pref: livePref(addr), found: true,
 			user: meetingEmailAuth0User(lower, true, map[string]interface{}{"meeting_email": true}), wantOutcome: meetingEmailDiffers, wantDesired: lower, wantExisting: "true"},
-		{name: "D3 blocked account", pref: livePref(addr), found: true, user: blocked, wantOutcome: meetingEmailWouldWrite, wantDesired: lower},
+		{name: "blocked account", pref: livePref(addr), found: true, user: blocked, wantOutcome: meetingEmailWouldWrite, wantDesired: lower},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			outcome, desired, existing := planMeetingEmailMigration(tc.pref, tc.found, tc.user)
@@ -247,7 +247,6 @@ type meetingEmailMigrationFixture struct {
 	resolverCalls int
 	logs          *lockedLogBuffer
 	usersPath     string
-	reportPath    string
 }
 
 const meetingEmailFixtureUsers = "writer\nblocked\n# comment\n\nalready\ndiffers\nunverified\nnopref\ninactive\nghost\nshared\nnoauth0\ndberr\npreferr\nauth0err\nupdateerr\n"
@@ -323,44 +322,48 @@ func setupMeetingEmailMigration(t *testing.T) *meetingEmailMigrationFixture {
 
 	dir := t.TempDir()
 	fx.usersPath = filepath.Join(dir, "users.txt")
-	fx.reportPath = filepath.Join(dir, "report.csv")
 	if err := os.WriteFile(fx.usersPath, []byte(meetingEmailFixtureUsers), 0o600); err != nil {
 		t.Fatalf("writing users file: %v", err)
 	}
 	return fx
 }
 
-func readMeetingEmailReport(t *testing.T, path string) [][]string {
+// checkMeetingEmailSkipLogs checks the exact actionable skip fields in JSON logs.
+func checkMeetingEmailSkipLogs(t *testing.T, logged string) {
 	t.Helper()
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("stat report: %v", err)
+	want := map[string][]string{
+		"differs":    {"auth0|differs", "differs_in_auth0", "differs@example.org", "=other@example.org"},
+		"unverified": {"auth0|unverified", "unverified_in_auth0", "unverified@example.org", ""},
+		"ghost":      {"auth0|ghost", "v1_user_not_found", "", ""},
+		"shared":     {"auth0|shared", "v1_user_ambiguous", "", ""},
+		"noauth0":    {"auth0|noauth0", "auth0_user_not_found", "", ""},
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Errorf("report mode = %o, want 600", perm)
+	for _, line := range strings.Split(strings.TrimSpace(logged), "\n") {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("invalid JSON log: %v", err)
+		}
+		username, _ := record["username"].(string)
+		fields, actionable := want[username]
+		if !actionable {
+			if _, present := record["v1_meeting_email"]; present {
+				t.Errorf("non-actionable log includes v1 address: %v", record)
+			}
+			if _, present := record["auth0_meeting_email"]; present {
+				t.Errorf("non-actionable log includes Auth0 address: %v", record)
+			}
+			continue
+		}
+		for i, key := range []string{"auth0_user_id", "outcome", "v1_meeting_email", "auth0_meeting_email"} {
+			if record[key] != fields[i] {
+				t.Errorf("%s log %s = %v, want %q", username, key, record[key], fields[i])
+			}
+		}
+		delete(want, username)
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		t.Fatalf("open report: %v", err)
+	if len(want) != 0 {
+		t.Errorf("missing actionable skip logs: %v", want)
 	}
-	defer f.Close() //nolint:errcheck // read-only test file
-	records, err := csv.NewReader(f).ReadAll()
-	if err != nil {
-		t.Fatalf("parse report: %v", err)
-	}
-	if len(records) == 0 || strings.Join(records[0], ",") != "username,auth0_user_id,reason,v1_meeting_email,auth0_meeting_email" {
-		t.Fatalf("report header = %v", records)
-	}
-	return records[1:]
-}
-
-// wantMeetingEmailReport is the reportable rows of the fixture, in file order.
-var wantMeetingEmailReport = [][]string{
-	{"differs", "auth0|differs", "differs_in_auth0", "differs@example.org", "'=other@example.org"},
-	{"unverified", "auth0|unverified", "unverified_in_auth0", "unverified@example.org", ""},
-	{"ghost", "auth0|ghost", "v1_user_not_found", "", ""},
-	{"shared", "auth0|shared", "v1_user_ambiguous", "", ""},
-	{"noauth0", "auth0|noauth0", "auth0_user_not_found", "", ""},
 }
 
 func checkMeetingEmailCounts(t *testing.T, res meetingEmailMigrationResult, want map[string]int) {
@@ -380,7 +383,7 @@ func checkMeetingEmailCounts(t *testing.T, res meetingEmailMigrationResult, want
 func TestMigrateMeetingEmailsFromFileLive(t *testing.T) {
 	fx := setupMeetingEmailMigration(t)
 
-	res, err := migrateMeetingEmailsFromFile(t.Context(), fx.usersPath, fx.reportPath, false)
+	res, err := migrateMeetingEmailsFromFile(t.Context(), fx.usersPath, false)
 	if err != nil {
 		t.Fatalf("migrateMeetingEmailsFromFile() error = %v", err)
 	}
@@ -408,20 +411,10 @@ func TestMigrateMeetingEmailsFromFileLive(t *testing.T) {
 		}
 	}
 
-	rows := readMeetingEmailReport(t, fx.reportPath)
-	if len(rows) != len(wantMeetingEmailReport) {
-		t.Fatalf("report rows = %v, want %v", rows, wantMeetingEmailReport)
-	}
-	for i := range rows {
-		if strings.Join(rows[i], ",") != strings.Join(wantMeetingEmailReport[i], ",") {
-			t.Errorf("report row %d = %v, want %v", i, rows[i], wantMeetingEmailReport[i])
-		}
-	}
-
-	// D6: no address reaches the logs.
 	logged := fx.logs.String()
-	if strings.Contains(strings.ToLower(logged), "example.org") {
-		t.Errorf("log contains an e-mail address:\n%s", logged)
+	checkMeetingEmailSkipLogs(t, logged)
+	if strings.Contains(logged, "updateerr@example.org") {
+		t.Errorf("log contains the raw Auth0 rejection:\n%s", logged)
 	}
 	if !strings.Contains(logged, "auth0|writer") || !strings.Contains(logged, "\"outcome\":\"written\"") {
 		t.Errorf("log lacks the per-user outcome line:\n%s", logged)
@@ -492,7 +485,7 @@ func TestMigrateMeetingEmailForUserStoredUsername(t *testing.T) {
 func TestMigrateMeetingEmailsFromFileDryRun(t *testing.T) {
 	fx := setupMeetingEmailMigration(t)
 
-	res, err := migrateMeetingEmailsFromFile(t.Context(), fx.usersPath, fx.reportPath, true)
+	res, err := migrateMeetingEmailsFromFile(t.Context(), fx.usersPath, true)
 	if err != nil {
 		t.Fatalf("migrateMeetingEmailsFromFile() error = %v", err)
 	}
@@ -504,54 +497,20 @@ func TestMigrateMeetingEmailsFromFileDryRun(t *testing.T) {
 		"processed": 14, "written": 0, "would_write": 3, "would_write_blocked": 1, "written_blocked": 0,
 		"reported": 5, "failed": 3,
 	})
-	if rows := readMeetingEmailReport(t, fx.reportPath); len(rows) != len(wantMeetingEmailReport) {
-		t.Errorf("dry-run report rows = %v, want %d rows", rows, len(wantMeetingEmailReport))
-	}
+	checkMeetingEmailSkipLogs(t, fx.logs.String())
 	if logged := fx.logs.String(); strings.Count(logged, "\"outcome\":\"would_write\"") != 3 {
 		t.Errorf("dry run logs %d would_write lines, want 3:\n%s", strings.Count(logged, "\"outcome\":\"would_write\""), logged)
-	}
-}
-
-func TestMigrateMeetingEmailsFromFileExistingReport(t *testing.T) {
-	fx := setupMeetingEmailMigration(t)
-	if err := os.WriteFile(fx.reportPath, []byte("earlier report\n"), 0o600); err != nil {
-		t.Fatalf("writing report: %v", err)
-	}
-
-	if _, err := migrateMeetingEmailsFromFile(t.Context(), fx.usersPath, fx.reportPath, false); err == nil {
-		t.Fatal("migrateMeetingEmailsFromFile() error = nil, want an error for an existing report")
-	}
-	if fx.resolverCalls != 0 {
-		t.Errorf("resolver calls = %d, want 0", fx.resolverCalls)
-	}
-	if got, _ := os.ReadFile(fx.reportPath); string(got) != "earlier report\n" {
-		t.Errorf("existing report was changed: %q", got)
 	}
 }
 
 func TestMigrateMeetingEmailsFromFileMissingUsersFile(t *testing.T) {
 	fx := setupMeetingEmailMigration(t)
 
-	if _, err := migrateMeetingEmailsFromFile(t.Context(), fx.usersPath+".missing", fx.reportPath, false); err == nil {
+	if _, err := migrateMeetingEmailsFromFile(t.Context(), fx.usersPath+".missing", false); err == nil {
 		t.Fatal("migrateMeetingEmailsFromFile() error = nil, want an error for a missing users file")
 	}
-	if _, err := os.Stat(fx.reportPath); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("report left behind after a users-file error: %v", err)
-	}
-}
-
-func TestMigrateMeetingEmailsFromFileReportPathIsMissingUsersFile(t *testing.T) {
-	fx := setupMeetingEmailMigration(t)
-	path := filepath.Join(t.TempDir(), "users.csv")
-
-	if _, err := migrateMeetingEmailsFromFile(t.Context(), path, path, false); err == nil {
-		t.Fatal("migrateMeetingEmailsFromFile() error = nil, want an error for a missing users file")
-	}
-	if fx.resolverCalls != 0 {
-		t.Errorf("resolver calls = %d, want 0", fx.resolverCalls)
-	}
-	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("report created at the users-file path: %v", err)
+	if fx.resolverCalls != 0 || len(fx.auth0.updateIDs) != 0 {
+		t.Fatal("missing input processed users or updated Auth0")
 	}
 }
 
@@ -560,30 +519,11 @@ func TestMigrateMeetingEmailsFromFileContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	res, err := migrateMeetingEmailsFromFile(ctx, fx.usersPath, fx.reportPath, false)
+	res, err := migrateMeetingEmailsFromFile(ctx, fx.usersPath, false)
 	if err == nil || !strings.Contains(err.Error(), "rate limiter") {
 		t.Fatalf("error = %v, want a rate limiter error", err)
 	}
 	if res.processed != 0 || fx.resolverCalls != 0 {
 		t.Errorf("processed = %d, resolver calls = %d, want 0", res.processed, fx.resolverCalls)
-	}
-	if rows := readMeetingEmailReport(t, fx.reportPath); len(rows) != 0 {
-		t.Errorf("report rows = %v, want none", rows)
-	}
-}
-
-func TestMeetingEmailReportFormulaEscaping(t *testing.T) {
-	for in, want := range map[string]string{
-		"":                   "",
-		"person@example.org": "person@example.org",
-		"=HYPERLINK(1)":      "'=HYPERLINK(1)",
-		"+1":                 "'+1",
-		"-1":                 "'-1",
-		"@SUM(1)":            "'@SUM(1)",
-		"\tx":                "'\tx",
-	} {
-		if got := csvSafeField(in); got != want {
-			t.Errorf("csvSafeField(%q) = %q, want %q", in, got, want)
-		}
 	}
 }

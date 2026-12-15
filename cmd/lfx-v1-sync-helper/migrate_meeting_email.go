@@ -5,63 +5,60 @@
 package main
 
 // One-shot migration of the v1 meeting-invitation e-mail preference into the
-// Auth0 profile (linuxfoundation/lfx-self-serve-ops#2368):
+// Auth0 profile:
 //
-//   --migrate-meeting-email-file <path> --meeting-email-report <path> [--dry-run]
+//   --migrate-meeting-email-file <path> [--dry-run]
 //
 // For each username in the file, the user's newest v1 preference of type
 // meeting is copied to Auth0 user_metadata.meeting_email as a lower-cased bare
 // address, when that address is active in v1 and verified on the Auth0
-// account. The v2 store of the preference (#2128) lives on the Auth0 user. The
-// auth-service user replica (#2278) emits no events for a user its silent
-// backfill loads for the first time, but once it holds a user, a write made
-// here is an Auth0 update that adds meeting_email and emits a
-// meeting_email_changed event. So finish every live run (re-runs included) in
-// each environment before the replica is enabled there.
+// account. The v2 store of the preference lives on the Auth0 user. The
+// auth-service user replica emits no events for a user its silent backfill
+// loads for the first time, but once it holds a user, a write made here adds
+// meeting_email and emits a meeting_email_changed event. Finish every live
+// run (re-runs included) before the replica is enabled in that environment.
 //
-// Actionable skips are written to a new 0600 CSV report for Support. Log lines
-// carry the username, the outcome and the Auth0 user ID, never an address.
+// Run as a Kubernetes Job. Operations stakeholders review actionable skips
+// in structured logs, including the v1 and Auth0 meeting-email addresses.
+// Auth0 update errors retain only their HTTP status.
 //
-// Everything lives in this file so it can be removed as one unit once every
-// environment has run it.
+// Migration-specific logic lives here for removal after every environment
+// has completed its runs.
 
 import (
 	"context"
 	"database/sql"
-	"encoding/csv"
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 
 	"github.com/auth0/go-auth0/management"
 )
 
-// meetingEmailOutcome is the per-user result of the migration. It is also the
-// "reason" column of the report.
+// meetingEmailOutcome is the per-user result of the migration.
 type meetingEmailOutcome string
 
 const (
-	// meetingEmailNoPreference: no v1 preference of type meeting, or a blank address (R1).
+	// No preference of type meeting, or a blank address.
 	meetingEmailNoPreference meetingEmailOutcome = "no_meeting_preference"
-	// meetingEmailInactiveInV1: the preferred address is inactive in v1 (R2).
+	// The preferred address is inactive in v1.
 	meetingEmailInactiveInV1 meetingEmailOutcome = "inactive_in_v1"
-	// meetingEmailUnverified: the address is not a verified address of the Auth0 account (R3).
+	// The address is not verified on the Auth0 account.
 	meetingEmailUnverified meetingEmailOutcome = "unverified_in_auth0"
-	// meetingEmailDiffers: Auth0 already holds another non-empty value, which is left alone.
+	// Auth0 already holds another value, which is left alone.
 	meetingEmailDiffers meetingEmailOutcome = "differs_in_auth0"
-	// meetingEmailAlreadySet: Auth0 already holds the address (R4 skip).
+	// Auth0 already holds the address.
 	meetingEmailAlreadySet meetingEmailOutcome = "already_set"
-	// meetingEmailWouldWrite: a write is needed; a dry run stops here.
+	// A write is needed; a dry run stops here.
 	meetingEmailWouldWrite meetingEmailOutcome = "would_write"
-	// meetingEmailWritten: user_metadata.meeting_email was written (R4).
+	// The metadata preference was written.
 	meetingEmailWritten meetingEmailOutcome = "written"
-	// meetingEmailV1UserNotFound: no live v1 user holds the username.
+	// No live v1 user holds the username.
 	meetingEmailV1UserNotFound meetingEmailOutcome = "v1_user_not_found"
-	// meetingEmailV1UserAmbiguous: more than one live v1 user holds the username.
+	// More than one live v1 user holds the username.
 	meetingEmailV1UserAmbiguous meetingEmailOutcome = "v1_user_ambiguous"
-	// meetingEmailAuth0UserNotFound: the Auth0 Management API returned 404.
+	// The Auth0 Management API returned 404.
 	meetingEmailAuth0UserNotFound meetingEmailOutcome = "auth0_user_not_found"
 )
 
@@ -79,8 +76,8 @@ var meetingEmailOutcomes = []meetingEmailOutcome{
 	meetingEmailAuth0UserNotFound,
 }
 
-// reportable reports whether the outcome needs Support's attention and so
-// gets a row in the CSV report. The other outcomes are summary counts only.
+// reportable reports whether the outcome needs operations stakeholders'
+// attention and gets address fields in its structured log line.
 func (o meetingEmailOutcome) reportable() bool {
 	switch o {
 	case meetingEmailUnverified, meetingEmailDiffers, meetingEmailV1UserNotFound,
@@ -139,7 +136,7 @@ const auth0EmailConnection = "email"
 // top-level email when email_verified is true, plus the profileData.email of
 // every identity on the "email" connection whose profileData.email_verified
 // is true. It mirrors snapshot.verifiedEmails of the auth-service user
-// replica (lfx-v2-auth-service#132, internal/service/userreplica/snapshot.go),
+// replica (internal/service/userreplica/snapshot.go),
 // including its trimming, so the migration writes only values the replica
 // accepts.
 func verifiedAuth0Emails(u *management.User) map[string]string {
@@ -165,10 +162,9 @@ func verifiedAuth0Emails(u *management.User) map[string]string {
 	return emails
 }
 
-// v1MeetingEmailSkip applies the v1-only rules: no preference or a blank
-// address (R1), and an inactive address (R2). Liveness has the meaning of
-// activeEmailFilter and emailRowIsActive: not soft-deleted, active__c true,
-// and no ".old" suffix.
+// v1MeetingEmailSkip skips a missing preference, a blank address, or an
+// inactive address. Liveness matches activeEmailFilter and emailRowIsActive:
+// not soft-deleted, active__c true, and no ".old" suffix.
 func v1MeetingEmailSkip(pref meetingEmailPreference, found bool) (meetingEmailOutcome, bool) {
 	address := strings.TrimSpace(pref.Address.String)
 	if !found || !pref.Address.Valid || address == "" {
@@ -180,11 +176,10 @@ func v1MeetingEmailSkip(pref meetingEmailPreference, found bool) (meetingEmailOu
 	return "", false
 }
 
-// planMeetingEmailMigration decides the outcome for one user (R1-R4). desired
-// is the lower-cased v1 address, set from R3 on. existing is the current
-// Auth0 value, set for already_set and differs_in_auth0. would_write means a
-// write is needed. An existing value that differs, or is not a string, is left
-// alone and reported.
+// planMeetingEmailMigration decides the outcome for one user. desired is the
+// lower-cased v1 address after the v1 checks. existing is the current Auth0
+// value for already_set and differs_in_auth0. would_write means a write is
+// needed. A differing or non-string existing value is left alone and logged.
 func planMeetingEmailMigration(pref meetingEmailPreference, found bool, u *management.User) (outcome meetingEmailOutcome, desired, existing string) {
 	if skip, ok := v1MeetingEmailSkip(pref, found); ok {
 		return skip, "", ""
@@ -212,8 +207,8 @@ func planMeetingEmailMigration(pref meetingEmailPreference, found bool, u *manag
 	}
 }
 
-// meetingEmailRow is the result for one user. V1MeetingEmail and
-// Auth0MeetingEmail are only ever written to the report, never logged.
+// meetingEmailRow is the result for one user. Address fields are included
+// in structured logs only for actionable skips.
 type meetingEmailRow struct {
 	Username          string
 	Auth0UserID       string
@@ -247,7 +242,7 @@ func migrateMeetingEmailForUser(ctx context.Context, username string, dryRun boo
 	if err != nil {
 		return row, fmt.Errorf("reading v1 meeting email preference: %w", err)
 	}
-	// R1 and R2 need no Auth0 data, so they skip the Auth0 read.
+	// Missing and inactive preferences need no Auth0 data.
 	if skip, ok := v1MeetingEmailSkip(pref, found); ok {
 		row.Outcome = skip
 		return row, nil
@@ -300,78 +295,6 @@ func migrateMeetingEmailForUser(ctx context.Context, username string, dryRun boo
 	return row, nil
 }
 
-// meetingEmailReportHeader is the header row of the CSV report.
-var meetingEmailReportHeader = []string{"username", "auth0_user_id", "reason", "v1_meeting_email", "auth0_meeting_email"}
-
-// meetingEmailReport is the CSV skip report. Each row is flushed as it is
-// written, so an interrupted run keeps the rows written so far.
-type meetingEmailReport struct {
-	path string
-	file *os.File
-	csv  *csv.Writer
-}
-
-// openMeetingEmailReport creates path (it must not exist) with mode 0600 and
-// writes the header row.
-func openMeetingEmailReport(path string) (*meetingEmailReport, error) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // operator-supplied path
-	if err != nil {
-		return nil, fmt.Errorf("create meeting email report: %w", err)
-	}
-	report := &meetingEmailReport{path: path, file: f, csv: csv.NewWriter(f)}
-	if err := report.write(meetingEmailReportHeader); err != nil {
-		report.discard()
-		return nil, err
-	}
-	return report, nil
-}
-
-// append writes one report row.
-func (r *meetingEmailReport) append(row meetingEmailRow) error {
-	return r.write([]string{row.Username, row.Auth0UserID, string(row.Outcome), row.V1MeetingEmail, row.Auth0MeetingEmail})
-}
-
-func (r *meetingEmailReport) write(record []string) error {
-	safe := make([]string, len(record))
-	for i, field := range record {
-		safe[i] = csvSafeField(field)
-	}
-	if err := r.csv.Write(safe); err != nil {
-		return fmt.Errorf("write meeting email report: %w", err)
-	}
-	r.csv.Flush()
-	if err := r.csv.Error(); err != nil {
-		return fmt.Errorf("write meeting email report: %w", err)
-	}
-	return nil
-}
-
-// close flushes and closes the report.
-func (r *meetingEmailReport) close() error {
-	r.csv.Flush()
-	if err := errors.Join(r.csv.Error(), r.file.Close()); err != nil {
-		return fmt.Errorf("close meeting email report: %w", err)
-	}
-	return nil
-}
-
-// discard closes and removes a report that holds no user rows.
-func (r *meetingEmailReport) discard() {
-	_ = r.file.Close()
-	_ = os.Remove(r.path)
-}
-
-// csvSafeField prefixes a field that a spreadsheet would read as a formula
-// with a single quote. Users can write their own user_metadata, so the
-// auth0_meeting_email column is user-controlled, and Support opens the report
-// in a spreadsheet.
-func csvSafeField(field string) string {
-	if field != "" && strings.ContainsRune("=+-@\t\r", rune(field[0])) {
-		return "'" + field
-	}
-	return field
-}
-
 // meetingEmailMigrationResult holds the summary counts of a run.
 type meetingEmailMigrationResult struct {
 	processed         int
@@ -399,31 +322,18 @@ func (r meetingEmailMigrationResult) logFields() []any {
 
 // migrateMeetingEmailsFromFile runs migrateMeetingEmailForUser for each
 // username in path, paced by auth0RateLimiter and bounded per user by
-// syncUserTimeout, like syncUsersFromFile. The user list is read before the
-// report is created, so a report path that names a missing list fails instead
-// of creating it, and an existing report path fails before any user is
-// processed. A failed user is
-// logged and counted without stopping the batch; the caller exits non-zero
-// when any user failed. The report is written on dry runs too: it is the file
-// reviewed before the live run.
-func migrateMeetingEmailsFromFile(ctx context.Context, path, reportPath string, dryRun bool) (res meetingEmailMigrationResult, err error) {
+// syncUserTimeout, like syncUsersFromFile. A failed user is logged and counted
+// without stopping the batch; the caller exits non-zero when any user failed.
+// Actionable skips are logged on dry runs too, for review before a live run.
+func migrateMeetingEmailsFromFile(ctx context.Context, path string, dryRun bool) (res meetingEmailMigrationResult, err error) {
 	res.outcomes = map[meetingEmailOutcome]int{}
 
 	usernames, err := readUsernames(path)
 	if err != nil {
 		return res, err
 	}
-	report, err := openMeetingEmailReport(reportPath)
-	if err != nil {
-		return res, err
-	}
-	defer func() {
-		if closeErr := report.close(); closeErr != nil && err == nil {
-			err = closeErr
-		}
-	}()
 
-	logger.With("file", path, "report", reportPath, "users", len(usernames), "dry_run", dryRun).
+	logger.With("file", path, "users", len(usernames), "dry_run", dryRun).
 		InfoContext(ctx, "meeting email migration starting")
 
 	for i, username := range usernames {
@@ -459,9 +369,7 @@ func migrateMeetingEmailsFromFile(ctx context.Context, path, reportPath string, 
 		}
 		if row.Outcome.reportable() {
 			res.reported++
-			if err := report.append(row); err != nil {
-				return res, err
-			}
+			log = log.With("v1_meeting_email", row.V1MeetingEmail, "auth0_meeting_email", row.Auth0MeetingEmail)
 		}
 		log.With("outcome", string(row.Outcome), "blocked", row.Blocked).
 			InfoContext(ctx, "meeting email migration: user")

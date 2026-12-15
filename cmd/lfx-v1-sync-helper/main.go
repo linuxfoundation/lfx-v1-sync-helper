@@ -115,8 +115,7 @@ func main() {
 	var forceBackfill = flag.Bool("force", false, "bypass the minimum-mappings safety floor (applicable with --backfill-projects and --backfill-committees), or abandon a settings hold whose v2 settings are unreadable or differ from its recorded originals (applicable with --abandon-hold)")
 	var syncUser = flag.String("sync-user", "", "sync profile and alternate emails for a single user by username, then exit")
 	var syncUsersFile = flag.String("sync-users-file", "", "sync profile and alternate emails for each username listed in a file (one per line), then exit")
-	var migrateMeetingEmailFile = flag.String("migrate-meeting-email-file", "", "copy each listed user's v1 meeting-invitation e-mail preference to Auth0 user_metadata.meeting_email (one username per line), then exit; run before the auth-service user replica is enabled (lfx-self-serve-ops#2368)")
-	var meetingEmailReport = flag.String("meeting-email-report", "", "new file (must not exist, created 0600) for the CSV skip report; required with --migrate-meeting-email-file")
+	var migrateMeetingEmailFile = flag.String("migrate-meeting-email-file", "", "copy each listed user's v1 meeting-invitation e-mail preference to Auth0 user_metadata.meeting_email (one username per line), then exit; run before the auth-service user replica is enabled")
 	var syncCommittee = flag.String("sync-committee", "", "sync a single committee from v2 to v1 by its v2 UID (repairs a committee with no committee.uid.* mapping at all), then exit")
 	var dryRun = flag.Bool("dry-run", false, "log changes without writing them (applicable with --backfill-*, --reconcile-committee-member-voting, --repair-committee-member-deletes, --tombstone-v1-objects, --sync-user, --sync-users-file, --migrate-meeting-email-file, and --sync-committee; rejected with --apply-project-staff)")
 	var backfillLimit = flag.Int("limit", 1000, "maximum number of records to process per backfill run: projects for --backfill-projects, committees for --backfill-committees and --backfill-committee-members, writes for --tombstone-v1-objects (0 = unlimited; --backfill-projects, --backfill-committees, --backfill-committee-members and --tombstone-v1-objects are unlimited unless --limit is passed)")
@@ -186,15 +185,6 @@ func main() {
 	}
 	if *repairRecords != "" && !*doRepairCommitteeMemberDeletes {
 		fmt.Fprintln(os.Stderr, "error: --records is only valid with --repair-committee-member-deletes")
-		os.Exit(2)
-	}
-
-	if *migrateMeetingEmailFile == "" && *meetingEmailReport != "" {
-		fmt.Fprintln(os.Stderr, "error: --meeting-email-report only valid with --migrate-meeting-email-file")
-		os.Exit(2)
-	}
-	if *migrateMeetingEmailFile != "" && *meetingEmailReport == "" {
-		fmt.Fprintln(os.Stderr, "error: --migrate-meeting-email-file requires --meeting-email-report")
 		os.Exit(2)
 	}
 
@@ -690,9 +680,9 @@ func main() {
 	// Handle --migrate-meeting-email-file: copy the v1 meeting-invitation
 	// preference to Auth0 for a file of usernames, then exit.
 	if *migrateMeetingEmailFile != "" {
-		logger.With("file", *migrateMeetingEmailFile, "report", *meetingEmailReport, "dry_run", *dryRun, "auth0_rate", *auth0Rate).
+		logger.With("file", *migrateMeetingEmailFile, "dry_run", *dryRun, "auth0_rate", *auth0Rate).
 			Info("starting meeting email migration from file")
-		res, err := migrateMeetingEmailsFromFile(ctx, *migrateMeetingEmailFile, *meetingEmailReport, *dryRun)
+		res, err := migrateMeetingEmailsFromFile(ctx, *migrateMeetingEmailFile, *dryRun)
 		logger.With(res.logFields()...).With("dry_run", *dryRun).Info("meeting email migration summary")
 		if err != nil {
 			logger.With(errKey, err).Error("error during meeting email migration")

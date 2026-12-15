@@ -1,0 +1,171 @@
+# Copyright The Linux Foundation and each contributor to LFX.
+# SPDX-License-Identifier: MIT
+#
+# One-shot meeting-email migration Job; applied manually, not managed by ArgoCD.
+# Finish every live run and rerun BEFORE enabling the auth-service user replica
+# (backfill or stream consumer) in the target environment.
+#
+# Adapt the image, tenant, gateway, Secret references and mapping-store mode to
+# the target environment. Pin the image containing this command by digest.
+# Verify the namespace's NetworkPolicy, ResourceQuota and LimitRange before
+# applying; this standalone Job does not provision namespace infrastructure.
+# Existing configuration consumes Secret references through environment
+# variables. GHCR is this repository's image registry. Portable hardening
+# uses non-root execution, seccomp and dropped capabilities without requiring
+# a cluster-specific AppArmor profile.
+# Full service startup needs NATS, KV buckets, mapping-store credentials,
+# Heimdall signing configuration, v1 database and Auth0 Management credentials.
+#
+# Create the input ConfigMap (one username per line; blank/# lines ignored):
+#   kubectl --context <ctx> -n v1-sync-helper create configmap migrate-meeting-email-input \
+#     --from-file=users.txt=./users.txt
+#
+# Dry run (as shipped):
+#   kubectl --context <ctx> -n v1-sync-helper apply -f manifests/migrate-meeting-email-job.yaml
+#   kubectl --context <ctx> -n v1-sync-helper logs -f job/migrate-meeting-email
+#
+# Operations stakeholders review actionable skip lines and the summary in Job
+# logs (also collected centrally). Skip lines include usernames, Auth0 user IDs
+# and v1/Auth0 addresses. Restrict access and handle exports as personal data.
+# Auth0 update failures log only the HTTP status. No report file is created.
+#
+# After review, confirm the replica remains disabled. Delete the completed Job,
+# remove --dry-run, then reapply. Failed users count separately and cause exit 1.
+# Reruns are operator-controlled (backoffLimit: 0); pace with --auth0-rate
+# (default 2 users/s). After live reruns, reapply with --dry-run and expect
+# would_write=0 before enabling the replica.
+#
+# A completed Job's pod template is immutable; delete it before reapplying:
+#   kubectl --context <ctx> -n v1-sync-helper delete job migrate-meeting-email --ignore-not-found
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate-meeting-email
+  namespace: v1-sync-helper
+  labels:
+    app.kubernetes.io/name: lfx-v1-sync-helper
+    app.kubernetes.io/component: backfill
+spec:
+  ttlSecondsAfterFinished: 3600
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: lfx-v1-sync-helper
+        app.kubernetes.io/component: backfill
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 30
+      serviceAccountName: v1-sync-helper-sa
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          # Replace with the deployed image containing this command, pinned by digest.
+          image: ghcr.io/linuxfoundation/lfx-v1-sync-helper/lfx-v1-sync-helper@sha256:<image-digest>
+          imagePullPolicy: Always
+          args: ["--migrate-meeting-email-file=/input/users.txt", "--dry-run"]
+          env:
+            - name: NATS_URL
+              value: "nats://lfx-platform-nats.lfx.svc.cluster.local:4222"
+            # v1 platform database — read-only preference and user lookups.
+            - name: V1_DB_HOST
+              valueFrom:
+                secretKeyRef:
+                  key: host
+                  name: postgres-credentials-ad-hoc
+            - name: V1_DB_USER
+              valueFrom:
+                secretKeyRef:
+                  key: username
+                  name: postgres-credentials-ad-hoc
+            - name: V1_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: password
+                  name: postgres-credentials-ad-hoc
+            - name: V1_DB_NAME
+              value: "sfdc"
+            # v1-mappings startup store — must match the deployment
+            # (postgres in dev and prod).
+            - name: V1_MAPPINGS_STORE_MODE
+              value: "postgres"
+            - name: V1_MAPPINGS_PGHOST
+              valueFrom:
+                secretKeyRef:
+                  key: host
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGPORT
+              valueFrom:
+                secretKeyRef:
+                  key: port
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGUSER
+              valueFrom:
+                secretKeyRef:
+                  key: username
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  key: password
+                  name: v1-sync-helper-secrets
+            - name: V1_MAPPINGS_PGDATABASE
+              valueFrom:
+                secretKeyRef:
+                  key: dbname
+                  name: v1-sync-helper-secrets
+            # Full startup configuration is required even though this command
+            # only uses the v1 database and Auth0 after startup.
+            - name: PROJECT_SERVICE_URL
+              value: "http://lfx-v2-project-service.project-service.svc.cluster.local:8080"
+            - name: COMMITTEE_SERVICE_URL
+              value: "http://lfx-v2-committee-service.committee-service.svc.cluster.local:8080"
+            - name: HEIMDALL_JWKS_URL
+              value: "http://lfx-platform-heimdall.lfx.svc.cluster.local:4457/.well-known/jwks"
+            - name: HEIMDALL_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: key.pem
+                  name: heimdall-signer-cert-ad-hoc
+            # Replace both placeholders for the target environment.
+            - name: LFX_API_GW
+              value: "https://<lfx-api-gateway>/"
+            - name: AUTH0_TENANT
+              value: "<auth0-tenant>"
+            - name: AUTH0_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  key: client_id
+                  name: v1-sync-helper-secrets
+            - name: AUTH0_PRIVATE_KEY
+              valueFrom:
+                secretKeyRef:
+                  key: client_private_key
+                  name: v1-sync-helper-secrets
+          volumeMounts:
+            - name: input
+              mountPath: /input
+              readOnly: true
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "10m"
+            limits:
+              memory: "256Mi"
+              cpu: "200m"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: input
+          configMap:
+            name: migrate-meeting-email-input
