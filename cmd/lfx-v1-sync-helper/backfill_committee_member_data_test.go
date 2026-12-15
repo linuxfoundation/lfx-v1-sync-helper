@@ -1,0 +1,770 @@
+// Copyright The Linux Foundation and each contributor to LFX.
+// SPDX-License-Identifier: MIT
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	committeeservice "github.com/linuxfoundation/lfx-v2-committee-service/gen/committee_service"
+	"github.com/patrickmn/go-cache"
+)
+
+// Placeholder identifiers only; none of these exist anywhere.
+const (
+	mdCommitteeUID   = "11111111-1111-4111-8111-111111111111"
+	mdOtherCommittee = "11111111-1111-4111-8111-999999999999"
+	mdCommitteeSFID  = "44444444-4444-4444-8444-444444444444"
+	mdProjectSFID    = "a0941000000AbCdAAA"
+	mdContactSFID    = "0030000000000AAAAA"
+	mdV1Editor       = "00500000000000AAAA"
+)
+
+func mdMemberUID(n int) string { return fmt.Sprintf("22222222-2222-4222-8222-%012d", n) }
+func mdRecordSFID(n int) string {
+	return fmt.Sprintf("33333333-3333-4333-8333-%012d", n)
+}
+func strp(s string) *string { return &s }
+
+// mdFullMember returns a member with every writable field set to a distinct
+// placeholder value and no voting start date.
+func mdFullMember(n int) *committeeservice.CommitteeMemberFullWithReadonlyAttributes {
+	m := &committeeservice.CommitteeMemberFullWithReadonlyAttributes{
+		UID:             strp(mdMemberUID(n)),
+		CommitteeUID:    strp(mdCommitteeUID),
+		Username:        strp("placeholder-user"),
+		Email:           strp("placeholder@example.invalid"),
+		FirstName:       strp("First"),
+		LastName:        strp("Last"),
+		JobTitle:        strp("Title"),
+		LinkedinProfile: strp("https://example.invalid/in/placeholder"),
+		AppointedBy:     "Membership Entitlement",
+		Status:          "Active",
+		Organization: &struct {
+			ID      *string
+			Name    *string
+			Website *string
+		}{ID: strp("0010000000000AAAAA"), Name: strp("Placeholder Org"), Website: strp("example.invalid")},
+	}
+	m.Role = &struct {
+		Name      string
+		StartDate *string
+		EndDate   *string
+	}{Name: "Chair", StartDate: strp("2019-01-02"), EndDate: strp("2030-03-04")}
+	m.Voting = &struct {
+		Status    string
+		StartDate *string
+		EndDate   *string
+	}{Status: "Voting Rep", EndDate: strp("2031-05-06")}
+	return m
+}
+
+// cloneMember deep-copies a member.
+func cloneMember(t *testing.T, m *committeeservice.CommitteeMemberFullWithReadonlyAttributes) *committeeservice.CommitteeMemberFullWithReadonlyAttributes {
+	t.Helper()
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := &committeeservice.CommitteeMemberFullWithReadonlyAttributes{}
+	if err := json.Unmarshal(b, out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// applyPayload stores an update payload on a member, as the service would.
+func applyPayload(m *committeeservice.CommitteeMemberFullWithReadonlyAttributes, p *committeeservice.UpdateCommitteeMemberPayload) {
+	m.Username, m.Email, m.FirstName, m.LastName = p.Username, &p.Email, p.FirstName, p.LastName
+	m.JobTitle, m.LinkedinProfile, m.AppointedBy, m.Status = p.JobTitle, p.LinkedinProfile, p.AppointedBy, p.Status
+	m.Role, m.Voting, m.Organization = nil, nil, nil
+	if p.Role != nil {
+		m.Role = &struct {
+			Name      string
+			StartDate *string
+			EndDate   *string
+		}{p.Role.Name, p.Role.StartDate, p.Role.EndDate}
+	}
+	if p.Voting != nil {
+		m.Voting = &struct {
+			Status    string
+			StartDate *string
+			EndDate   *string
+		}{p.Voting.Status, p.Voting.StartDate, p.Voting.EndDate}
+	}
+	if p.Organization != nil {
+		m.Organization = &struct {
+			ID      *string
+			Name    *string
+			Website *string
+		}{p.Organization.ID, p.Organization.Name, p.Organization.Website}
+	}
+}
+
+// mdTest is a fake committee-service plus the sync harness's mapping store
+// and v1-objects KV.
+type mdTest struct {
+	*syncTestHarness
+	t         *testing.T
+	members   map[string]*committeeservice.CommitteeMemberFullWithReadonlyAttributes
+	etags     map[string]int
+	updates   []*committeeservice.UpdateCommitteeMemberPayload
+	listCalls int
+	// updateErr, when set, is returned by the next update.
+	updateErr error
+	// failOnWrite fails the test on any update.
+	failOnWrite bool
+	// onUpdate runs before an update is applied.
+	onUpdate func(p *committeeservice.UpdateCommitteeMemberPayload)
+	// corruptAfterUpdate changes the stored member after an update so the
+	// verify read differs.
+	corruptAfterUpdate bool
+	waits              int
+}
+
+func setupMemberDataTest(t *testing.T) *mdTest {
+	t.Helper()
+	h := setupSyncTest(t, 200, "")
+	mt := &mdTest{
+		syncTestHarness: h,
+		t:               t,
+		members:         map[string]*committeeservice.CommitteeMemberFullWithReadonlyAttributes{},
+		etags:           map[string]int{},
+	}
+	origClient, origCache := committeeClient, jwtTokenCache
+	t.Cleanup(func() { committeeClient, jwtTokenCache = origClient, origCache })
+	jwtTokenCache = cache.New(time.Minute, time.Minute)
+	jwtTokenCache.Set("jwt-"+committeeServiceAudience+"-", "test-token", cache.DefaultExpiration)
+
+	committeeClient = &committeeservice.Client{
+		GetCommitteeMemberEndpoint: func(_ context.Context, req any) (any, error) {
+			p := req.(*committeeservice.GetCommitteeMemberPayload)
+			m, ok := mt.members[p.MemberUID]
+			if !ok || stringPtrToString(m.CommitteeUID) != p.UID {
+				return nil, &committeeservice.NotFoundError{Message: "not found"}
+			}
+			etag := strconv.Itoa(mt.etags[p.MemberUID])
+			return &committeeservice.GetCommitteeMemberResult{Member: cloneMember(t, m), Etag: &etag}, nil
+		},
+		ListCommitteeMembersEndpoint: func(_ context.Context, req any) (any, error) {
+			mt.listCalls++
+			p := req.(*committeeservice.ListCommitteeMembersPayload)
+			var out []*committeeservice.CommitteeMemberFullWithReadonlyAttributes
+			for _, m := range mt.members {
+				if stringPtrToString(m.CommitteeUID) == p.UID {
+					out = append(out, cloneMember(t, m))
+				}
+			}
+			slices.SortFunc(out, func(a, b *committeeservice.CommitteeMemberFullWithReadonlyAttributes) int {
+				return strings.Compare(*a.UID, *b.UID)
+			})
+			return out, nil
+		},
+		UpdateCommitteeMemberEndpoint: func(_ context.Context, req any) (any, error) {
+			p := req.(*committeeservice.UpdateCommitteeMemberPayload)
+			if mt.failOnWrite {
+				t.Errorf("unexpected committee member update for %s", p.MemberUID)
+			}
+			mt.updates = append(mt.updates, p)
+			if mt.onUpdate != nil {
+				mt.onUpdate(p)
+			}
+			if err := mt.updateErr; err != nil {
+				mt.updateErr = nil
+				return nil, err
+			}
+			m := mt.members[p.MemberUID]
+			if stringPtrToString(p.IfMatch) != strconv.Itoa(mt.etags[p.MemberUID]) {
+				return nil, &committeeservice.ConflictError{Message: "etag mismatch"}
+			}
+			applyPayload(m, p)
+			if mt.corruptAfterUpdate {
+				m.JobTitle = strp("changed by someone else")
+			}
+			mt.etags[p.MemberUID]++
+			return cloneMember(t, m), nil
+		},
+	}
+	h.seed(t, "committee.sfid."+mdCommitteeSFID, mdCommitteeUID)
+	return mt
+}
+
+// addMember registers member n in v2 and its v1 row and mappings. row
+// overrides or adds v1 columns.
+func (mt *mdTest) addMember(n int, member *committeeservice.CommitteeMemberFullWithReadonlyAttributes, row map[string]any) {
+	mt.t.Helper()
+	memberUID, recordSFID := mdMemberUID(n), mdRecordSFID(n)
+	mt.members[memberUID] = member
+	mt.etags[memberUID] = 1
+	mt.seed(mt.t, committeeMemberRecordSFIDKey(memberUID), recordSFID)
+	mt.seed(mt.t, "committee_member.sfid."+recordSFID, mdCommitteeUID+":"+memberUID)
+	mt.seed(mt.t, "committee_member.uid."+memberUID, mdProjectSFID+":"+mdCommitteeSFID+":"+mdContactSFID)
+	v1Row := map[string]any{
+		"sfid":                  recordSFID,
+		"collaboration_name__c": mdCommitteeSFID,
+		"contact_name__c":       mdContactSFID,
+		"voting_status__c":      "Voting Rep",
+		"votind_start_date__c":  "2020-05-01",
+		"lastmodifiedbyid":      mdV1Editor,
+	}
+	for k, v := range row {
+		if v == nil {
+			delete(v1Row, k)
+		} else {
+			v1Row[k] = v
+		}
+	}
+	mt.setV1Row(recordSFID, v1Row)
+}
+
+func (mt *mdTest) setV1Row(recordSFID string, row map[string]any) {
+	mt.t.Helper()
+	b, err := json.Marshal(row)
+	if err != nil {
+		mt.t.Fatal(err)
+	}
+	key := "platform-community__c." + recordSFID
+	mt.v1.data[key] = b
+	mt.v1.rev[key]++
+}
+
+func (mt *mdTest) opts(targets ...committeeMemberTarget) backfillMemberDataOpts {
+	fields, err := parseMemberDataFields("voting_start_date")
+	if err != nil {
+		mt.t.Fatal(err)
+	}
+	return backfillMemberDataOpts{
+		fields:  fields,
+		targets: targets,
+		wait:    func(context.Context) error { mt.waits++; return nil },
+	}
+}
+
+func mdTarget(n int) committeeMemberTarget {
+	return committeeMemberTarget{CommitteeUID: mdCommitteeUID, MemberUID: mdMemberUID(n)}
+}
+
+func (mt *mdTest) run(opts backfillMemberDataOpts) *backfillMemberDataResult {
+	mt.t.Helper()
+	res, err := backfillCommitteeMemberData(mt.t.Context(), opts)
+	if err != nil {
+		mt.t.Fatalf("backfillCommitteeMemberData: %v", err)
+	}
+	return res
+}
+
+func TestParseMemberDataFields(t *testing.T) {
+	tests := []struct {
+		in      string
+		want    []string
+		wantErr string
+	}{
+		{in: "voting_start_date", want: []string{"voting_start_date"}},
+		{in: " voting_start_date , voting_start_date,", want: []string{"voting_start_date"}},
+		{in: "", wantErr: "at least one field"},
+		{in: " , ", wantErr: "at least one field"},
+		{in: "voting_start_date,organization", wantErr: `unknown field "organization"`},
+		{in: "first_name", wantErr: "unknown field"},
+		{in: "Voting_Start_Date", wantErr: "unknown field"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			fields, err := parseMemberDataFields(tc.in)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var names []string
+			for _, f := range fields {
+				names = append(names, f.name)
+			}
+			if !slices.Equal(names, tc.want) {
+				t.Errorf("fields = %v, want %v", names, tc.want)
+			}
+		})
+	}
+}
+
+func TestComputeMemberDataChanges(t *testing.T) {
+	fields, err := parseMemberDataFields("voting_start_date")
+	if err != nil {
+		t.Fatal(err)
+	}
+	withVoting := func(status string, start *string) *committeeservice.CommitteeMemberFullWithReadonlyAttributes {
+		m := mdFullMember(1)
+		m.Voting.Status, m.Voting.StartDate = status, start
+		return m
+	}
+	noVoting := mdFullMember(1)
+	noVoting.Voting = nil
+	tests := []struct {
+		name       string
+		member     *committeeservice.CommitteeMemberFullWithReadonlyAttributes
+		v1Start    any
+		overwrite  bool
+		wantChange string // value written, "" for none
+		wantSkip   string
+	}{
+		{name: "fill empty v2", member: withVoting("Voting Rep", nil), v1Start: "2020-05-01", wantChange: "2020-05-01"},
+		{name: "fill empty-string v2", member: withVoting("Observer", strp("")), v1Start: "2020-05-01", wantChange: "2020-05-01"},
+		{name: "v1 datetime normalized", member: withVoting("Voting Rep", nil), v1Start: "2020-05-01T00:00:00Z", wantChange: "2020-05-01"},
+		{name: "v2 set, no overwrite", member: withVoting("Voting Rep", strp("2019-01-01")), v1Start: "2020-05-01", wantSkip: "v2_set"},
+		{name: "v2 set, overwrite", member: withVoting("Voting Rep", strp("2019-01-01")), v1Start: "2020-05-01", overwrite: true, wantChange: "2020-05-01"},
+		{name: "equal, overwrite is noop", member: withVoting("Voting Rep", strp("2020-05-01T00:00:00Z")), v1Start: "2020-05-01", overwrite: true},
+		{name: "equal, fill is noop", member: withVoting("Voting Rep", strp("2020-05-01")), v1Start: "2020-05-01"},
+		{name: "v1 empty never clears", member: withVoting("Voting Rep", strp("2019-01-01")), v1Start: "", overwrite: true, wantSkip: "v1_empty"},
+		{name: "v1 absent", member: withVoting("Voting Rep", nil), v1Start: nil, wantSkip: "v1_empty"},
+		{name: "voting status unset", member: withVoting("", nil), v1Start: "2020-05-01", wantSkip: "voting_status_unset"},
+		{name: "voting status None", member: withVoting("None", nil), v1Start: "2020-05-01", wantSkip: "voting_status_unset"},
+		{name: "no voting block", member: noVoting, v1Start: "2020-05-01", wantSkip: "voting_status_unset"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			row := map[string]any{}
+			if tc.v1Start != nil {
+				row["votind_start_date__c"] = tc.v1Start
+			}
+			changes, skips := computeMemberDataChanges(fields, tc.member, row, tc.overwrite)
+			switch {
+			case tc.wantChange == "" && len(changes) != 0:
+				t.Errorf("changes = %+v, want none", changes)
+			case tc.wantChange != "" && (len(changes) != 1 || changes[0].value != tc.wantChange):
+				t.Errorf("changes = %+v, want one with %q", changes, tc.wantChange)
+			}
+			if got := skips["voting_start_date"]; got != tc.wantSkip {
+				t.Errorf("skip = %q, want %q", got, tc.wantSkip)
+			}
+		})
+	}
+}
+
+func TestComputeMemberDataChanges_FallbackColumn(t *testing.T) {
+	fields, _ := parseMemberDataFields("voting_start_date")
+	m := mdFullMember(1)
+	changes, _ := computeMemberDataChanges(fields, m, map[string]any{"voting_start_date__c": "2018-07-08"}, false)
+	if len(changes) != 1 || changes[0].value != "2018-07-08" {
+		t.Fatalf("changes = %+v, want the fallback column's date", changes)
+	}
+}
+
+// TestBackfillMemberData_FullReplaceEcho checks that the update is the current
+// record with only the voting start date changed.
+func TestBackfillMemberData_FullReplaceEcho(t *testing.T) {
+	mt := setupMemberDataTest(t)
+	before := mdFullMember(1)
+	mt.addMember(1, cloneMember(t, before), nil)
+
+	res := mt.run(mt.opts(mdTarget(1)))
+	if res.updated != 1 || res.failures() != 0 {
+		t.Fatalf("result = %+v, want one update", res)
+	}
+	if len(mt.updates) != 1 {
+		t.Fatalf("updates = %d, want 1", len(mt.updates))
+	}
+	p := mt.updates[0]
+	if diffs := memberPayloadDiffs(before, p); !slices.Equal(diffs, []string{"voting.start_date"}) {
+		t.Errorf("payload differs from the current member in %v, want only voting.start_date", diffs)
+	}
+	if got := stringPtrToString(p.Voting.StartDate); got != "2020-05-01" {
+		t.Errorf("voting start date = %q, want the v1 date", got)
+	}
+	if !p.SkipEnrichment {
+		t.Error("SkipEnrichment = false, want true")
+	}
+	if got := stringPtrToString(p.IfMatch); got != "1" {
+		t.Errorf("If-Match = %q, want the fetched ETag", got)
+	}
+	if p.UID != mdCommitteeUID || p.MemberUID != mdMemberUID(1) {
+		t.Errorf("payload addresses %s/%s", p.UID, p.MemberUID)
+	}
+	if got := stringPtrToString(p.BearerToken); got != "test-token" {
+		t.Errorf("token = %q, want the service principal's", got)
+	}
+	if mt.waits != 1 {
+		t.Errorf("rate waits = %d, want 1", mt.waits)
+	}
+}
+
+func TestBackfillMemberData_NilOptionalFieldsEcho(t *testing.T) {
+	mt := setupMemberDataTest(t)
+	m := mdFullMember(1)
+	m.Username, m.JobTitle, m.LinkedinProfile, m.Organization, m.Role = nil, nil, nil, nil, nil
+	mt.addMember(1, cloneMember(t, m), nil)
+	res := mt.run(mt.opts(mdTarget(1)))
+	if res.updated != 1 {
+		t.Fatalf("result = %+v", res)
+	}
+	p := mt.updates[0]
+	if p.Role != nil || p.Organization != nil || p.Username != nil || p.JobTitle != nil {
+		t.Errorf("payload invented fields the member does not have: %+v", p)
+	}
+}
+
+func TestBackfillMemberData_Guards(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(mt *mdTest)
+		want  string // "noop", or the skipped reason
+	}{
+		{name: "voting status unset", setup: func(mt *mdTest) {
+			m := mdFullMember(1)
+			m.Voting.Status = ""
+			mt.addMember(1, m, nil)
+		}, want: memberDataNoop},
+		{name: "voting status None", setup: func(mt *mdTest) {
+			m := mdFullMember(1)
+			m.Voting.Status = "None"
+			mt.addMember(1, m, nil)
+		}, want: memberDataNoop},
+		{name: "already filled", setup: func(mt *mdTest) {
+			m := mdFullMember(1)
+			m.Voting.StartDate = strp("2020-05-01")
+			mt.addMember(1, m, nil)
+		}, want: memberDataNoop},
+		{name: "v1 edited by helper", setup: func(mt *mdTest) {
+			mt.addMember(1, mdFullMember(1), map[string]any{"lastmodifiedbyid": "synthetic-sync-client@clients"})
+		}, want: "v1_edited_by_helper"},
+		{name: "fresh v1_to_v2 marker", setup: func(mt *mdTest) {
+			mt.addMember(1, mdFullMember(1), nil)
+			mt.seed(mt.t, pendingMarkerKey(markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, mdMemberUID(1)), strconv.FormatInt(time.Now().Unix(), 10))
+		}, want: "pending_marker"},
+		{name: "recent v2_to_v1 write", setup: func(mt *mdTest) {
+			mt.addMember(1, mdFullMember(1), nil)
+			mt.seed(mt.t, v1CommitteeMemberWriteKey(mdMemberUID(1)), strconv.FormatInt(time.Now().Unix(), 10))
+		}, want: "pending_marker"},
+		{name: "member not found", setup: func(_ *mdTest) {}, want: "member_not_found"},
+		{name: "member in another committee", setup: func(mt *mdTest) {
+			m := mdFullMember(1)
+			m.CommitteeUID = strp(mdOtherCommittee)
+			mt.addMember(1, m, nil)
+		}, want: "member_not_found"},
+		{name: "no companion, contact-form reverse", setup: func(mt *mdTest) {
+			mt.addMember(1, mdFullMember(1), nil)
+			mt.seed(mt.t, committeeMemberRecordSFIDKey(mdMemberUID(1)), tombstoneMarker)
+		}, want: "no_record_sfid"},
+		{name: "not mapped", setup: func(mt *mdTest) {
+			mt.addMember(1, mdFullMember(1), nil)
+			mt.seed(mt.t, committeeMemberRecordSFIDKey(mdMemberUID(1)), tombstoneMarker)
+			mt.seed(mt.t, "committee_member.uid."+mdMemberUID(1), tombstoneMarker)
+		}, want: "not_mapped"},
+		{name: "forward owned by another member", setup: func(mt *mdTest) {
+			mt.addMember(1, mdFullMember(1), nil)
+			mt.seed(mt.t, "committee_member.sfid."+mdRecordSFID(1), mdCommitteeUID+":"+mdMemberUID(7))
+		}, want: "forward_not_self"},
+		{name: "forward tombstoned", setup: func(mt *mdTest) {
+			mt.addMember(1, mdFullMember(1), nil)
+			mt.seed(mt.t, "committee_member.sfid."+mdRecordSFID(1), tombstoneMarker)
+		}, want: "forward_not_self"},
+		{name: "v1 row missing", setup: func(mt *mdTest) {
+			mt.addMember(1, mdFullMember(1), nil)
+			delete(mt.v1.data, "platform-community__c."+mdRecordSFID(1))
+		}, want: "v1_missing"},
+		{name: "v1 row deleted", setup: func(mt *mdTest) {
+			mt.addMember(1, mdFullMember(1), map[string]any{"_sdc_deleted_at": "2026-01-01T00:00:00Z"})
+		}, want: "v1_deleted"},
+		{name: "v1 row on another committee", setup: func(mt *mdTest) {
+			mt.addMember(1, mdFullMember(1), map[string]any{"collaboration_name__c": "55555555-5555-4555-8555-555555555555"})
+		}, want: "v1_committee_mismatch"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mt := setupMemberDataTest(t)
+			mt.failOnWrite = true
+			tc.setup(mt)
+			res := mt.run(mt.opts(mdTarget(1)))
+			if res.failures() != 0 {
+				t.Fatalf("failures = %v", res.failed)
+			}
+			if tc.want == memberDataNoop {
+				if res.noop != 1 {
+					t.Errorf("result = %+v, want noop", res)
+				}
+				return
+			}
+			if res.skipped[tc.want] != 1 {
+				t.Errorf("skipped = %v, want %s", res.skipped, tc.want)
+			}
+		})
+	}
+}
+
+func TestBackfillMemberData_LegacyReverseMappingRecord(t *testing.T) {
+	mt := setupMemberDataTest(t)
+	mt.addMember(1, mdFullMember(1), nil)
+	// No companion; the legacy reverse mapping holds the record SFID.
+	mt.seed(t, committeeMemberRecordSFIDKey(mdMemberUID(1)), tombstoneMarker)
+	mt.seed(t, "committee_member.uid."+mdMemberUID(1), mdProjectSFID+":"+mdCommitteeSFID+":"+mdRecordSFID(1))
+	res := mt.run(mt.opts(mdTarget(1)))
+	if res.updated != 1 {
+		t.Fatalf("result = %+v, want an update through the legacy reverse mapping", res)
+	}
+}
+
+func TestBackfillMemberData_Overwrite(t *testing.T) {
+	for _, overwrite := range []bool{false, true} {
+		t.Run(fmt.Sprint("overwrite=", overwrite), func(t *testing.T) {
+			mt := setupMemberDataTest(t)
+			m := mdFullMember(1)
+			m.Voting.StartDate = strp("2019-01-01")
+			mt.addMember(1, m, nil)
+			opts := mt.opts(mdTarget(1))
+			opts.overwrite = overwrite
+			res := mt.run(opts)
+			if overwrite {
+				if res.updated != 1 || stringPtrToString(mt.members[mdMemberUID(1)].Voting.StartDate) != "2020-05-01" {
+					t.Fatalf("result = %+v, want the v2 date replaced", res)
+				}
+				return
+			}
+			if res.noop != 1 || len(mt.updates) != 0 {
+				t.Fatalf("result = %+v, updates = %d; want noop", res, len(mt.updates))
+			}
+		})
+	}
+}
+
+func TestBackfillMemberData_PendingMarker(t *testing.T) {
+	markerKey := pendingMarkerKey(markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, mdMemberUID(1))
+
+	t.Run("written before the update and kept for the echo", func(t *testing.T) {
+		mt := setupMemberDataTest(t)
+		mt.addMember(1, mdFullMember(1), nil)
+		mt.onUpdate = func(*committeeservice.UpdateCommitteeMemberPayload) {
+			if _, err := mt.store.Get(t.Context(), markerKey); err != nil {
+				t.Errorf("marker not written before the update: %v", err)
+			}
+		}
+		res := mt.run(mt.opts(mdTarget(1)))
+		if res.updated != 1 {
+			t.Fatalf("result = %+v", res)
+		}
+		if _, err := mt.store.Get(t.Context(), markerKey); err != nil {
+			t.Errorf("marker removed after a successful update: %v", err)
+		}
+	})
+
+	t.Run("deleted when the update fails", func(t *testing.T) {
+		mt := setupMemberDataTest(t)
+		mt.addMember(1, mdFullMember(1), nil)
+		mt.updateErr = &committeeservice.InternalServerError{Message: "boom"}
+		res := mt.run(mt.opts(mdTarget(1)))
+		if res.failed["update"] != 1 {
+			t.Fatalf("failed = %v, want update", res.failed)
+		}
+		if _, err := mt.store.Get(t.Context(), markerKey); err == nil {
+			t.Error("marker left after a failed update")
+		}
+	})
+
+	t.Run("no update without a marker", func(t *testing.T) {
+		mt := setupMemberDataTest(t)
+		mt.addMember(1, mdFullMember(1), nil)
+		mt.failOnWrite = true
+		mt.store.nextPutErr = fmt.Errorf("store down")
+		res := mt.run(mt.opts(mdTarget(1)))
+		if res.failed["marker_write"] != 1 {
+			t.Fatalf("failed = %v, want marker_write", res.failed)
+		}
+	})
+}
+
+func TestBackfillMemberData_ETagConflict(t *testing.T) {
+	mt := setupMemberDataTest(t)
+	mt.addMember(1, mdFullMember(1), nil)
+	// Another writer changes the member between our read and our update.
+	mt.onUpdate = func(*committeeservice.UpdateCommitteeMemberPayload) { mt.etags[mdMemberUID(1)]++ }
+	res := mt.run(mt.opts(mdTarget(1)))
+	if res.failed["etag_conflict"] != 1 || res.updated != 0 {
+		t.Fatalf("result = %+v, want etag_conflict", res)
+	}
+	if mt.members[mdMemberUID(1)].Voting.StartDate != nil {
+		t.Error("member changed despite the conflict")
+	}
+	markerKey := pendingMarkerKey(markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, mdMemberUID(1))
+	if _, err := mt.store.Get(t.Context(), markerKey); err == nil {
+		t.Error("marker left after a conflict")
+	}
+	if len(mt.updates) != 1 {
+		t.Errorf("updates = %d, want no retry", len(mt.updates))
+	}
+}
+
+func TestBackfillMemberData_VerifyMismatch(t *testing.T) {
+	mt := setupMemberDataTest(t)
+	mt.addMember(1, mdFullMember(1), nil)
+	mt.corruptAfterUpdate = true
+	res := mt.run(mt.opts(mdTarget(1)))
+	if res.failed["verify_mismatch"] != 1 {
+		t.Fatalf("failed = %v, want verify_mismatch", res.failed)
+	}
+}
+
+func TestBackfillMemberData_DryRunWritesNothing(t *testing.T) {
+	mt := setupMemberDataTest(t)
+	mt.failOnWrite = true
+	for n := 1; n <= 3; n++ {
+		mt.addMember(n, mdFullMember(n), nil)
+	}
+	putCalls, createCalls, updateCalls, deleteCalls := mt.store.putCalls, mt.store.createCalls, mt.store.updateCalls, mt.store.deleteCalls
+	v1Before := map[string]string{}
+	for k, v := range mt.v1.data {
+		v1Before[k] = string(v)
+	}
+	opts := mt.opts(mdTarget(1), mdTarget(2), mdTarget(3))
+	opts.dryRun = true
+	res := mt.run(opts)
+	if res.wouldUpdate != 3 || res.updated != 0 {
+		t.Fatalf("result = %+v, want three would_update", res)
+	}
+	if mt.store.putCalls != putCalls || mt.store.createCalls != createCalls || mt.store.updateCalls != updateCalls || mt.store.deleteCalls != deleteCalls {
+		t.Error("dry run wrote to the mapping store")
+	}
+	for k, v := range mt.v1.data {
+		if v1Before[k] != string(v) {
+			t.Errorf("dry run changed v1-objects %s", k)
+		}
+	}
+	if mt.waits != 0 {
+		t.Errorf("dry run waited on the rate limiter %d times", mt.waits)
+	}
+}
+
+func TestBackfillMemberData_Limit(t *testing.T) {
+	for _, dryRun := range []bool{false, true} {
+		t.Run(fmt.Sprint("dry_run=", dryRun), func(t *testing.T) {
+			mt := setupMemberDataTest(t)
+			// Member 1 is already filled (noop) and does not use the budget.
+			filled := mdFullMember(1)
+			filled.Voting.StartDate = strp("2020-05-01")
+			mt.addMember(1, filled, nil)
+			for n := 2; n <= 5; n++ {
+				mt.addMember(n, mdFullMember(n), nil)
+			}
+			opts := mt.opts(mdTarget(1), mdTarget(2), mdTarget(3), mdTarget(4), mdTarget(5))
+			opts.limit, opts.dryRun = 2, dryRun
+			res := mt.run(opts)
+			if res.noop != 1 || res.updated+res.wouldUpdate != 2 || res.skipped["limit"] != 2 {
+				t.Fatalf("result = %+v, want 1 noop, 2 writes, 2 skipped_limit", res)
+			}
+			wantWaits := 2
+			if dryRun {
+				wantWaits = 0
+			}
+			if mt.waits != wantWaits {
+				t.Errorf("waits = %d, want %d (one per write)", mt.waits, wantWaits)
+			}
+		})
+	}
+}
+
+func TestBackfillMemberData_CommitteeScope(t *testing.T) {
+	mt := setupMemberDataTest(t)
+	for n := 1; n <= 3; n++ {
+		mt.addMember(n, mdFullMember(n), nil)
+	}
+	opts := mt.opts(mdTarget(2))
+	opts.committees = []string{mdCommitteeUID}
+	res := mt.run(opts)
+	if mt.listCalls != 1 {
+		t.Errorf("list calls = %d, want 1", mt.listCalls)
+	}
+	if res.targets != 3 || res.duplicates != 1 || res.updated != 3 {
+		t.Fatalf("result = %+v, want 3 targets (1 duplicate) all updated", res)
+	}
+}
+
+func TestBackfillMemberData_InterruptedStops(t *testing.T) {
+	mt := setupMemberDataTest(t)
+	mt.addMember(1, mdFullMember(1), nil)
+	mt.addMember(2, mdFullMember(2), nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	opts := mt.opts(mdTarget(1), mdTarget(2))
+	opts.wait = func(context.Context) error { cancel(); return nil }
+	res, err := backfillCommitteeMemberData(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.interrupted {
+		t.Error("interrupted = false")
+	}
+	if res.updated+res.failures() != 1 {
+		t.Errorf("result = %+v, want the second member not processed", res)
+	}
+}
+
+func TestPrepareBackfillMemberData(t *testing.T) {
+	base := prepareMemberDataInput{fields: "voting_start_date", committeeMembers: mdCommitteeUID + ":" + mdMemberUID(1)}
+	tests := []struct {
+		name    string
+		mod     func(in *prepareMemberDataInput)
+		wantErr string
+		check   func(t *testing.T, o backfillMemberDataOpts)
+	}{
+		{name: "defaults", check: func(t *testing.T, o backfillMemberDataOpts) {
+			if o.limit != 0 || o.emitRate != defaultMemberDataEmitRate || o.overwrite || len(o.targets) != 1 {
+				t.Errorf("opts = %+v", o)
+			}
+		}},
+		{name: "explicit limit and rate", mod: func(in *prepareMemberDataInput) {
+			in.limit, in.limitSet, in.emitRate, in.emitRateSet = 5, true, 0.5, true
+		}, check: func(t *testing.T, o backfillMemberDataOpts) {
+			if o.limit != 5 || o.emitRate != 0.5 {
+				t.Errorf("opts = %+v", o)
+			}
+		}},
+		{name: "no scope", mod: func(in *prepareMemberDataInput) { in.committeeMembers = "" }, wantErr: "needs a scope"},
+		{name: "committee scope only", mod: func(in *prepareMemberDataInput) {
+			in.committeeMembers, in.committees = "", mdCommitteeUID+","+mdCommitteeUID
+		}, check: func(t *testing.T, o backfillMemberDataOpts) {
+			if !slices.Equal(o.committees, []string{mdCommitteeUID}) {
+				t.Errorf("committees = %v", o.committees)
+			}
+		}},
+		{name: "committee sfid rejected", mod: func(in *prepareMemberDataInput) { in.committees = "a0941000000AbCdAAA" }, wantErr: "v2 committee UID"},
+		{name: "unknown field", mod: func(in *prepareMemberDataInput) { in.fields = "organization" }, wantErr: "unknown field"},
+		{name: "bad pair", mod: func(in *prepareMemberDataInput) { in.committeeMembers = "nope" }, wantErr: "--committee-members entry 1"},
+		{name: "zero rate", mod: func(in *prepareMemberDataInput) { in.emitRate, in.emitRateSet = 0, true }, wantErr: "--emit-rate"},
+		{name: "negative limit", mod: func(in *prepareMemberDataInput) { in.limit, in.limitSet = -1, true }, wantErr: "--limit"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			in := base
+			if tc.mod != nil {
+				tc.mod(&in)
+			}
+			o, err := prepareBackfillMemberData(in)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.check != nil {
+				tc.check(t, o)
+			}
+		})
+	}
+}
+
+func TestCommitteeErrorKindNeverEchoesMessage(t *testing.T) {
+	err := wrapCommitteeServiceError("op", &committeeservice.BadRequestError{Message: "placeholder@example.invalid is invalid"})
+	got := committeeErrorKind(err)
+	if strings.Contains(got, "@") || got != "committee-service error: bad_request" {
+		t.Errorf("kind = %q", got)
+	}
+}
