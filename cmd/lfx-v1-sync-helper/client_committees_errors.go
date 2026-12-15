@@ -35,6 +35,14 @@ func isRetryableCommitteeSyncError(err error) bool {
 	return errors.As(err, &client) && (client.Temporary || client.Timeout || client.Fault)
 }
 
+// isCommitteeServiceNotFound reports whether a committee-service call answered
+// NotFound. A member GET or DELETE answers NotFound both when the member is
+// gone and when its committee is gone.
+func isCommitteeServiceNotFound(err error) bool {
+	var notFound *committeeservice.NotFoundError
+	return errors.As(err, &notFound)
+}
+
 // committeeServiceError carries the detail a generated committee-service
 // client error renders as the empty string.
 //

@@ -39,6 +39,31 @@ func TestHasOldDomainSuffix(t *testing.T) {
 	}
 }
 
+func TestStripOldDomainSuffix(t *testing.T) {
+	tests := []struct {
+		name  string
+		email string
+		want  string
+	}{
+		{"no suffix", "user@example.com", "user@example.com"},
+		{"old suffix", "user@example.com.old", "user@example.com"},
+		{"old suffix upper case", "User@Example.COM.OLD", "User@Example.COM"},
+		{"surrounding whitespace", "  user@example.com.old \t", "user@example.com"},
+		{"whitespace without suffix", " user@example.com ", "user@example.com"},
+		{"only one suffix removed", "user@example.com.old.old", "user@example.com.old"},
+		{"old without dot", "user@example.comold", "user@example.comold"},
+		{"old substring but not suffix", "user@example.com.older", "user@example.com.older"},
+		{"empty", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stripOldDomainSuffix(tt.email); got != tt.want {
+				t.Errorf("stripOldDomainSuffix(%q) = %q, want %q", tt.email, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestEmailRowIsActive(t *testing.T) {
 	tests := []struct {
 		name string

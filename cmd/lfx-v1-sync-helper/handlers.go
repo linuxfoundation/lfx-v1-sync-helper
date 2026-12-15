@@ -265,7 +265,7 @@ func handleResourceDelete(ctx context.Context, key string, v1Data map[string]any
 		}
 		return false
 	case "platform-community__c":
-		return handleCommitteeMemberDelete(ctx, key, sfid, v1Principal)
+		return handleCommitteeMemberDelete(ctx, key, sfid, v1Principal, v1Data)
 	case "salesforce-merged_user":
 		return handleMergedUserDelete(ctx, key, sfid, v1Data)
 	case "salesforce-alternate_email__c":

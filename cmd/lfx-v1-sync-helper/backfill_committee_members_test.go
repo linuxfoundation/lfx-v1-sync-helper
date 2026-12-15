@@ -60,7 +60,7 @@ func (f *fakeV2Committee) install(t *testing.T) {
 			t.Errorf("base write must copy the current base: %+v", p)
 		}
 		f.baseWrites++
-		if !(f.ignoreRestore && p.EnableVoting) {
+		if !f.ignoreRestore || !p.EnableVoting {
 			f.enableVoting = p.EnableVoting
 		}
 		return nil
@@ -73,7 +73,7 @@ func (f *fakeV2Committee) install(t *testing.T) {
 			t.Errorf("settings write must copy scalars and omit writers/auditors: %+v", p)
 		}
 		f.settingsWrites++
-		if !(f.ignoreRestore && p.BusinessEmailRequired) {
+		if !f.ignoreRestore || !p.BusinessEmailRequired {
 			f.businessEmailRequired = p.BusinessEmailRequired
 		}
 		return nil
@@ -1268,7 +1268,7 @@ func (s *takeoverOnGetStore) Get(ctx context.Context, key string) (MappingEntry,
 	entry, err := s.fakeMappingStore.Get(ctx, key)
 	if key == memberBackfillLockKey && !s.done {
 		s.done = true
-		if _, putErr := s.fakeMappingStore.Put(ctx, key, []byte(lockJSON(s.t, memberBackfillLock{Owner: "new-owner", HeartbeatAt: time.Now()}))); putErr != nil {
+		if _, putErr := s.Put(ctx, key, []byte(lockJSON(s.t, memberBackfillLock{Owner: "new-owner", HeartbeatAt: time.Now()}))); putErr != nil {
 			s.t.Fatal(putErr)
 		}
 	}
