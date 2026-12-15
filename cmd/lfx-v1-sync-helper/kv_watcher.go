@@ -102,6 +102,10 @@ func startInProgressHeartbeat(msg jetstream.Msg, key string) func() {
 	}
 }
 
+// kvConsumerMaxDeliver is the v1-objects KV consumer's MaxDeliver. A handler
+// that still asks for a retry on the last delivery drops the event.
+const kvConsumerMaxDeliver = 3
+
 // kvMessageHandler processes KV update messages from the consumer.
 func kvMessageHandler(msg jetstream.Msg) {
 	// Parse the message as a KV entry.
@@ -175,6 +179,13 @@ func kvMessageHandler(msg jetstream.Msg) {
 		if err != nil {
 			logger.With(errKey, err, "key", key).Warn("failed to get message metadata, using default delay")
 			metadata = &jetstream.MsgMetadata{NumDelivered: 1}
+		}
+
+		// The handlers cannot see the delivery count, so the drop is
+		// ERROR-logged here: a NAK on the last delivery is never redelivered.
+		if metadata.NumDelivered >= kvConsumerMaxDeliver {
+			logger.With("key", key, "operation", operation.String(), "deliveries", metadata.NumDelivered).
+				Error("v1-objects KV retries exhausted; event dropped, manual reconciliation may be required")
 		}
 
 		// Calculate exponential backoff delay based on delivery attempt.
