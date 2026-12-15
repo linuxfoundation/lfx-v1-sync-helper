@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -471,17 +472,70 @@ func dbLookupB2CAccountBySFID(ctx context.Context, sfid string) (*accountRow, er
 // alias-only candidates.
 const accountDomainCandidateLimit = 100
 
+// whitespaceTrimSet is every rune strings.TrimSpace strips (unicode.IsSpace,
+// which is the Unicode White_Space property), in code point order. It is
+// built from unicode.White_Space so SQL trimming cannot drift from Go's.
+var whitespaceTrimSet = func() string {
+	var b strings.Builder
+	for _, r := range unicode.White_Space.R16 {
+		for c := rune(r.Lo); c <= rune(r.Hi); c += rune(r.Stride) {
+			b.WriteRune(c)
+		}
+	}
+	for _, r := range unicode.White_Space.R32 {
+		for c := rune(r.Lo); c <= rune(r.Hi); c += rune(r.Stride) {
+			b.WriteRune(c)
+		}
+	}
+	return b.String()
+}()
+
+// whitespaceTrimSetSQL is whitespaceTrimSet as a Postgres escape string
+// literal (E'...') for btrim's character set. ASCII whitespace keeps its
+// short escape; Postgres escape strings have no \v escape (it is a literal
+// "v"), so the vertical tab is written \x0b. Other runes are written \uXXXX,
+// which Postgres accepts in a UTF8 database. The literal contains no "?" or
+// "'", so bun leaves it alone and it needs no quoting.
+var whitespaceTrimSetSQL = func() string {
+	var b strings.Builder
+	b.WriteString("E'")
+	for _, c := range whitespaceTrimSet {
+		switch c {
+		case ' ':
+			b.WriteByte(' ')
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\v':
+			b.WriteString(`\x0b`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if c > 0xFFFF {
+				fmt.Fprintf(&b, `\U%08X`, c)
+			} else {
+				fmt.Fprintf(&b, `\u%04X`, c)
+			}
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}()
+
 // normalizedWebsiteSQL returns a SQL expression that normalizes a website
-// column the same way normalizeDomain does in Go: trim whitespace, lowercase,
-// strip an https:// then an http:// prefix and a www. prefix, and drop any
-// path component. It must match at least every value normalizeDomain
-// matches: a row the SQL filter misses is never confirmed in Go, and the
-// caller then creates a duplicate org. The expression must not contain "?":
-// bun binds every "?" in a query fragment as a placeholder, so the regex uses
-// {0,1} instead. Postgres escape strings (E'...') have no \v escape (it is a
-// literal "v"), so the vertical tab is written \x0b.
+// column the same way normalizeDomain does in Go: trim whitespace (the same
+// set strings.TrimSpace strips, whitespaceTrimSetSQL), lowercase, strip an
+// https:// then an http:// prefix and a www. prefix, and drop any path
+// component. It must match at least every value normalizeDomain matches: a
+// row the SQL filter misses is never confirmed in Go, and the caller then
+// creates a duplicate org. The expression must not contain "?": bun binds
+// every "?" in a query fragment as a placeholder, so the regex uses {0,1}
+// instead.
 func normalizedWebsiteSQL(column string) string {
-	return fmt.Sprintf(`split_part(regexp_replace(lower(btrim(%s, E' \t\n\r\f\x0b')), '^(https://){0,1}(http://){0,1}(www\.){0,1}', ''), '/', 1)`, column)
+	return fmt.Sprintf(`split_part(regexp_replace(lower(btrim(%s, %s)), '^(https://){0,1}(http://){0,1}(www\.){0,1}', ''), '/', 1)`, column, whitespaceTrimSetSQL)
 }
 
 // domainAliasTokenPattern returns a case-insensitive Postgres regex that
@@ -531,7 +585,13 @@ func dbFindB2CAccountCandidatesByDomain(ctx context.Context, domain string, excl
 
 // v1OrgServiceTrimmedWebsiteSQL is the Organization Service's
 // trimmedWebsiteField expression applied to column: the website its create
-// compares against TrimWebsiteValue of the new org's website.
+// compares against TrimWebsiteValue of the new org's website. Unlike
+// normalizedWebsiteSQL it deliberately trims no whitespace: the service
+// compares the stored value with no whitespace trimming at all, so a stored
+// website padded with whitespace never conflicts there, and trimming it here
+// would let the conflict re-search pick a row the service did not match.
+// normalizedWebsiteSQL, the domain search run before the create, is what
+// matches padded websites.
 func v1OrgServiceTrimmedWebsiteSQL(column string) string {
 	return fmt.Sprintf(`RTRIM(REPLACE(REPLACE(REPLACE(%s, 'https://', ''), 'http://', ''), 'www.', ''), '/')`, column)
 }

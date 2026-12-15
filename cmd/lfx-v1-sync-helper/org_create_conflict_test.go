@@ -160,6 +160,9 @@ func TestTrimV1OrgServiceWebsite(t *testing.T) {
 		"http://example.com//":     "example.com",
 		"example.com/about":        "example.com/about",
 		"Example.com":              "Example.com",
+		// The service trims no whitespace from stored values, so neither
+		// does the mirror (see v1OrgServiceTrimmedWebsiteSQL).
+		"\u00a0https://example.com/": "\u00a0example.com",
 	} {
 		if got := v1OrgServiceTrimmedWebsite(in); got != want {
 			t.Errorf("v1OrgServiceTrimmedWebsite(%q) = %q, want %q", in, got, want)
