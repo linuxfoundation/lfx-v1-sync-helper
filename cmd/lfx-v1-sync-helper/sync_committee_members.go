@@ -576,6 +576,11 @@ func memberCreateOutcome(ctx context.Context, memberUID, success string) memberS
 	}
 }
 
+// errMemberProjectSFIDMissing fails a mapped member that needs a PATCH when
+// neither its reverse mapping nor its committee mapping names a v1 project:
+// the PATCH URL would be /projects//committees/....
+var errMemberProjectSFIDMissing = errors.New("member reverse mapping has no project SFID and no committee mapping supplies one")
+
 // syncMappedCommitteeMember runs the "updated" event branch's checks with the
 // current v2 member as the event data, then sends the PATCH itself. It does
 // not call syncCommitteeMemberUpdateToV1, which consumes a fresh v1→v2 marker
@@ -588,10 +593,10 @@ func syncMappedCommitteeMember(ctx context.Context, committeeUID, memberUID, rev
 	if !ok {
 		return memberSkip(skipMemberMappingInvalid)
 	}
-	// The live "updated" branch does not read the committee mapping. Use it
-	// only to check that the listed committee is the member's v1 committee,
-	// and only when it exists. An empty project SFID in the reverse mapping
-	// is not checked; the committee SFID always is.
+	// The live "updated" branch does not read the committee mapping. Use it,
+	// only when it exists, to check that the listed committee is the
+	// member's v1 committee. An empty project SFID in the reverse mapping is
+	// not checked; the committee SFID always is.
 	committeeEntry, err := mappingStore.Get(ctx, "committee.uid."+committeeUID)
 	switch {
 	case err == nil && !isTombstonedMapping(committeeEntry.Value):
@@ -599,6 +604,13 @@ func syncMappedCommitteeMember(ctx context.Context, committeeUID, memberUID, rev
 		if ok && mappedCommittee != "" &&
 			(!sfidsEqual(committeeSFID, mappedCommittee) || (projectSFID != "" && mappedProject != "" && !sfidsEqual(projectSFID, mappedProject))) {
 			return memberFail("committee_mismatch", errors.New("member reverse mapping names another v1 committee"))
+		}
+		// A reverse mapping written from a v1 record without
+		// project_name__c has an empty project SFID, and the PATCH URL
+		// needs one: take it from the committee mapping the committee SFID
+		// was just checked against.
+		if ok && mappedCommittee != "" && projectSFID == "" {
+			projectSFID = mappedProject
 		}
 	case err != nil && !errors.Is(err, ErrKeyNotFound):
 		return memberFail("committee_mapping_read", err)
@@ -654,10 +666,20 @@ func syncMappedCommitteeMember(ctx context.Context, committeeUID, memberUID, rev
 		if noop {
 			return memberSyncOutcome{Outcome: memberSyncNoop, Reason: reason}
 		}
+		if projectSFID == "" {
+			return memberFail("project_sfid_missing", errMemberProjectSFIDMissing)
+		}
 		return memberSyncOutcome{Outcome: memberSyncWouldUpdate, Reason: reason, DifferingFields: diffs}
 	}
 	if noop && !hasOrg {
 		return memberSyncOutcome{Outcome: memberSyncNoop}
+	}
+	// A field other than the org differs, so a PATCH is certain: fail a
+	// missing project before org resolution, which can create an org in v1.
+	// When only the org is left to compare, the check before the PATCH
+	// fails it once the org shows a PATCH is needed.
+	if !noop && projectSFID == "" {
+		return memberFail("project_sfid_missing", errMemberProjectSFIDMissing)
 	}
 
 	orgID, err := resolveOrgIDFromEventData(ctx, data)
@@ -678,6 +700,9 @@ func syncMappedCommitteeMember(ctx context.Context, committeeUID, memberUID, rev
 		return memberFail("pending_marker_read", err)
 	} else if pending {
 		return memberSkip(skipPendingV1ToV2Update)
+	}
+	if projectSFID == "" {
+		return memberFail("project_sfid_missing", errMemberProjectSFIDMissing)
 	}
 	// The PATCH half of syncCommitteeMemberUpdateToV1: the write is recorded
 	// first so the no-op check of the next event cannot compare against a

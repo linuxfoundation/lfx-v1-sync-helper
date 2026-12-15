@@ -358,6 +358,38 @@ func TestSyncCommitteeMembersOutcomes(t *testing.T) {
 			},
 		},
 		{
+			name: "mapped member with no project SFID that differs is patched under the committee mapping's project", want: "updated", wantMethod: http.MethodPatch,
+			setup: func(t *testing.T, h *syncMembersHarness) {
+				h.mapMember(t)
+				h.seed(t, "committee_member.uid."+syncMembersMemberUID, ":"+syncMembersCommitteeSFID+":"+syncMembersContactSFID)
+				record := syncMembersV1Record()
+				record["title"] = "Former Title"
+				h.seedV1Record(t, record)
+			},
+			check: func(t *testing.T, h *syncMembersHarness) {
+				if req := h.recordedRequests()[0]; req.Path != syncMembersMemberPath+"/"+syncMembersContactSFID {
+					t.Errorf("PATCH path = %s; want %s", req.Path, syncMembersMemberPath+"/"+syncMembersContactSFID)
+				}
+			},
+		},
+		{
+			name: "mapped member with no project SFID and no committee mapping that differs fails before any write", want: "failed", wantReason: "project_sfid_missing",
+			target: committeeMemberTarget{syncMembersOtherCommUID, syncMembersMemberUID},
+			setup: func(t *testing.T, h *syncMembersHarness) {
+				h.members[syncMembersMemberUID] = syncMembersV2Member(syncMembersMemberUID, syncMembersOtherCommUID)
+				h.mapMember(t)
+				h.seed(t, "committee_member.uid."+syncMembersMemberUID, ":"+syncMembersCommitteeSFID+":"+syncMembersContactSFID)
+				record := syncMembersV1Record()
+				record["title"] = "Former Title"
+				h.seedV1Record(t, record)
+			},
+			check: func(t *testing.T, h *syncMembersHarness) {
+				if h.hasKey(t, v1CommitteeMemberWriteKey(syncMembersMemberUID)) {
+					t.Error("a PATCH was recorded for a member with no project SFID")
+				}
+			},
+		},
+		{
 			name: "mapped member of a committee with no committee mapping", want: "noop",
 			target: committeeMemberTarget{syncMembersOtherCommUID, syncMembersMemberUID},
 			setup: func(t *testing.T, h *syncMembersHarness) {
@@ -651,6 +683,36 @@ func TestSyncCommitteeMembersDryRun(t *testing.T) {
 	}
 	if _, ok := mappingStore.(readOnlyMappingStore); ok {
 		t.Fatal("dry run left the read-only store in place")
+	}
+}
+
+// TestSyncCommitteeMembersDryRunMissingProject verifies a dry run fails a
+// mapped member that needs a PATCH when no mapping names its v1 project, as
+// the run would, and reports would_update when the committee mapping does.
+func TestSyncCommitteeMembersDryRunMissingProject(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		committeeUID string
+		wantFailed   bool
+	}{
+		{name: "committee mapping supplies the project", committeeUID: syncMembersCommitteeUID},
+		{name: "no committee mapping", committeeUID: syncMembersOtherCommUID, wantFailed: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := setupSyncMembersTest(t)
+			h.members[syncMembersMemberUID] = syncMembersV2Member(syncMembersMemberUID, tt.committeeUID)
+			h.seed(t, "committee_member.uid."+syncMembersMemberUID, ":"+syncMembersCommitteeSFID+":"+syncMembersContactSFID)
+			record := syncMembersV1Record()
+			record["title"] = "Former Title"
+			h.seedV1Record(t, record)
+			result := syncMembersRun(t, true, committeeMemberTarget{tt.committeeUID, syncMembersMemberUID})
+			if tt.wantFailed && (result.Failed != 1 || result.WouldUpdate != 0) || !tt.wantFailed && (result.WouldUpdate != 1 || result.Failed != 0) {
+				t.Fatalf("result = %+v", result)
+			}
+			if len(h.recordedRequests()) != 0 {
+				t.Fatalf("dry run reached v1: %+v", h.recordedRequests())
+			}
+		})
 	}
 }
 
