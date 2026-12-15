@@ -165,7 +165,9 @@ spec:
   deliverPolicy: {{ $ic.deliverPolicy }}
   ackPolicy: {{ $ic.ackPolicy }}
   ackWait: {{ $ic.ackWait }}
-  maxDeliver: {{ $ic.maxDeliver }}
+  {{- with $ic.maxDeliver }}
+  maxDeliver: {{ . }}
+  {{- end }}
   maxAckPending: {{ $ic.maxAckPending }}
   description: "lfx-v1-sync-helper v1 email write-back ({{ .filterSubject }})"
 {{- end }}

@@ -40,8 +40,30 @@ const (
 )
 
 // identityRetryDelays are the NakWithDelay delays for the first, second and
-// later failed deliveries of an event.
+// later failed deliveries of an event that cannot be applied yet or failed for
+// an unclassified reason. Such an event is terminated after
+// identityRetryLaterMaxDeliveries deliveries.
 var identityRetryDelays = []time.Duration{2 * time.Second, 10 * time.Second, 30 * time.Second}
+
+// identityUnavailableRetryDelays are the NakWithDelay delays while a
+// dependency (the v1 user-service, the API gateway, the auth service or the v1
+// database) is unavailable. These retries have no limit: the consumer is
+// ordered (MaxAckPending 1), so it waits at the head of the stream until the
+// dependency recovers instead of terminating every queued event in turn.
+var identityUnavailableRetryDelays = []time.Duration{
+	2 * time.Second, 10 * time.Second, 30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute,
+}
+
+const (
+	// identityRetryLaterMaxDeliveries bounds the deliveries of an event that
+	// is not failing because a dependency is unavailable (for example
+	// errIdentityRetryLater or a v1 400). Its last delivery is terminated.
+	identityRetryLaterMaxDeliveries = 5
+	// identityUnavailableAlertDeliveries is the delivery count from which an
+	// unavailable dependency is logged at ERROR ("identity sync blocked"), so
+	// a log monitor can alert on a stalled stream.
+	identityUnavailableAlertDeliveries = 5
+)
 
 var (
 	// errIdentityRetryLater asks for a delayed redelivery because the event
@@ -53,7 +75,18 @@ var (
 	// errIdentityMalformed marks an event whose envelope or data does not
 	// follow the contract. The message is ACKed with an ERROR log.
 	errIdentityMalformed = errors.New("malformed identity event")
+	// errIdentityUnavailable marks a failure caused by an unavailable
+	// dependency (a transport error, a v1 401/408/429/5xx, an auth service
+	// "unavailable" reply or request failure, or a v1 database error). The
+	// event is retried without a limit.
+	errIdentityUnavailable = errors.New("identity sync dependency unavailable")
 )
+
+// isIdentityUnavailable reports whether a processing error means a dependency
+// is unavailable, including a handler or lock wait that ran out of time.
+func isIdentityUnavailable(err error) bool {
+	return errors.Is(err, errIdentityUnavailable) || errors.Is(err, context.DeadlineExceeded)
+}
 
 // identityEventUser is the envelope's user: the account the event is about.
 type identityEventUser struct {
@@ -115,25 +148,38 @@ func identityMsgID(msg jetstream.Msg) string {
 	return headers.Get("Nats-Msg-Id")
 }
 
-// identityRetryDelay picks the NAK delay from the delivery count.
-func identityRetryDelay(numDelivered uint64) time.Duration {
+// identityRetryDelay picks the NAK delay from the delivery count, using the
+// longer, capped schedule while a dependency is unavailable.
+func identityRetryDelay(numDelivered uint64, unavailable bool) time.Duration {
+	delays := identityRetryDelays
+	if unavailable {
+		delays = identityUnavailableRetryDelays
+	}
 	if numDelivered == 0 {
-		return identityRetryDelays[0]
+		return delays[0]
 	}
-	if idx := numDelivered - 1; idx < uint64(len(identityRetryDelays)) {
-		return identityRetryDelays[idx]
+	if idx := numDelivered - 1; idx < uint64(len(delays)) {
+		return delays[idx]
 	}
-	return identityRetryDelays[len(identityRetryDelays)-1]
+	return delays[len(delays)-1]
 }
 
 // newIdentityEventsIngestHandler returns the JetStream handler for identity
 // events. procs maps a subject to its processor; maxDeliver is the bound
-// consumer's MaxDeliver (0 or less means unlimited). Outcomes:
+// consumer's MaxDeliver (0 or less means unlimited; the chart leaves it
+// unlimited). Outcomes:
 //   - success, stale or no v1 user: ACK;
 //   - malformed envelope or data: ERROR log and ACK (permanent);
 //   - errIdentityPermanent: ERROR log and TermWithReason;
+//   - an unavailable dependency (isIdentityUnavailable): NakWithDelay (2s,
+//     10s, 30s, 1m, 2m, then 5m) with no handler limit, logged at ERROR from
+//     delivery identityUnavailableAlertDeliveries on;
 //   - errIdentityRetryLater or any other error: NakWithDelay (2s, 10s, then
-//     30s); on the last allowed delivery, ERROR log and TermWithReason.
+//     30s); on delivery identityRetryLaterMaxDeliveries, ERROR log and
+//     TermWithReason.
+//
+// A consumer MaxDeliver above zero still terminates any error class on its
+// last delivery, because the server would not redeliver it again.
 //
 // The event stays in the stream (7-day retention) after a termination, for
 // inspection. Every outcome is logged with the subject, the Nats-Msg-Id and
@@ -199,15 +245,21 @@ func newIdentityEventsIngestHandler(procs map[string]identityEventProcessor, max
 			if metadata, mdErr := msg.Metadata(); mdErr == nil && metadata != nil {
 				delivered = metadata.NumDelivered
 			}
-			if maxDeliver > 0 && delivered >= uint64(maxDeliver) {
+			unavailable := isIdentityUnavailable(procErr)
+			if (maxDeliver > 0 && delivered >= uint64(maxDeliver)) ||
+				(!unavailable && delivered >= identityRetryLaterMaxDeliveries) {
 				eventLog.With(errKey, procErr, "deliveries", delivered).
 					ErrorContext(ctx, "identity event retries exhausted; terminating message")
 				termIdentityMsg(ctx, msg, eventLog, "retries exhausted")
 				return
 			}
-			delay := identityRetryDelay(delivered)
-			eventLog.With(errKey, procErr, "deliveries", delivered, "retry_in", delay.String()).
-				WarnContext(ctx, "identity event not applied, NAKing for retry")
+			delay := identityRetryDelay(delivered, unavailable)
+			retryLog := eventLog.With(errKey, procErr, "deliveries", delivered, "retry_in", delay.String())
+			if unavailable && delivered >= identityUnavailableAlertDeliveries {
+				retryLog.ErrorContext(ctx, "identity sync blocked: dependency unavailable, retrying without limit")
+			} else {
+				retryLog.WarnContext(ctx, "identity event not applied, NAKing for retry")
+			}
 			if nakErr := msg.NakWithDelay(delay); nakErr != nil {
 				eventLog.With(errKey, nakErr).ErrorContext(ctx, "failed to NAK identity event")
 			}

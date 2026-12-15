@@ -134,19 +134,21 @@ func TestV1UserEmailsStatusMapping(t *testing.T) {
 		},
 	}
 	tests := []struct {
-		status        int
-		wantPermanent bool
-		wantNotFound  bool
+		status          int
+		wantPermanent   bool
+		wantNotFound    bool
+		wantUnavailable bool
 	}{
-		{http.StatusForbidden, true, false},
-		{http.StatusBadRequest, false, false},
-		{http.StatusConflict, true, false},
-		{http.StatusUnprocessableEntity, true, false},
-		{http.StatusNotFound, false, true},
-		{http.StatusServiceUnavailable, false, false},
-		{http.StatusInternalServerError, false, false},
-		{http.StatusTooManyRequests, false, false},
-		{http.StatusUnauthorized, false, false},
+		{http.StatusForbidden, true, false, false},
+		{http.StatusBadRequest, false, false, false},
+		{http.StatusConflict, true, false, false},
+		{http.StatusUnprocessableEntity, true, false, false},
+		{http.StatusNotFound, false, true, false},
+		{http.StatusServiceUnavailable, false, false, true},
+		{http.StatusInternalServerError, false, false, true},
+		{http.StatusTooManyRequests, false, false, true},
+		{http.StatusUnauthorized, false, false, true},
+		{http.StatusRequestTimeout, false, false, true},
 	}
 	for name, call := range calls {
 		for _, tt := range tests {
@@ -162,11 +164,27 @@ func TestV1UserEmailsStatusMapping(t *testing.T) {
 				if errors.Is(err, errV1UserServiceNotFound) != tt.wantNotFound {
 					t.Fatalf("not found = %v, want %v (%v)", errors.Is(err, errV1UserServiceNotFound), tt.wantNotFound, err)
 				}
+				if errors.Is(err, errIdentityUnavailable) != tt.wantUnavailable {
+					t.Fatalf("unavailable = %v, want %v (%v)", errors.Is(err, errIdentityUnavailable), tt.wantUnavailable, err)
+				}
 				if strings.Contains(err.Error(), "@") {
 					t.Fatal("errors must not carry the response body")
 				}
 			})
 		}
+	}
+}
+
+func TestV1UserEmailsTransportFailureIsUnavailable(t *testing.T) {
+	newIdentityV1Server(t, func(identityV1Request) (int, string) { return http.StatusOK, "{}" })
+	gateway, err := url.Parse("http://127.0.0.1:1/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.LFXAPIGateway = gateway
+	_, err = fetchV1UserEmails(context.Background(), identityTestUserSFID)
+	if !errors.Is(err, errIdentityUnavailable) || errors.Is(err, errIdentityPermanent) {
+		t.Fatalf("err = %v, want an unavailable error", err)
 	}
 }
 

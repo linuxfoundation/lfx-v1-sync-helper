@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -99,6 +100,65 @@ func TestIdentityEventHandlerTermsWhenRetriesExhausted(t *testing.T) {
 	}
 	if msg.termReason != "retries exhausted" {
 		t.Fatalf("term reason = %q", msg.termReason)
+	}
+}
+
+func TestIdentityEventHandlerRetriesUnavailableWithoutLimit(t *testing.T) {
+	unavailable := fmt.Errorf("%w: user-service returned status 503", errIdentityUnavailable)
+	tests := []struct {
+		name       string
+		err        error
+		deliveries uint64
+		want       time.Duration
+	}{
+		{"unavailable, third delivery", unavailable, 3, 30 * time.Second},
+		{"unavailable, fourth delivery", unavailable, 4, time.Minute},
+		{"unavailable, past the retry-later limit", unavailable, 5, 2 * time.Minute},
+		{"unavailable, capped", unavailable, 50, 5 * time.Minute},
+		{"handler deadline", fmt.Errorf("read v1 emails: %w", context.DeadlineExceeded), 9, 5 * time.Minute},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// maxDeliver 0: the chart leaves the consumer unlimited.
+			handler := newIdentityEventsIngestHandler(identityProcs(func(context.Context, identityEvent) error { return tt.err }), 0)
+			msg := newIdentityTestMsg(identitySubjectEmailAdded, testIdentityEnvelope, tt.deliveries)
+			handler(msg)
+			if !msg.nacked || msg.acked || msg.termed {
+				t.Fatalf("want NAK only, got acked=%v nacked=%v termed=%v", msg.acked, msg.nacked, msg.termed)
+			}
+			if msg.nakDelay != tt.want {
+				t.Fatalf("nak delay = %v, want %v", msg.nakDelay, tt.want)
+			}
+		})
+	}
+}
+
+func TestIdentityEventHandlerBoundsNonUnavailableRetries(t *testing.T) {
+	for name, err := range map[string]error{
+		"retry later":  errIdentityRetryLater,
+		"v1 400":       errors.New("get v1 user: user-service returned status 400"),
+		"unclassified": errors.New("decode v1 user: unexpected end of JSON input"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			handler := newIdentityEventsIngestHandler(identityProcs(func(context.Context, identityEvent) error { return err }), 0)
+			msg := newIdentityTestMsg(identitySubjectEmailAdded, testIdentityEnvelope, identityRetryLaterMaxDeliveries)
+			handler(msg)
+			if !msg.termed || msg.acked || msg.nacked || msg.termReason != "retries exhausted" {
+				t.Fatalf("want Term on delivery %d, got acked=%v nacked=%v termed=%v reason=%q",
+					identityRetryLaterMaxDeliveries, msg.acked, msg.nacked, msg.termed, msg.termReason)
+			}
+		})
+	}
+}
+
+func TestIdentityEventHandlerConsumerMaxDeliverStillTerminatesUnavailable(t *testing.T) {
+	handler := newIdentityEventsIngestHandler(identityProcs(func(context.Context, identityEvent) error {
+		return fmt.Errorf("%w: send user-service request", errIdentityUnavailable)
+	}), 3)
+	msg := newIdentityTestMsg(identitySubjectEmailAdded, testIdentityEnvelope, 3)
+	handler(msg)
+	if !msg.termed || msg.nacked {
+		t.Fatalf("want Term at the consumer MaxDeliver, got nacked=%v termed=%v", msg.nacked, msg.termed)
 	}
 }
 
