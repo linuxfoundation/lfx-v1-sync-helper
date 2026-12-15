@@ -870,7 +870,7 @@ func main() {
 		DeliverPolicy: jetstream.DeliverLastPerSubjectPolicy,
 		AckPolicy:     jetstream.AckExplicitPolicy,
 		FilterSubject: "$KV.v1-objects.>",
-		MaxDeliver:    3,
+		MaxDeliver:    kvConsumerMaxDeliver,
 		AckWait:       30 * time.Second,
 		MaxAckPending: 1000,
 		Description:   "durable/shared KV bucket watcher for v1-sync-helper pods",
