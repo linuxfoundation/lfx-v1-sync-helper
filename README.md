@@ -237,6 +237,27 @@ Locally (with NATS port-forwarded):
 lfx-v1-sync-helper --backfill-committee-member-mappings [--dry-run]
 ```
 
+**Mapped committee member data backfill (`--backfill-committee-member-data`):**
+
+Copies selected v1 field values (`--fields`, currently only `voting_start_date`) onto committee members that are already mapped in v2. A v1→v2 mapper fix only reaches a member when its v1 row changes, so members whose rows were last edited before #256 still have no v2 voting start date. By default only an empty v2 value is filled. `--overwrite` also replaces a v2 value that differs from v1, so use it only after reviewing those members. A v1 value that is empty never clears v2. Each write sends the member's current v2 record with only the selected fields changed, conditional on its ETag, made by the helper's own service client (not the v1 row's last editor). committee-service audits every write: expect one audit event, a new ETag and `updated_at`, and a member-updated event per updated member. See `AGENTS.md` for the guards and log fields.
+
+```sh
+lfx-v1-sync-helper --backfill-committee-member-data --fields voting_start_date \
+  --committee-members-file targets.jsonl [--overwrite] [--limit N] [--emit-rate 1] [--dry-run]
+lfx-v1-sync-helper --backfill-committee-member-data --fields voting_start_date --committee <v2 committee uid> --dry-run
+```
+
+Rollout runbook for `voting_start_date` (each step is the operator's call; the input is the research `targets.jsonl`, which has no emails; never load `members.jsonl` or any file with emails into a ConfigMap):
+
+1. **Dry run** of every `category == "target"` row. Check that `would_update` is close to the target count and review each `skipped_*` reason.
+2. **Pilot: 1 member.** Run live with a single pair. Check the member in v2 (voting start date set, nothing else changed), the committee-service audit event (actor is the helper client), and that the helper logged no v1 PATCH for the member.
+3. **One small committee** (5 members or fewer), using `--committee <uid>` or its pairs.
+4. **Batches.** Do the non-UEPF committees first, then the UEPF committees one at a time, smallest first. Between batches, watch the helper's "failed to sync" logs, committee-service 4xx/5xx, and audit outbox dispatch lag.
+5. **The 18 `hold_conflicting_fields` members last,** one at a time, after confirming echo suppression on the earlier batches. Leave out the `skip_no_v2_voting_status` (4) and `already_filled` (1) rows; the one future-dated (2027) value needs confirmation first.
+6. **Recheck** with `compare_committee_members` (`run --recheck latest`, then `diff`). The `voting-start-not-backfilled` known gap should be gone for the updated members.
+
+A member that fails (`failed_*`, for example an `etag_conflict` from a concurrent edit) is left unchanged and can be re-run: the command is idempotent, and members that already have the value are reported as `noop`.
+
 **Unmapped-project backfill (`--backfill-projects`):**
 
 Re-emits v1 projects that have no v2 mapping (LFXV2-3220 removed the project allowlist, so projects created before 17 Aug 2026 and never modified since were never synced) by re-PUTting the existing `v1-objects` value and letting the running deployment's KV consumer create them. Because that consumer unconditionally ACKs project messages and hard-errors when a parent's mapping is missing, this backfill re-emits parent-before-child, level by level, rather than in one flat pass. Requires only NATS (`NATS_URL`, `AUTH0_CLIENT_ID`) — it makes no v2 API calls itself.
