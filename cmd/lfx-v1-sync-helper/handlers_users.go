@@ -392,29 +392,29 @@ func handleAlternateEmailDelete(ctx context.Context, key, emailSfid string, v1Da
 	auth0User, err := fetchAuth0User(syncCtx, auth0UserID)
 	if err != nil {
 		if isRetryableAuth0Error(err) {
-			logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", linkedAddr).
+			logger.With(errKey, safeWithdrawalError{err}, "key", key, "auth0_user_id", auth0UserID, "email_sfid", emailSfid).
 				WarnContext(syncCtx, "retryable Auth0 error fetching user for unlink, NACKing for redelivery")
 			return true
 		}
 		var mgmtErr management.Error
 		if errors.As(err, &mgmtErr) && mgmtErr.Status() == http.StatusNotFound {
 			// No Auth0 account means no linked identity to remove.
-			logger.With("key", key, "auth0_user_id", auth0UserID, "email", linkedAddr).
+			logger.With("key", key, "auth0_user_id", auth0UserID, "email_sfid", emailSfid).
 				InfoContext(syncCtx, "Auth0 user not found, no email identity to unlink")
 			return false
 		}
-		logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", linkedAddr).
+		logger.With(errKey, safeWithdrawalError{err}, "key", key, "auth0_user_id", auth0UserID, "email_sfid", emailSfid).
 			ErrorContext(syncCtx, "failed to fetch Auth0 user for email unlink, requesting retry")
 		return true
 	}
 
 	if err := unlinkEmailIdentityFn(syncCtx, auth0User, linkedAddr); err != nil {
 		if isRetryableAuth0Error(err) {
-			logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", linkedAddr).
+			logger.With(errKey, safeWithdrawalError{err}, "key", key, "auth0_user_id", auth0UserID, "email_sfid", emailSfid).
 				WarnContext(syncCtx, "retryable Auth0 error during unlink, NACKing for redelivery")
 			return true
 		}
-		logger.With(errKey, err, "key", key, "auth0_user_id", auth0UserID, "email", linkedAddr).
+		logger.With(errKey, safeWithdrawalError{err}, "key", key, "auth0_user_id", auth0UserID, "email_sfid", emailSfid).
 			ErrorContext(syncCtx, "failed to unlink email identity from Auth0, requesting retry")
 		return true
 	}

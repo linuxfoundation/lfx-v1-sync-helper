@@ -562,6 +562,20 @@ func linkedEmailIdentityUserID(primaryUser *management.User, email string) strin
 	return ""
 }
 
+// safeWithdrawalError preserves retry classification without exposing Auth0
+// response bodies (which can contain personal data) in withdrawal logs.
+type safeWithdrawalError struct{ cause error }
+
+func (e safeWithdrawalError) Error() string {
+	var mgmtErr management.Error
+	if errors.As(e.cause, &mgmtErr) {
+		return fmt.Sprintf("Auth0 withdrawal request failed (status %d)", mgmtErr.Status())
+	}
+	return "Auth0 withdrawal request failed"
+}
+
+func (e safeWithdrawalError) Unwrap() error { return e.cause }
+
 // unlinkEmailIdentity removes a linked email identity from the primary Auth0 account.
 // It is idempotent: if the email is not linked, it returns nil. The caller must
 // pass the pre-fetched primary Auth0 user to avoid a redundant Management API read.
@@ -573,7 +587,7 @@ func unlinkEmailIdentity(ctx context.Context, primaryUser *management.User, emai
 		// Expected for a redelivered withdrawal whose unlink already
 		// succeeded, and for an address that was never linked (unverified,
 		// or withdrawn before it was synced). Idempotent — return nil.
-		logger.With("auth0_user_id", primaryAuth0ID, "email", email).
+		logger.With("auth0_user_id", primaryAuth0ID).
 			InfoContext(ctx, "email not linked to user, nothing to unlink")
 		return nil
 	}
@@ -586,10 +600,10 @@ func unlinkEmailIdentity(ctx context.Context, primaryUser *management.User, emai
 		if errors.As(err, &mgmtErr) && mgmtErr.Status() == http.StatusNotFound {
 			return nil
 		}
-		return fmt.Errorf("failed to unlink email %s from user %s: %w", email, primaryAuth0ID, err)
+		return safeWithdrawalError{err}
 	}
 
-	logger.With("auth0_user_id", primaryAuth0ID, "email", email).
+	logger.With("auth0_user_id", primaryAuth0ID, "email_identity_id", secondaryUserID).
 		InfoContext(ctx, "unlinked email identity from Auth0 user")
 	return nil
 }

@@ -113,6 +113,11 @@ func collectWithdrawnEmailAddresses(ctx context.Context, userSfid string) (map[s
 		return nil, fmt.Errorf("fetching all alternate emails for %s: %w", userSfid, err)
 	}
 
+	// Normalize before either classification pass, including padded .OLD rows.
+	for i := range rows {
+		rows[i].EmailAddress.String = strings.TrimSpace(rows[i].EmailAddress.String)
+	}
+
 	active := make(map[string]bool)
 	for i := range rows {
 		row := &rows[i]
@@ -176,19 +181,26 @@ func reconcileAlternateEmailIdentities(ctx context.Context, auth0User *managemen
 	slices.Sort(keys)
 	for _, k := range keys {
 		email := withdrawn[k]
-		if linkedEmailIdentityUserID(auth0User, email) == "" {
+		identityID := linkedEmailIdentityUserID(auth0User, email)
+		if identityID == "" {
 			continue
 		}
 		if dryRun {
-			logger.With("auth0_user_id", auth0UserID, "email", email).
+			logger.With("auth0_user_id", auth0UserID, "email_identity_id", identityID).
 				Info("[dry-run] would unlink withdrawn alternate email")
 			continue
 		}
 		if err := unlinkEmailIdentityFn(ctx, auth0User, email); err != nil {
-			logger.With("error", err, "auth0_user_id", auth0UserID, "email", email).
+			logger.With("error", safeWithdrawalError{err}, "auth0_user_id", auth0UserID, "email_identity_id", identityID).
 				Warn("failed to unlink withdrawn email, skipping")
-			errs = append(errs, fmt.Errorf("unlinking email %s: %w", email, err))
+			errs = append(errs, fmt.Errorf("unlinking email identity %s: %w", identityID, safeWithdrawalError{err}))
+			continue
 		}
+		// The next database read can see this address reactivated. Do not let
+		// the link phase mistake the removed identity for an existing link.
+		auth0User.Identities = slices.DeleteFunc(auth0User.Identities, func(identity *management.UserIdentity) bool {
+			return identity.GetProvider() == "email" && identity.GetConnection() == "email" && identity.GetUserID() == identityID
+		})
 	}
 
 	// Link alternate emails, collected live from the v1 platform database.

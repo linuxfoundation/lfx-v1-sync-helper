@@ -184,6 +184,21 @@ func TestCollectWithdrawnEmailAddresses(t *testing.T) {
 			want: map[string]string{"renamed@example.com": "Renamed@Example.com"},
 		},
 		{
+			name: "padded .OLD rename is withdrawn",
+			rows: []alternateEmailRow{
+				{SFID: "ae-padded", IsActive: nullBool(true), EmailAddress: nullString(" Alt@Example.com.OLD ")},
+			},
+			want: map[string]string{"alt@example.com": "Alt@Example.com"},
+		},
+		{
+			name: "padded withdrawal protected by padded active row",
+			rows: []alternateEmailRow{
+				{SFID: "ae-old", IsActive: nullBool(true), EmailAddress: nullString(" Alt@Example.com.OLD ")},
+				{SFID: "ae-active", IsActive: nullBool(true), EmailAddress: nullString(" alt@example.com ")},
+			},
+			want: map[string]string{},
+		},
+		{
 			name: "soft-deleted active row is withdrawn",
 			rows: []alternateEmailRow{
 				{SFID: "ae-3", IsActive: nullBool(true), IsVerified: nullBool(true), IsDeleted: nullBool(true), EmailAddress: nullString("deleted@example.com")},
@@ -349,7 +364,7 @@ func TestReconcileAlternateEmailIdentities(t *testing.T) {
 			unlinkErr:   errors.New("auth0 down"),
 			wantUnlinks: []string{"old@example.com", "withdrawn@example.com"},
 			wantLinks:   []string{"cand@example.com"},
-			wantErr:     "unlinking email old@example.com",
+			wantErr:     "unlinking email identity o1",
 		},
 		{
 			name:      "withdrawn read error is returned and linking continues",

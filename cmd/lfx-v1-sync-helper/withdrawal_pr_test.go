@@ -1,0 +1,147 @@
+// Copyright The Linux Foundation and each contributor to LFX.
+// SPDX-License-Identifier: MIT
+
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/auth0/go-auth0"
+	"github.com/auth0/go-auth0/management"
+)
+
+func TestWithdrawalReactivatedAddressSnapshot(t *testing.T) {
+	for _, outcome := range []string{"success", "failure", "dry-run"} {
+		t.Run(outcome, func(t *testing.T) {
+			origAll, origLive := getAllAlternateEmailsForUserFn, getAlternateEmailsForUserFn
+			origUnlink, origLink := unlinkEmailIdentityFn, linkEmailIdentityFn
+			t.Cleanup(func() {
+				getAllAlternateEmailsForUserFn, getAlternateEmailsForUserFn = origAll, origLive
+				unlinkEmailIdentityFn, linkEmailIdentityFn = origUnlink, origLink
+			})
+			const email = "reactivated@example.com"
+			user := &management.User{ID: auth0.String("auth0|alice"), Identities: []*management.UserIdentity{
+				ptr(newEmailIdentity("removed", email)), ptr(newEmailIdentity("kept", "other@example.com")),
+			}}
+			getAllAlternateEmailsForUserFn = func(context.Context, string) ([]alternateEmailRow, error) {
+				return []alternateEmailRow{{IsActive: nullBool(false), EmailAddress: nullString(email)}}, nil
+			}
+			getAlternateEmailsForUserFn = func(context.Context, string) ([]alternateEmailRow, error) {
+				return []alternateEmailRow{
+					{IsActive: nullBool(true), IsPrimary: nullBool(true), EmailAddress: nullString("primary@example.com")},
+					{IsActive: nullBool(true), IsVerified: nullBool(true), EmailAddress: nullString(email)},
+				}, nil
+			}
+			unlinkEmailIdentityFn = func(context.Context, *management.User, string) error {
+				if outcome == "failure" {
+					return errors.New("unavailable")
+				}
+				return nil
+			}
+			linked := false
+			linkEmailIdentityFn = func(_ context.Context, snapshot *management.User, address string) (bool, error) {
+				// Model linkEmailIdentity's existing-identity short circuit.
+				if linkedEmailIdentityUserID(snapshot, address) == "" {
+					linked = true
+				}
+				return true, nil
+			}
+			err := reconcileAlternateEmailIdentities(t.Context(), user, "user-sfid", outcome == "dry-run")
+			if (err != nil) != (outcome == "failure") {
+				t.Fatalf("unexpected outcome: %v", err)
+			}
+			if linked != (outcome == "success") {
+				t.Fatalf("relinked = %v", linked)
+			}
+			if (linkedEmailIdentityUserID(user, email) == "") != (outcome == "success") {
+				t.Fatal("wrong snapshot state")
+			}
+			if linkedEmailIdentityUserID(user, "other@example.com") != "kept" {
+				t.Fatal("unrelated identity removed")
+			}
+		})
+	}
+}
+
+func TestWithdrawalLogsExcludeAddresses(t *testing.T) {
+	const email = "private@example.com"
+	for _, outcome := range []string{"success", "failure", "dry-run"} {
+		t.Run(outcome, func(t *testing.T) {
+			var logs strings.Builder
+			origLogger, origAll, origLive, origUsers := logger, getAllAlternateEmailsForUserFn, getAlternateEmailsForUserFn, auth0Users
+			origUnlink := unlinkEmailIdentityFn
+			t.Cleanup(func() {
+				logger, getAllAlternateEmailsForUserFn, getAlternateEmailsForUserFn, auth0Users = origLogger, origAll, origLive, origUsers
+				unlinkEmailIdentityFn = origUnlink
+			})
+			logger = slog.New(slog.NewJSONHandler(&logs, nil))
+			fake := &fakeAuth0Users{}
+			if outcome == "failure" {
+				fake.unlinkErr = &mgmtError{status: 429, message: "cannot unlink " + email}
+			}
+			auth0Users = fake
+			unlinkEmailIdentityFn = unlinkEmailIdentity
+			getAllAlternateEmailsForUserFn = func(context.Context, string) ([]alternateEmailRow, error) {
+				return []alternateEmailRow{{IsActive: nullBool(false), EmailAddress: nullString(email)}}, nil
+			}
+			getAlternateEmailsForUserFn = func(context.Context, string) ([]alternateEmailRow, error) { return nil, nil }
+			user := &management.User{ID: auth0.String("auth0|alice"), Identities: []*management.UserIdentity{ptr(newEmailIdentity("opaque-id", email))}}
+			err := reconcileAlternateEmailIdentities(t.Context(), user, "user-sfid", outcome == "dry-run")
+			if outcome == "failure" {
+				if err == nil || !isRetryableAuth0Error(err) {
+					t.Fatalf("retry classification lost: %v", err)
+				}
+				if strings.Contains(err.Error(), email) {
+					t.Fatal("address in returned error")
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(logs.String(), email) {
+				t.Fatal("address in withdrawal log")
+			}
+			if !strings.Contains(logs.String(), "opaque-id") {
+				t.Fatal("missing opaque correlation ID")
+			}
+		})
+	}
+}
+
+func TestWithdrawalHandlerLogsExcludeAddresses(t *testing.T) {
+	for _, operation := range []string{"fetch", "unlink"} {
+		t.Run(operation, func(t *testing.T) {
+			withdrawalTestDeps(t)
+			var logs strings.Builder
+			logger = slog.New(slog.NewJSONHandler(&logs, nil))
+			const email = "private@example.com"
+			lookupMergedUserFn = func(context.Context, string) (*V1User, error) { return &V1User{Username: "alice"}, nil }
+			getAlternateEmailsForUserFn = func(context.Context, string) ([]alternateEmailRow, error) { return nil, nil }
+			fake := &fakeAuth0Users{users: map[string]*management.User{
+				mapUsernameToAuthSub("alice"): {ID: auth0.String(mapUsernameToAuthSub("alice"))},
+			}}
+			failure := &mgmtError{status: http.StatusTooManyRequests, message: email}
+			if operation == "fetch" {
+				fake.readErr = failure
+			} else {
+				unlinkEmailIdentityFn = func(context.Context, *management.User, string) error { return failure }
+			}
+			auth0Users = fake
+			if !handleAlternateEmailDelete(t.Context(), "salesforce-alternate_email__c.row-id", "row-id", map[string]interface{}{
+				"sfid": "row-id", "leadorcontactid": "user-id", "alternate_email_address__c": email,
+			}) {
+				t.Fatal("expected retry")
+			}
+			if strings.Contains(logs.String(), email) {
+				t.Fatal("address in handler log")
+			}
+			if !strings.Contains(logs.String(), "row-id") {
+				t.Fatal("missing row correlation ID")
+			}
+		})
+	}
+}
