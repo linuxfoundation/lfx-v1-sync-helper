@@ -235,6 +235,18 @@ func (h *syncMembersHarness) mapMember(t *testing.T) {
 	h.seed(t, committeeMemberRecordSFIDKey(syncMembersMemberUID), syncMembersRecordSFID)
 }
 
+// seedRecordedCreate records a resolved member create attempt, as
+// syncCommitteeMemberCreateToV1 leaves it after the v1 POST.
+func (h *syncMembersHarness) seedRecordedCreate(t *testing.T) {
+	t.Helper()
+	raw, err := json.Marshal(memberCreateResult{Version: 1, ProjectSFID: syncMembersProjectSFID, CommitteeSFID: syncMembersCommitteeSFID, CommitteeUID: syncMembersCommitteeUID,
+		MemberID: syncMembersContactSFID, RecordID: syncMembersRecordSFID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.seed(t, memberCreateResultKey(syncMembersMemberUID), string(raw))
+}
+
 func (h *syncMembersHarness) seedV1Record(t *testing.T, record map[string]any) {
 	t.Helper()
 	raw, err := json.Marshal(record)
@@ -408,6 +420,42 @@ func TestSyncCommitteeMembersOutcomes(t *testing.T) {
 					}
 				}
 				h.assertMapping(t, "committee_member.uid."+syncMembersMemberUID, syncMembersProjectSFID+":"+syncMembersCommitteeSFID+":"+syncMembersContactSFID)
+			},
+		},
+		{
+			name: "recorded create missing its companion resumes without a POST", want: "replayed",
+			setup: func(t *testing.T, h *syncMembersHarness) {
+				h.seedRecordedCreate(t)
+				h.seed(t, "committee_member.sfid."+syncMembersRecordSFID, syncMembersCommitteeUID+":"+syncMembersMemberUID)
+				h.seed(t, "committee_member.uid."+syncMembersMemberUID, syncMembersProjectSFID+":"+syncMembersCommitteeSFID+":"+syncMembersContactSFID)
+			},
+			check: func(t *testing.T, h *syncMembersHarness) {
+				for _, req := range h.recordedRequests() {
+					if req.Method == http.MethodPost {
+						t.Errorf("resume POSTed: %+v", req)
+					}
+				}
+				h.assertMapping(t, committeeMemberRecordSFIDKey(syncMembersMemberUID), syncMembersRecordSFID)
+			},
+		},
+		{
+			name: "recorded create with its companion takes the update path", want: "noop",
+			setup: func(t *testing.T, h *syncMembersHarness) {
+				h.seedRecordedCreate(t)
+				h.mapMember(t)
+				h.seedV1Record(t, syncMembersV1Record())
+			},
+		},
+		{
+			name: "reverse mapping that differs from the recorded create takes the update path", want: "updated", wantMethod: http.MethodPatch,
+			setup: func(t *testing.T, h *syncMembersHarness) {
+				h.seedRecordedCreate(t)
+				h.seed(t, "committee_member.uid."+syncMembersMemberUID, syncMembersProjectSFID+":"+syncMembersCommitteeSFID+":003000000000009AAA")
+			},
+			check: func(t *testing.T, h *syncMembersHarness) {
+				if h.hasKey(t, committeeMemberRecordSFIDKey(syncMembersMemberUID)) {
+					t.Error("update path wrote the record SFID companion")
+				}
 			},
 		},
 		{
@@ -603,6 +651,26 @@ func TestSyncCommitteeMembersDryRun(t *testing.T) {
 	}
 	if _, ok := mappingStore.(readOnlyMappingStore); ok {
 		t.Fatal("dry run left the read-only store in place")
+	}
+}
+
+// TestSyncCommitteeMembersDryRunMissingCompanion verifies a dry run reports a
+// recorded create that is missing its companion as would_replay and writes
+// nothing.
+func TestSyncCommitteeMembersDryRunMissingCompanion(t *testing.T) {
+	h := setupSyncMembersTest(t)
+	h.seedRecordedCreate(t)
+	h.seed(t, "committee_member.uid."+syncMembersMemberUID, syncMembersProjectSFID+":"+syncMembersCommitteeSFID+":"+syncMembersContactSFID)
+	before := h.snapshot()
+	result := syncMembersRun(t, true)
+	if result.WouldReplay != 1 || result.WouldUpdate != 0 || result.Failed != 0 {
+		t.Fatalf("result = %+v", result)
+	}
+	if len(h.recordedRequests()) != 0 {
+		t.Fatalf("dry run reached v1: %+v", h.recordedRequests())
+	}
+	if after := h.snapshot(); !reflect.DeepEqual(before, after) {
+		t.Fatalf("dry run wrote the mapping store:\nbefore %v\nafter  %v", before, after)
 	}
 }
 

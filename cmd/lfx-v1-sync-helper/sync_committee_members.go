@@ -384,7 +384,9 @@ func syncCommitteeMembers(ctx context.Context, input committeeMemberTargets, dry
 // mapping is read first and picks the path, as the live event branches do:
 // an unmapped member resolves its committee mapping as the "created" branch
 // does; a mapped member uses the reverse mapping, as the "updated" branch
-// does, and the committee mapping only for a scope check when it exists.
+// does, and the committee mapping only for a scope check when it exists. A
+// mapped member whose recorded create is missing its record-SFID companion
+// takes the create path, which completes the recorded create.
 func syncOneCommitteeMember(ctx context.Context, target committeeMemberTarget, dryRun bool) memberSyncOutcome {
 	committeeUID, memberUID := target.CommitteeUID, target.MemberUID
 
@@ -396,7 +398,16 @@ func syncOneCommitteeMember(ctx context.Context, target committeeMemberTarget, d
 		if isTombstonedMapping(reverse.Value) {
 			return memberSkip(skipMemberMappingTombstoned)
 		}
-		return syncMappedCommitteeMember(ctx, committeeUID, memberUID, string(reverse.Value), dryRun)
+		resume, err := recordedCreateMissingCompanion(ctx, memberUID, string(reverse.Value))
+		if err != nil {
+			return memberFail("create_attempt_read", err)
+		}
+		if !resume {
+			return syncMappedCommitteeMember(ctx, committeeUID, memberUID, string(reverse.Value), dryRun)
+		}
+		// The create wrote its reverse mapping but not the record-SFID
+		// companion. Resume it on the create path, which replays the
+		// recorded IDs without another POST, as an unmapped member does.
 	}
 
 	committeeEntry, err := getMappingEntryWithRetry(ctx, "committee.uid."+committeeUID)
@@ -428,6 +439,32 @@ func syncOneCommitteeMember(ctx context.Context, target committeeMemberTarget, d
 		return outcome
 	}
 	return syncUnmappedCommitteeMember(ctx, member, committeeUID, memberUID, projectSFID, committeeSFID, dryRun)
+}
+
+// recordedCreateMissingCompanion reports whether a mapped member's reverse
+// mapping was written by a recorded create that stopped before its
+// record-SFID companion. completeMemberCreate writes the forward mapping, the
+// reverse mapping and then the companion, so a failed companion write leaves a
+// live reverse mapping that sends every rerun down the update path, which
+// never writes the companion. A reverse mapping that differs from the recorded
+// one did not come from this create and keeps the update path.
+func recordedCreateMissingCompanion(ctx context.Context, memberUID, reverseValue string) (bool, error) {
+	recorded, _, err := readMemberCreateResult(ctx, memberUID)
+	if errors.Is(err, ErrKeyNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if recorded.MemberID == "" || recorded.RecordID == "" ||
+		reverseValue != recorded.ProjectSFID+":"+recorded.CommitteeSFID+":"+recorded.MemberID {
+		return false, nil
+	}
+	_, err = mappingStore.Get(ctx, committeeMemberRecordSFIDKey(memberUID))
+	if errors.Is(err, ErrKeyNotFound) {
+		return true, nil
+	}
+	return false, err
 }
 
 // fetchTargetMember reads the current v2 member before any path that would
