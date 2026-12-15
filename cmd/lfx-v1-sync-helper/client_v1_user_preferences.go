@@ -50,8 +50,8 @@ type v1EmailPreferenceUpdate struct {
 	IsDefault *bool  `json:"IsDefault,omitempty"`
 }
 
-// fetchV1EmailPreferences lists every email preference of a v1 user, newest
-// first (the user-service orders by creation date, descending).
+// fetchV1EmailPreferences lists every email preference of a v1 user.
+// Callers must not rely on the API's ordering across pages.
 func fetchV1EmailPreferences(ctx context.Context, sfid string) ([]v1EmailPreference, error) {
 	var all []v1EmailPreference
 	for page := 0; page < v1EmailPreferenceMaxPages; page++ {

@@ -11,7 +11,7 @@ import (
 )
 
 // installMeetingStubs adds in-memory preference routes to a fake v1 user.
-// The fake keeps the user-service order: newest first.
+// The fake preserves supplied order so tests can exercise unordered API results.
 func installMeetingStubs(t *testing.T, v1 *fakeIdentityV1) {
 	t.Helper()
 	installIdentityStubs(t, v1, v2With(""), identityTestUserSFID)
@@ -152,6 +152,56 @@ func TestMeetingEmailChangedCleansUpDuplicates(t *testing.T) {
 	}
 	if fmt.Sprint(v1.writes) != "[patch:pNewest->a2g2 delete:pOlder]" {
 		t.Fatalf("writes = %v", v1.writes)
+	}
+}
+
+func TestMeetingEmailChangedSelectsNewestLocally(t *testing.T) {
+	for _, tc := range []struct {
+		name, firstDate, secondDate, keep string
+	}{
+		{"unordered", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "pB"},
+		{"timezone", "2026-01-02T01:00:00+02:00", "2026-01-02T00:00:00Z", "pB"},
+		{"fractional", "2026-01-02T00:00:00.1Z", "2026-01-02T00:00:00.2Z", "pB"},
+		{"equal_dates", "2026-01-02T00:00:00Z", "2026-01-02T01:00:00+01:00", "pA"},
+		{"missing_date", "", "2026-01-02T00:00:00Z", "pB"},
+		{"invalid_date", "not-a-date", "2026-01-02T00:00:00Z", "pB"},
+		{"unavailable_dates", "", "not-a-date", "pA"},
+	} {
+		for _, reverse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/reverse=%t", tc.name, reverse), func(t *testing.T) {
+				prefs := []v1EmailPreference{
+					{ID: "pA", EmailID: "a2g3", Type: "Meeting", CreatedDate: tc.firstDate},
+					{ID: "pB", EmailID: "a2g3", Type: "Meeting", CreatedDate: tc.secondDate},
+				}
+				if reverse {
+					prefs[0], prefs[1] = prefs[1], prefs[0]
+				}
+				v1 := &fakeIdentityV1{emails: meetingTestEmails(), preferences: append(prefs, meetingProjectPref())}
+				installMeetingStubs(t, v1)
+				evt := identityTestEvent(t, identityEmailChangeData{NewEmail: "meet@example.test"})
+				if err := processMeetingEmailChanged(context.Background(), evt); err != nil {
+					t.Fatal(err)
+				}
+				m := meetingRows(v1)
+				if len(m) != 1 || m[0].ID != tc.keep || m[0].EmailID != "a2g2" || boolPtrToBool(m[0].IsDefault) {
+					t.Fatalf("meeting rows = %+v", m)
+				}
+				deleted := "pA"
+				if tc.keep == "pA" {
+					deleted = "pB"
+				}
+				want := fmt.Sprintf("[patch:%s->a2g2 delete:%s]", tc.keep, deleted)
+				if fmt.Sprint(v1.writes) != want || len(v1.preferences) != 2 {
+					t.Fatalf("writes = %v, want %s; preferences = %+v", v1.writes, want, v1.preferences)
+				}
+				if err := processMeetingEmailChanged(context.Background(), evt); err != nil {
+					t.Fatal(err)
+				}
+				if fmt.Sprint(v1.writes) != want {
+					t.Fatalf("replay must not write: %v", v1.writes)
+				}
+			})
+		}
 	}
 }
 
