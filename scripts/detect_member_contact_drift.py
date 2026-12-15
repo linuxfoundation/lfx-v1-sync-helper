@@ -100,8 +100,9 @@ def read_csv(path: Path, required: set[str]):
             }
 
 
-def load_v1_rows(path: Path) -> dict[str, dict[str, str]]:
-    rows = {}
+def load_v1_rows(path: Path) -> dict[str, dict[str, object]]:
+    """Return record SFID -> its v1 row; "deleted" is a bool, the rest strings."""
+    rows: dict[str, dict[str, object]] = {}
     required = {
         "record_sfid",
         "project_sfid",
