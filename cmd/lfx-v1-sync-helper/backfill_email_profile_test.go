@@ -151,7 +151,21 @@ func TestCollectEmailLinkCandidates(t *testing.T) {
 
 func TestCollectWithdrawnEmailAddresses(t *testing.T) {
 	origFn := getAllAlternateEmailsForUserFn
-	t.Cleanup(func() { getAllAlternateEmailsForUserFn = origFn })
+	origPrimary := getPrimaryAlternateEmailsForUserFn
+	t.Cleanup(func() {
+		getAllAlternateEmailsForUserFn = origFn
+		getPrimaryAlternateEmailsForUserFn = origPrimary
+	})
+	getPrimaryAlternateEmailsForUserFn = func(ctx context.Context, userSfid string) ([]alternateEmailRow, error) {
+		rows, err := getAllAlternateEmailsForUserFn(ctx, userSfid)
+		live := make([]alternateEmailRow, 0, len(rows))
+		for _, row := range rows {
+			if !row.IsDeleted.Valid || !row.IsDeleted.Bool {
+				live = append(live, row)
+			}
+		}
+		return live, err
+	}
 
 	tests := []struct {
 		name string

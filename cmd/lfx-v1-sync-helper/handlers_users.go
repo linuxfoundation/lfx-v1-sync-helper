@@ -385,7 +385,7 @@ func handleAlternateEmailDelete(ctx context.Context, key, emailSfid string, v1Da
 		// owned by the other. Only a primary-verified read can justify ACK.
 		rows, err = getPrimaryAlternateEmailsForUserFn(ctx, userSfid)
 		if err != nil {
-			logger.With(errKey, safeWithdrawalError{err}, "key", key, "email_sfid", emailSfid, "user_sfid", userSfid).
+			logger.With(errKey, err, "key", key, "email_sfid", emailSfid, "user_sfid", userSfid).
 				ErrorContext(ctx, "cannot verify current alternate email ownership, requesting retry")
 			return true
 		}

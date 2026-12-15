@@ -244,7 +244,7 @@ func TestWithdrawalPrimaryOwnershipRecheck(t *testing.T) {
 			getAlternateEmailsForUserFn = func(context.Context, string) ([]alternateEmailRow, error) {
 				return []alternateEmailRow{{SFID: "other", IsActive: nullBool(true), EmailAddress: nullString(email)}}, nil
 			}
-			getPrimaryAlternateEmailsForUserFn = func(ctx context.Context, id string) ([]alternateEmailRow, error) {
+			getPrimaryAlternateEmailsForUserFn = func(_ context.Context, _ string) ([]alternateEmailRow, error) {
 				if outcome == "replica-or-error" {
 					return nil, errors.New("primary not verified")
 				}
@@ -260,5 +260,74 @@ func TestWithdrawalPrimaryOwnershipRecheck(t *testing.T) {
 				t.Fatalf("retry=%v unlinked=%v", retry, unlinked)
 			}
 		})
+	}
+}
+
+func TestWithdrawalCleanupPrimaryOwnership(t *testing.T) {
+	for _, outcome := range []string{"held", "withdrawn", "read-error"} {
+		t.Run(outcome, func(t *testing.T) {
+			origAll, origPrimary := getAllAlternateEmailsForUserFn, getPrimaryAlternateEmailsForUserFn
+			t.Cleanup(func() { getAllAlternateEmailsForUserFn, getPrimaryAlternateEmailsForUserFn = origAll, origPrimary })
+			getAllAlternateEmailsForUserFn = func(context.Context, string) ([]alternateEmailRow, error) {
+				return []alternateEmailRow{
+					{SFID: "old-a", IsActive: nullBool(false), EmailAddress: nullString("a@example.com")},
+					{SFID: "old-b", IsActive: nullBool(false), EmailAddress: nullString("b@example.com")},
+					{SFID: "stale-a", IsActive: nullBool(true), EmailAddress: nullString("a@example.com")},
+					{SFID: "stale-b", IsActive: nullBool(true), EmailAddress: nullString("b@example.com")},
+				}, nil
+			}
+			reads := 0
+			getPrimaryAlternateEmailsForUserFn = func(context.Context, string) ([]alternateEmailRow, error) {
+				reads++
+				if outcome == "read-error" {
+					return nil, errors.New("primary ownership requires a primary v1 database source")
+				}
+				return []alternateEmailRow{
+					{SFID: "current-a", IsActive: nullBool(outcome == "held"), EmailAddress: nullString(" A@example.com ")},
+					{SFID: "current-b", IsActive: nullBool(outcome == "held"), EmailAddress: nullString("b@example.com")},
+				}, nil
+			}
+			withdrawn, err := collectWithdrawnEmailAddresses(t.Context(), "user-id")
+			if reads != 1 {
+				t.Fatalf("primary reads = %d, want one", reads)
+			}
+			if outcome == "read-error" {
+				if err == nil || !strings.Contains(err.Error(), "requires a primary") {
+					t.Fatalf("diagnostic lost: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 0
+			if outcome == "withdrawn" {
+				want = 2
+			}
+			if len(withdrawn) != want {
+				t.Fatalf("withdrawn count = %d, want %d", len(withdrawn), want)
+			}
+		})
+	}
+}
+
+func TestWithdrawalPrimaryFailureDiagnostic(t *testing.T) {
+	withdrawalTestDeps(t)
+	var logs strings.Builder
+	logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	lookupMergedUserFn = func(context.Context, string) (*V1User, error) { return &V1User{Username: "alice"}, nil }
+	getAlternateEmailsForUserFn = func(context.Context, string) ([]alternateEmailRow, error) {
+		return []alternateEmailRow{{SFID: "other", IsActive: nullBool(true), EmailAddress: nullString("alt@example.com")}}, nil
+	}
+	getPrimaryAlternateEmailsForUserFn = func(context.Context, string) ([]alternateEmailRow, error) {
+		return nil, errors.New("alternate email ownership requires a primary v1 database source")
+	}
+	if !handleAlternateEmailDelete(t.Context(), "salesforce-alternate_email__c.own", "own", map[string]any{
+		"leadorcontactid": "user-id", "alternate_email_address__c": "alt@example.com",
+	}) {
+		t.Fatal("expected retry")
+	}
+	if !strings.Contains(logs.String(), "requires a primary v1 database source") || strings.Contains(logs.String(), "Auth0 withdrawal request failed") {
+		t.Fatal("misleading primary failure diagnostic")
 	}
 }

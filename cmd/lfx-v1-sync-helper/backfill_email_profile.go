@@ -132,6 +132,8 @@ func collectWithdrawnEmailAddresses(ctx context.Context, userSfid string) (map[s
 	}
 
 	withdrawn := make(map[string]string)
+	var primaryRows []alternateEmailRow
+	primaryRead := false
 	for i := range rows {
 		row := &rows[i]
 		deleted := row.IsDeleted.Valid && row.IsDeleted.Bool
@@ -144,7 +146,19 @@ func collectWithdrawnEmailAddresses(ctx context.Context, userSfid string) (map[s
 		}
 		lower := strings.ToLower(addr)
 		if active[lower] {
-			continue
+			if !primaryRead {
+				primaryRows, err = getPrimaryAlternateEmailsForUserFn(ctx, userSfid)
+				if err != nil {
+					return nil, fmt.Errorf("verifying primary ownership for withdrawn emails: %w", err)
+				}
+				for i := range primaryRows {
+					primaryRows[i].EmailAddress.String = strings.TrimSpace(primaryRows[i].EmailAddress.String)
+				}
+				primaryRead = true
+			}
+			if _, held := addressHeldByOtherActiveRow(primaryRows, "", addr); held {
+				continue
+			}
 		}
 		if _, seen := withdrawn[lower]; !seen {
 			withdrawn[lower] = addr
