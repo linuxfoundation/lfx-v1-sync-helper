@@ -259,3 +259,14 @@ func TestNormalizedWebsiteSQLBindsOnlyItsPlaceholder(t *testing.T) {
 		t.Errorf("query =\n%s\nwant\n%s", got, want)
 	}
 }
+
+// testBunDB returns a bun handle that formats queries without connecting.
+func testBunDB(t *testing.T) *bun.DB {
+	t.Helper()
+	sqlDB, err := sql.Open("pgx", "postgres://localhost/unused")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	return bun.NewDB(sqlDB, pgdialect.New())
+}

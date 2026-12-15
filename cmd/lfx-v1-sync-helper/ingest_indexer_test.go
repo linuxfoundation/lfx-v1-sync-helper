@@ -285,7 +285,7 @@ func TestResolveOrgIDFromEventData_memoReusesCreatedOrg(t *testing.T) {
 }
 
 func TestResolveOrgIDFromEventData_rejectedCreateGetsDelayedRetry(t *testing.T) {
-	setupSyncTest(t, 409, `{"message":"website already exists"}`)
+	setupSyncTest(t, 500, `{"Code":"500","Message":"internal error"}`)
 	orig := searchV1B2CAccountByDomainFn
 	t.Cleanup(func() { searchV1B2CAccountByDomainFn = orig })
 	searchV1B2CAccountByDomainFn = func(context.Context, string) (string, error) { return "", nil }

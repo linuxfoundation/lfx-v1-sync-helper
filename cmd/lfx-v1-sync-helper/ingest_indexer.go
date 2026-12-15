@@ -1317,6 +1317,15 @@ func tombstoneCommitteeMemberDeleteMappings(ctx context.Context, log *slog.Logge
 // is ignored so sync can resolve from name/website or proceed without org.
 // Within a context from withOrgResolutionMemo, the first successful result
 // for the same organization fields is reused.
+//
+// A member is never dropped because of its organization. An org resolution
+// error is returned (so the committee-events consumer retries it; failed org
+// creates, including unresolved create conflicts, with a delayed NAK) unless
+// the context is the event's final delivery (withFinalCommitteeEventDelivery).
+// On the final delivery the error is logged at WARN and "" is returned, so the
+// member syncs to v1 without an OrganizationID. The OrganizationID field is
+// omitempty on both the create and the update payload, so an update without
+// one leaves the v1 member's existing account in place.
 func resolveOrgIDFromEventData(ctx context.Context, data map[string]any) (string, error) {
 	org, ok := data["organization"].(map[string]any)
 	if !ok {
@@ -1327,7 +1336,7 @@ func resolveOrgIDFromEventData(ctx context.Context, data map[string]any) (string
 	orgWebsite, _ := org["website"].(string)
 	memo, _ := ctx.Value(orgResolutionMemoKey{}).(*orgResolutionMemo)
 	if memo == nil {
-		return resolveOrgID(ctx, orgID, orgName, orgWebsite)
+		return resolveOrgIDOrFallback(ctx, data, orgID, orgName, orgWebsite)
 	}
 	key := orgResolutionKey{id: orgID, name: orgName, website: orgWebsite}
 	memo.mu.Lock()
@@ -1335,11 +1344,34 @@ func resolveOrgIDFromEventData(ctx context.Context, data map[string]any) (string
 	if accountSFID, ok := memo.ids[key]; ok {
 		return accountSFID, nil
 	}
-	accountSFID, err := resolveOrgID(ctx, orgID, orgName, orgWebsite)
+	accountSFID, err := resolveOrgIDOrFallback(ctx, data, orgID, orgName, orgWebsite)
 	if err == nil {
 		memo.ids[key] = accountSFID
 	}
 	return accountSFID, err
+}
+
+// resolveOrgIDOrFallback is resolveOrgID with the final-delivery fallback
+// described on resolveOrgIDFromEventData.
+func resolveOrgIDOrFallback(ctx context.Context, data map[string]any, orgID, orgName, orgWebsite string) (string, error) {
+	accountSFID, err := resolveOrgID(ctx, orgID, orgName, orgWebsite)
+	if err == nil || !isFinalCommitteeEventDelivery(ctx) {
+		return accountSFID, err
+	}
+	memberUID, _ := data["uid"].(string)
+	committeeUID, _ := data["committee_uid"].(string)
+	msg := "v1 organization could not be resolved on the final delivery; syncing committee member to v1 without an organization (set its account in v1 by hand)"
+	if errors.Is(err, errV1OrgCreateConflict) {
+		msg = "v1 organization create conflicts with an existing org that the website and name search did not find; syncing committee member to v1 without an organization (set its account in v1 by hand)"
+	}
+	logger.With(errKey, err,
+		"member_uid", memberUID,
+		"committee_uid", committeeUID,
+		"organization_id", orgID,
+		"organization_name", orgName,
+		"organization_website", orgWebsite,
+	).WarnContext(ctx, msg)
+	return "", nil
 }
 
 type orgResolutionMemoKey struct{}

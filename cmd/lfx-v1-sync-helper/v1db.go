@@ -529,6 +529,62 @@ func dbFindB2CAccountCandidatesByDomain(ctx context.Context, domain string, excl
 	return rows, nil
 }
 
+// v1OrgServiceTrimmedWebsiteSQL is the Organization Service's
+// trimmedWebsiteField expression applied to column: the website its create
+// compares against TrimWebsiteValue of the new org's website.
+func v1OrgServiceTrimmedWebsiteSQL(column string) string {
+	return fmt.Sprintf(`RTRIM(REPLACE(REPLACE(REPLACE(%s, 'https://', ''), 'http://', ''), 'www.', ''), '/')`, column)
+}
+
+// accountOrgCreateConflictLimit caps the create conflict account query.
+const accountOrgCreateConflictLimit = 100
+
+// dbFindAccountsForOrgCreateConflict returns the salesforce.account rows an
+// Organization Service org create conflicts with, using its uniqueness
+// checks: isdeleted false, any record type, and website or account_domain__c
+// equal (as v1OrgServiceTrimmedWebsiteSQL) to trimmedWebsite, or name equal
+// case-insensitively to one of names. excludeSFIDs are left out. Oldest
+// first.
+func dbFindAccountsForOrgCreateConflict(ctx context.Context, trimmedWebsite string, names, excludeSFIDs []string) ([]accountRow, error) {
+	lowerNames := make([]string, 0, len(names))
+	for _, name := range names {
+		if name = strings.TrimSpace(name); name != "" {
+			lowerNames = append(lowerNames, strings.ToLower(name))
+		}
+	}
+	if trimmedWebsite == "" && len(lowerNames) == 0 {
+		return nil, nil
+	}
+	var rows []accountRow
+	qCtx, cancel := withQueryTimeout(ctx)
+	defer cancel()
+	q := b2cAccountSelect(&rows).
+		Where("a.isdeleted = false").
+		WhereGroup(" AND ", func(q *bun.SelectQuery) *bun.SelectQuery {
+			if trimmedWebsite != "" {
+				q = q.
+					WhereOr(v1OrgServiceTrimmedWebsiteSQL("a.website")+" = ?", trimmedWebsite).
+					WhereOr(v1OrgServiceTrimmedWebsiteSQL("a.account_domain__c")+" = ?", trimmedWebsite)
+			}
+			if len(lowerNames) > 0 {
+				q = q.WhereOr("lower(a.name) IN (?)", bun.List(lowerNames))
+			}
+			return q
+		})
+	if len(excludeSFIDs) > 0 {
+		q = q.Where("a.sfid NOT IN (?)", bun.List(excludeSFIDs))
+	}
+	err := q.
+		OrderExpr("a.createddate ASC NULLS LAST").
+		OrderExpr("a.sfid ASC").
+		Limit(accountOrgCreateConflictLimit).
+		Scan(qCtx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query b2c accounts for org create conflict: %w", err)
+	}
+	return rows, nil
+}
+
 // emailRowIsActive reports whether an alternate email row is usable: active
 // and not carrying a ".old" deactivation suffix. Mirrors activeEmailFilter
 // for callers that fetch all rows and filter in Go.
