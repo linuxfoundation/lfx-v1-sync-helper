@@ -112,15 +112,6 @@ type memberCommittee struct {
 	members               []memberRow
 }
 
-func (c *memberCommittee) hasBlocked() bool {
-	for _, m := range c.members {
-		if memberCauseBlocked(m.cause) {
-			return true
-		}
-	}
-	return false
-}
-
 func (c *memberCommittee) causeCounts() map[string]int {
 	counts := map[string]int{}
 	for _, m := range c.members {
