@@ -69,6 +69,8 @@ V2_BASE = "https://lfx-api.v2.cluster.lfx.dev"
 DEFAULT_DIR = pathlib.Path.home() / ".local" / "share" / "lfx-v1v2-member-check"
 TOKEN_MAX_AGE = 600  # seconds
 V1_PAGE = 500
+V1_READ_ATTEMPTS = 3  # full reads of a v1 list that comes back short
+V1_RETRY_PAGE = 300  # third read's page size, so page boundaries move
 V1_TREE_PAGE = 1000
 V2_PAGE = 100
 
@@ -616,17 +618,46 @@ class Http:
         return d
 
     def v1_paged(self, path, page_size=V1_PAGE):
-        out, offset = [], 0
-        while True:
-            d = self.get_ok("v1", path, {"pageSize": page_size, "offset": offset}) or {}
-            data = d.get("Data") or []
-            out.extend(data)
-            total = (d.get("Metadata") or {}).get("TotalSize")
-            offset += len(data)
-            if not data or total is None or offset >= total:
-                if total is not None and len(out) != total:
-                    raise ApiError(f"v1 GET {path}: read {len(out)} of {total} rows")
-                return out
+        """All rows of an offset-paged v1 list, de-duplicated by record ID.
+
+        The v1 member list's order is not stable across pages, so a read can
+        return a row twice and skip another while the row count still equals
+        TotalSize. Which rows depends on the page size, not on chance (seen on
+        prod: 1,098 unique of 1,112 at pageSize 500 on every read, all 1,112
+        in one page). A read left short of TotalSize after de-duplication is
+        repeated from offset 0 with another page size, first the whole list in
+        one page, then V1_RETRY_PAGE, up to V1_READ_ATTEMPTS reads, and the
+        unique rows of all reads are merged. Rows without an ID are kept from
+        the first read only, so a re-read cannot add them twice."""
+        out, seen, total = [], set(), None
+        for attempt in range(1, V1_READ_ATTEMPTS + 1):
+            sizes = (page_size, max(page_size, total or 0), V1_RETRY_PAGE)
+            size = sizes[min(attempt, len(sizes)) - 1]
+            offset = 0
+            while True:
+                q = {"pageSize": size, "offset": offset}
+                d = self.get_ok("v1", path, q) or {}
+                data = d.get("Data") or []
+                for row in data:
+                    rid = s(row.get("ID")) if isinstance(row, dict) else ""
+                    if not rid:
+                        if attempt == 1:
+                            out.append(row)
+                    elif rid not in seen:
+                        seen.add(rid)
+                        out.append(row)
+                total = (d.get("Metadata") or {}).get("TotalSize")
+                offset += len(data)
+                if not data or total is None or offset >= total:
+                    break
+            if total is None or len(out) >= total:
+                break
+        if total is not None and len(out) != total:
+            raise ApiError(
+                f"v1 GET {path}: read {len(out)} unique rows of {total}"
+                f" in {attempt} attempt(s)"
+            )
+        return out
 
     def v1_tree(self, project_id):
         """A v1 project's committees, subcommittees flattened, and the shortfall

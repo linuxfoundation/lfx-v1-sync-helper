@@ -348,6 +348,71 @@ class Http(unittest.TestCase):
         self.assertEqual(cm.exception.code, 302)
 
 
+class FakeV1(ccm.Http):
+    """Http whose get_ok replays scripted v1 reads, one flat list of row
+    numbers per full read, sliced by offset and pageSize. No network."""
+
+    def __init__(self, reads, total):
+        super().__init__()
+        self.reads, self.total, self.requests = reads, total, []
+
+    def get_ok(self, side, path, params=None):
+        self.requests.append(dict(params))
+        n = sum(1 for p in self.requests if p["offset"] == 0) - 1
+        flat = self.reads[min(n, len(self.reads) - 1)]
+        off, size = params["offset"], params["pageSize"]
+        return {
+            "Data": [v1_row(r) for r in flat[off : off + size]],
+            "Metadata": {"TotalSize": self.total},
+        }
+
+
+class V1Paged(unittest.TestCase):
+    def ids(self, rows):
+        return sorted(r["ID"] for r in rows)
+
+    def test_duplicate_and_skipped_rows_are_reread(self):
+        # first read repeats row 2 and skips row 4; the re-read has row 4
+        http = FakeV1([[1, 2, 2, 3], [1, 4, 2, 3]], total=4)
+        rows = http.v1_paged("members", page_size=2)
+        self.assertEqual(self.ids(rows), [REC.format(n) for n in (1, 2, 3, 4)])
+        # the re-read asks for the whole list in one page
+        self.assertEqual(
+            [(p["offset"], p["pageSize"]) for p in http.requests],
+            [(0, 2), (2, 2), (0, 4)],
+        )
+
+    def test_persistently_short_read_raises(self):
+        http = FakeV1([[1, 2, 2, 3]], total=4)
+        with self.assertRaises(ccm.ApiError) as cm:
+            http.v1_paged("members", page_size=2)
+        self.assertIn("read 3 unique rows of 4", str(cm.exception))
+        starts = [p for p in http.requests if p["offset"] == 0]
+        self.assertEqual(len(starts), ccm.V1_READ_ATTEMPTS)
+
+    def test_clean_read_makes_no_extra_requests(self):
+        http = FakeV1([[1, 2, 3, 4]], total=4)
+        rows = http.v1_paged("members", page_size=2)
+        self.assertEqual(self.ids(rows), [REC.format(n) for n in (1, 2, 3, 4)])
+        self.assertEqual([p["offset"] for p in http.requests], [0, 2])
+
+    def test_rows_without_id_are_kept_once(self):
+        http = FakeV1([[1, 2, 2, 3], [1, 4, 2, 3]], total=4)
+        orig = http.get_ok
+
+        def no_id_for_row_3(side, path, params=None):
+            d = orig(side, path, params)
+            for r in d["Data"]:
+                if r["ID"] == REC.format(3):
+                    r["ID"] = None
+            return d
+
+        http.get_ok = no_id_for_row_3
+        rows = http.v1_paged("members", page_size=2)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(sum(1 for r in rows if r["ID"] is None), 1)
+
+
 class Summary(unittest.TestCase):
     def test_markdown_cell_is_escaped(self):
         self.assertEqual(ccm.md("a | b\nc"), "a \\| b c")

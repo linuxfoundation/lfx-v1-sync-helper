@@ -107,6 +107,8 @@ Measured on production on 2026-12-14 with 24 workers:
 
 The v1 committee-tree endpoint omits some committees from every page while still counting them in `TotalSize`; cncf, for example, returns 35 of 36. `meta.json` lists the shortfall per project in `v1_committees_omitted_by_api`.
 
+The v1 member list's order is not stable across pages, so a large committee can come back with some rows twice and others missing while the row count still matches `TotalSize`; which rows depends on the page size. Member rows are therefore de-duplicated by record `ID`, and a list left short of `TotalSize` is read again from the start with another page size (the whole list in one page, then 300), up to 3 reads, merging the unique rows. A committee still short after that is reported as `error`.
+
 ## Tests
 
 ```sh
