@@ -381,7 +381,7 @@ func TestSyncCommitteeMembersOutcomes(t *testing.T) {
 		},
 		{
 			name: "fresh v1 create claim", want: "skipped_" + skipFreshV1CreateClaim,
-			setup: func(t *testing.T, h *syncMembersHarness) {
+			setup: func(t *testing.T, _ *syncMembersHarness) {
 				if _, err := claimMemberCreate(t.Context(), syncMembersCommitteeUID, syncMembersEmail, syncMembersRecordSFID); err != nil {
 					t.Fatal(err)
 				}
