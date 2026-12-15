@@ -329,10 +329,8 @@ func TestResolveV1MappingsDatabaseURL(t *testing.T) {
 
 func TestIdentityEventSyncFlagsConfig(t *testing.T) {
 	flags := map[string]func(*Config) bool{
-		"IDENTITY_EMAIL_ADDED_SYNC_ENABLED":   func(c *Config) bool { return c.IdentityEmailAddedSyncEnabled },
-		"IDENTITY_EMAIL_REMOVED_SYNC_ENABLED": func(c *Config) bool { return c.IdentityEmailRemovedSyncEnabled },
-		"IDENTITY_PRIMARY_EMAIL_SYNC_ENABLED": func(c *Config) bool { return c.IdentityPrimaryEmailSyncEnabled },
-		"IDENTITY_MEETING_EMAIL_SYNC_ENABLED": func(c *Config) bool { return c.IdentityMeetingEmailSyncEnabled },
+		"IDENTITY_SYNC_ENABLED":           func(c *Config) bool { return c.IdentitySyncEnabled },
+		"IDENTITY_SYNC_IGNORE_EMAIL_ADDS": func(c *Config) bool { return c.IdentitySyncIgnoreEmailAdds },
 	}
 	for env, get := range flags {
 		t.Run(env, func(t *testing.T) {

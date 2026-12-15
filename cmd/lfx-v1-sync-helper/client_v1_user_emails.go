@@ -16,8 +16,8 @@ import (
 	"strings"
 )
 
-// v1 user-service email routes used by the identity handlers
-// (lfx-self-serve-ops#2073). All calls go through the API gateway with this
+// v1 user-service email routes used by the identity handlers. All calls
+// go through the API gateway with this
 // service's M2M token (v1HTTPClient), so v1 records the writes as
 // <AUTH0_CLIENT_ID>@clients and shouldSkipSync drops their WAL echo.
 
@@ -139,7 +139,9 @@ func fetchV1UserEmails(ctx context.Context, sfid string) ([]v1UserEmail, error) 
 
 // sendV1UserEmailsPatch sends PATCH /v1/users/{sfid}/emails. Existing rows are
 // matched by address and updated; unknown addresses are inserted. The route
-// keeps every row's stored primary flag, so it cannot change the primary.
+// keeps stored primary flags and inserts new rows as non-primary. To change
+// the primary, convergeV1Primary uses sendV1UserEmailPatchBySFID to promote
+// the new row, then demote the old primaries in separate calls.
 func sendV1UserEmailsPatch(ctx context.Context, sfid string, emails []v1EmailPatch) error {
 	status, _, err := doV1UserServiceRequest(ctx, http.MethodPatch, v1UserServiceURL("v1", "users", sfid, "emails"),
 		map[string]any{"Emails": emails}, v1UserServiceBodyLimit, nil)

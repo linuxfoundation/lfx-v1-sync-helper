@@ -13,7 +13,7 @@ import (
 	"strings"
 )
 
-// Identity email handlers (lfx-self-serve-ops#2073). Each handler re-reads
+// Identity email handlers. Each handler re-reads
 // the user's current v2 state from the auth service before writing, and then
 // writes only what v1 is missing. A late, replayed or out-of-order event
 // therefore converges to the current v2 state instead of reapplying an old

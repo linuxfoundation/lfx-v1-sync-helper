@@ -18,10 +18,9 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// Identity events (lfx-self-serve-ops#2073). The auth service publishes
-// durable user-change events to the identity_events stream; this service
-// applies the email ones to the v1 user-service. The contract is
-// lfx-v2-auth-service docs/events/identity.md.
+// Identity events. The auth service publishes durable user-change events to
+// the identity_events stream; this service applies the email ones to the v1
+// user-service. The contract is lfx-v2-auth-service docs/events/identity.md.
 const (
 	identityEventsStreamName = "identity_events"
 
@@ -30,14 +29,11 @@ const (
 	identitySubjectPrimaryEmailChanged = "lfx-events.identity.primary_email_changed"
 	identitySubjectMeetingEmailChanged = "lfx-events.identity.meeting_email_changed"
 
-	// The NACK Consumer resources (charts natsResources.identity_events_consumers)
-	// own these durables; the binary only binds to them.
-	identityConsumerEmailAdded          = "v1-sync-helper-identity-email-added"
-	identityConsumerEmailRemoved        = "v1-sync-helper-identity-email-removed"
-	identityConsumerPrimaryEmailChanged = "v1-sync-helper-identity-primary-email-changed"
-	identityConsumerMeetingEmailChanged = "v1-sync-helper-identity-meeting-email-changed"
+	// The chart owns this durable; the binary only binds to it.
+	identityConsumerName  = "v1-sync-helper-identity"
+	identitySubjectFilter = "lfx-events.identity.*"
 
-	// identityEventsProcessingTimeout stays below the consumers' 30s AckWait,
+	// identityEventsProcessingTimeout stays below the consumer's 30s AckWait,
 	// so JetStream does not redeliver while a handler is still running. It
 	// covers the wait for the per-user lock as well as the handler.
 	identityEventsProcessingTimeout = 25 * time.Second
@@ -79,11 +75,9 @@ type identityEvent struct {
 // errIdentityMalformed ACKs it.
 type identityEventProcessor func(ctx context.Context, evt identityEvent) error
 
-// identityUserLocks serializes the identity handlers per user (keyed by
-// user.sub), so the four consumers never write the same v1 user at once.
-// It is process-wide: with more than one app replica, events for one user can
-// be applied concurrently on different pods. The chart runs a single replica
-// (app.replicas); scaling out needs cross-replica serialization first.
+// identityUserLocks serializes identity handlers per user (keyed by user.sub).
+// It is process-wide; keep a single app replica to avoid concurrent writes
+// from another pod or consumer during a rollout.
 var identityUserLocks keyedMutex
 
 // decodeIdentityEvent parses and checks the envelope. The required fields
@@ -158,7 +152,7 @@ func newIdentityEventsIngestHandler(procs map[string]identityEventProcessor, max
 
 		proc, ok := procs[subject]
 		if !ok {
-			eventLog.WarnContext(ctx, "identity events consumer received unexpected subject, skipping")
+			eventLog.DebugContext(ctx, "identity event has no handler, skipping")
 			ackIdentityMsg(ctx, msg, eventLog)
 			return
 		}
@@ -228,31 +222,30 @@ func ackIdentityMsg(ctx context.Context, msg jetstream.Msg, eventLog *slog.Logge
 }
 
 // termIdentityMsg terminates the message. The final-failure path routes here;
-// it can move to a dead-letter stream once lfx-v1-sync-helper#247 lands.
+// a future dead-letter stream can retain failed events separately.
 func termIdentityMsg(ctx context.Context, msg jetstream.Msg, eventLog *slog.Logger, reason string) {
 	if err := msg.TermWithReason(reason); err != nil {
 		eventLog.With(errKey, err).ErrorContext(ctx, "failed to terminate identity event")
 	}
 }
 
-// identityConsumerSpec ties one identity subject to its durable consumer,
-// enable flag and processor.
-type identityConsumerSpec struct {
-	subject  string
-	consumer string
-	envVar   string
-	enabled  bool
-	proc     identityEventProcessor
-}
-
-// identityConsumerSpecs lists the identity handlers with their enable flags.
-func identityConsumerSpecs(c *Config) []identityConsumerSpec {
-	return []identityConsumerSpec{
-		{identitySubjectEmailAdded, identityConsumerEmailAdded, "IDENTITY_EMAIL_ADDED_SYNC_ENABLED", c.IdentityEmailAddedSyncEnabled, processEmailAdded},
-		{identitySubjectEmailRemoved, identityConsumerEmailRemoved, "IDENTITY_EMAIL_REMOVED_SYNC_ENABLED", c.IdentityEmailRemovedSyncEnabled, processEmailRemoved},
-		{identitySubjectPrimaryEmailChanged, identityConsumerPrimaryEmailChanged, "IDENTITY_PRIMARY_EMAIL_SYNC_ENABLED", c.IdentityPrimaryEmailSyncEnabled, processPrimaryEmailChanged},
-		{identitySubjectMeetingEmailChanged, identityConsumerMeetingEmailChanged, "IDENTITY_MEETING_EMAIL_SYNC_ENABLED", c.IdentityMeetingEmailSyncEnabled, processMeetingEmailChanged},
+// identityEventProcessors returns the handlers for the wildcard consumer.
+// Ignored additions are ACKed without reads or writes while Self Serve owns
+// that write-back. They are not replayed when the ignore flag is cleared.
+func identityEventProcessors(c *Config) map[string]identityEventProcessor {
+	procs := map[string]identityEventProcessor{
+		identitySubjectEmailAdded:          processEmailAdded,
+		identitySubjectEmailRemoved:        processEmailRemoved,
+		identitySubjectPrimaryEmailChanged: processPrimaryEmailChanged,
+		identitySubjectMeetingEmailChanged: processMeetingEmailChanged,
 	}
+	if c.IdentitySyncIgnoreEmailAdds {
+		procs[identitySubjectEmailAdded] = func(ctx context.Context, _ identityEvent) error {
+			logger.DebugContext(ctx, "identity email addition ignored during Self Serve cutover")
+			return nil
+		}
+	}
+	return procs
 }
 
 // identityConsumerFilters returns the subjects a consumer is filtered to.
@@ -266,42 +259,38 @@ func identityConsumerFilters(info *jetstream.ConsumerInfo) []string {
 	return info.Config.FilterSubjects
 }
 
-// startIdentityEventConsumers binds and starts the consumer of every enabled
-// identity handler and returns their consume contexts for draining. A paused
-// handler's consumer is not bound, so its events stay in the stream. A
-// consumer that cannot be bound, or whose filter is not its one subject, is
-// logged at ERROR and skipped; the service and the other handlers keep running.
+// startIdentityEventConsumers binds the chart-owned wildcard durable when
+// identity sync is enabled. A disabled consumer retains its position. Bind or
+// filter failures are logged and leave the other subscriptions running.
 func startIdentityEventConsumers(ctx context.Context, js jetstream.JetStream, c *Config) []jetstream.ConsumeContext {
-	var started []jetstream.ConsumeContext
-	for _, spec := range identityConsumerSpecs(c) {
-		specLog := logger.With("stream", identityEventsStreamName, "consumer", spec.consumer, "subject", spec.subject, "flag", spec.envVar)
-		if !spec.enabled {
-			specLog.Info("identity event handler paused; consumer not bound, events wait in the stream")
-			continue
-		}
-		consumer, err := js.Consumer(ctx, identityEventsStreamName, spec.consumer)
-		if err != nil {
-			specLog.With(errKey, err).Error("cannot bind identity event consumer; handler not started")
-			continue
-		}
-		info := consumer.CachedInfo()
-		if filters := identityConsumerFilters(info); len(filters) != 1 || filters[0] != spec.subject {
-			specLog.With("filters", filters).Error("identity event consumer is not filtered to its subject; handler not started")
-			continue
-		}
-		// identityConsumerFilters returns no filter for a nil info, so info is
-		// set here. Retries are bounded by the durable's own MaxDeliver.
-		handler := newIdentityEventsIngestHandler(map[string]identityEventProcessor{spec.subject: spec.proc}, info.Config.MaxDeliver)
-		consumerName := spec.consumer
-		consumeCtx, err := consumer.Consume(handler, jetstream.PullMaxMessages(1), jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
-			logger.With(errKey, err, "consumer", consumerName).Error("identity event consumer error encountered")
-		}))
-		if err != nil {
-			specLog.With(errKey, err).Error("cannot start identity event consumer; handler not started")
-			continue
-		}
-		specLog.Info("identity event handler enabled")
-		started = append(started, consumeCtx)
+	specLog := logger.With("stream", identityEventsStreamName, "consumer", identityConsumerName, "subject", identitySubjectFilter)
+	if !c.IdentitySyncEnabled {
+		specLog.Info("identity sync paused; consumer not bound, events wait in the stream")
+		return nil
 	}
-	return started
+	consumer, err := js.Consumer(ctx, identityEventsStreamName, identityConsumerName)
+	if err != nil {
+		specLog.With(errKey, err).Error("cannot bind identity event consumer; sync not started")
+		return nil
+	}
+	info := consumer.CachedInfo()
+	if filters := identityConsumerFilters(info); len(filters) != 1 || filters[0] != identitySubjectFilter {
+		specLog.With("filters", filters).Error("identity event consumer is not filtered to the identity wildcard; sync not started")
+		return nil
+	}
+	// MaxAckPending 1 keeps failed deliveries ahead of later event types.
+	if info.Config.MaxAckPending != 1 {
+		specLog.Error("identity event consumer must have maxAckPending 1; sync not started")
+		return nil
+	}
+	handler := newIdentityEventsIngestHandler(identityEventProcessors(c), info.Config.MaxDeliver)
+	consumeCtx, err := consumer.Consume(handler, jetstream.PullMaxMessages(1), jetstream.ConsumeErrHandler(func(_ jetstream.ConsumeContext, err error) {
+		logger.With(errKey, err, "consumer", identityConsumerName).Error("identity event consumer error encountered")
+	}))
+	if err != nil {
+		specLog.With(errKey, err).Error("cannot start identity event consumer; sync not started")
+		return nil
+	}
+	specLog.Info("identity sync enabled")
+	return []jetstream.ConsumeContext{consumeCtx}
 }

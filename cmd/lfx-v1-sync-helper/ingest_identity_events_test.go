@@ -301,26 +301,25 @@ func TestIdentityEventRedactSubIsStableAndOpaque(t *testing.T) {
 	}
 }
 
-func TestIdentityEventConsumerSpecsFollowFlags(t *testing.T) {
-	specs := identityConsumerSpecs(&Config{IdentityPrimaryEmailSyncEnabled: true})
-	want := map[string]string{
-		identitySubjectEmailAdded:          "v1-sync-helper-identity-email-added",
-		identitySubjectEmailRemoved:        "v1-sync-helper-identity-email-removed",
-		identitySubjectPrimaryEmailChanged: "v1-sync-helper-identity-primary-email-changed",
-		identitySubjectMeetingEmailChanged: "v1-sync-helper-identity-meeting-email-changed",
-	}
-	if len(specs) != len(want) {
-		t.Fatalf("got %d specs, want %d", len(specs), len(want))
-	}
-	for _, s := range specs {
-		if want[s.subject] != s.consumer {
-			t.Fatalf("subject %s bound to %q", s.subject, s.consumer)
+func TestIdentityEventProcessors(t *testing.T) {
+	for _, ignoreAdds := range []bool{false, true} {
+		procs := identityEventProcessors(&Config{IdentitySyncIgnoreEmailAdds: ignoreAdds})
+		if len(procs) != 4 {
+			t.Fatalf("got %d processors, want 4", len(procs))
 		}
-		if s.enabled != (s.subject == identitySubjectPrimaryEmailChanged) {
-			t.Fatalf("subject %s enabled = %v", s.subject, s.enabled)
+		for _, subject := range []string{identitySubjectEmailAdded, identitySubjectEmailRemoved, identitySubjectPrimaryEmailChanged, identitySubjectMeetingEmailChanged} {
+			if procs[subject] == nil {
+				t.Fatalf("subject %s has no processor", subject)
+			}
 		}
-		if s.proc == nil {
-			t.Fatalf("subject %s has no processor", s.subject)
+		if ignoreAdds {
+			// A valid envelope with invalid add data proves no email handler reads
+			// or writes. The dispatcher still ACKs this deliberately ignored add.
+			msg := newIdentityTestMsg(identitySubjectEmailAdded, `{"user":{"sub":"auth0|test","username":"test"},"data":{}}`, 1)
+			newIdentityEventsIngestHandler(procs, 5)(msg)
+			if !msg.acked || msg.nacked || msg.termed {
+				t.Fatal("ignored add must ACK without invoking the email handler")
+			}
 		}
 	}
 }
@@ -339,100 +338,140 @@ func TestIdentityEventConsumerFilters(t *testing.T) {
 	}
 }
 
-// startIdentityEventConsumers against a real broker: a paused handler's
-// durable is not bound and keeps its events, a durable filtered to another
-// subject or missing is skipped, and an enabled handler's retries are bounded
-// by its durable's MaxDeliver.
-func TestStartIdentityEventConsumersBindsOnlyEnabledMatchingDurables(t *testing.T) {
+// Exercise binding against the existing in-process JetStream test broker.
+func TestStartIdentityEventConsumers(t *testing.T) {
+	for _, scenario := range []string{"paused", "missing", "wrong_filter", "unsafe_pending", "enabled"} {
+		t.Run(scenario, func(t *testing.T) {
+			url := startCommitteeEventsTestBroker(t)
+			js := connectCommitteeEventsTestClient(t, url)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if _, err := js.CreateStream(ctx, jetstream.StreamConfig{
+				Name: identityEventsStreamName, Subjects: []string{"lfx-events.identity.>"}, Storage: jetstream.MemoryStorage,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if scenario != "missing" {
+				filter, pending := identitySubjectFilter, 1
+				if scenario == "wrong_filter" {
+					filter = identitySubjectEmailAdded
+				}
+				if scenario == "unsafe_pending" {
+					pending = 2
+				}
+				if _, err := js.CreateConsumer(ctx, identityEventsStreamName, jetstream.ConsumerConfig{
+					Durable: identityConsumerName, FilterSubject: filter, DeliverPolicy: jetstream.DeliverNewPolicy, AckPolicy: jetstream.AckExplicitPolicy,
+					AckWait: 30 * time.Second, MaxDeliver: 1, MaxAckPending: pending,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var calls atomic.Int32
+			orig := resolveV1UserSFIDByUsernameFn
+			t.Cleanup(func() { resolveV1UserSFIDByUsernameFn = orig })
+			resolveV1UserSFIDByUsernameFn = func(context.Context, string) (string, error) {
+				calls.Add(1)
+				return "", errors.New("v1 unavailable")
+			}
+			if _, err := js.Publish(ctx, identitySubjectEmailAdded, []byte(testIdentityEnvelope)); err != nil {
+				t.Fatal(err)
+			}
+			started := startIdentityEventConsumers(ctx, js, &Config{IdentitySyncEnabled: scenario != "paused"})
+			t.Cleanup(func() {
+				for _, c := range started {
+					c.Stop()
+				}
+			})
+			if scenario != "enabled" {
+				if len(started) != 0 || calls.Load() != 0 {
+					t.Fatal("consumer must not start")
+				}
+				if scenario != "missing" {
+					c, err := js.Consumer(ctx, identityEventsStreamName, identityConsumerName)
+					if err != nil {
+						t.Fatal(err)
+					}
+					i, err := c.Info(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if i.Delivered.Consumer != 0 || i.NumPending != 1 {
+						t.Fatalf("paused/invalid consumer moved: %+v", i)
+					}
+				}
+				return
+			}
+			if len(started) != 1 {
+				t.Fatalf("started %d consumers, want 1", len(started))
+			}
+			c, err := js.Consumer(ctx, identityEventsStreamName, identityConsumerName)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for {
+				i, err := c.Info(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if i.Delivered.Consumer == 1 && i.NumAckPending == 0 && i.AckFloor.Consumer == 1 {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal("message not terminated at durable MaxDeliver 1")
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("processor calls %d, want 1", calls.Load())
+			}
+		})
+	}
+}
+
+func TestIdentityWildcardConsumerKeepsCrossSubjectOrderThroughRetry(t *testing.T) {
 	url := startCommitteeEventsTestBroker(t)
 	js := connectCommitteeEventsTestClient(t, url)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	if _, err := js.CreateStream(ctx, jetstream.StreamConfig{
-		Name: identityEventsStreamName, Subjects: []string{"lfx-events.identity.>"}, Storage: jetstream.MemoryStorage,
-	}); err != nil {
+	if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: identityEventsStreamName, Subjects: []string{"lfx-events.identity.>"}, Storage: jetstream.MemoryStorage}); err != nil {
 		t.Fatal(err)
 	}
-	durable := func(name, filter string, maxDeliver int) {
-		t.Helper()
-		if _, err := js.CreateConsumer(ctx, identityEventsStreamName, jetstream.ConsumerConfig{
-			Durable: name, FilterSubject: filter, DeliverPolicy: jetstream.DeliverNewPolicy, AckPolicy: jetstream.AckExplicitPolicy,
-			AckWait: 30 * time.Second, MaxDeliver: maxDeliver, MaxAckPending: 1,
-		}); err != nil {
-			t.Fatal(err)
-		}
+	c, err := js.CreateConsumer(ctx, identityEventsStreamName, jetstream.ConsumerConfig{Durable: identityConsumerName, FilterSubject: identitySubjectFilter, AckPolicy: jetstream.AckExplicitPolicy, MaxAckPending: 1, MaxDeliver: 5})
+	if err != nil {
+		t.Fatal(err)
 	}
-	// MaxDeliver 1: a failed first delivery is terminated at once, where the
-	// chart's 5 would NAK it for a retry in 2s.
-	durable(identityConsumerEmailAdded, identitySubjectEmailAdded, 1)
-	durable(identityConsumerEmailRemoved, identitySubjectEmailRemoved, 5)
-	durable(identityConsumerPrimaryEmailChanged, identitySubjectEmailAdded, 5) // wrong filter
-	// The meeting durable is never created, so binding it fails.
-
-	var resolveCalls atomic.Int32
-	origResolve := resolveV1UserSFIDByUsernameFn
-	t.Cleanup(func() { resolveV1UserSFIDByUsernameFn = origResolve })
-	resolveV1UserSFIDByUsernameFn = func(context.Context, string) (string, error) {
-		resolveCalls.Add(1)
-		return "", errors.New("v1 database unavailable")
-	}
-
-	for _, subject := range []string{identitySubjectEmailAdded, identitySubjectEmailRemoved, identitySubjectPrimaryEmailChanged} {
+	for _, subject := range []string{identitySubjectEmailAdded, identitySubjectMeetingEmailChanged} {
 		if _, err := js.Publish(ctx, subject, []byte(testIdentityEnvelope)); err != nil {
 			t.Fatal(err)
 		}
 	}
-
-	started := startIdentityEventConsumers(ctx, js, &Config{
-		IdentityEmailAddedSyncEnabled:   true,
-		IdentityEmailRemovedSyncEnabled: false,
-		IdentityPrimaryEmailSyncEnabled: true,
-		IdentityMeetingEmailSyncEnabled: true,
-	})
-	t.Cleanup(func() {
-		for _, c := range started {
-			c.Stop()
-		}
-	})
-	if len(started) != 1 {
-		t.Fatalf("started %d consumers, want only the email_added one", len(started))
-	}
-
-	info := func(name string) *jetstream.ConsumerInfo {
-		t.Helper()
-		c, err := js.Consumer(ctx, identityEventsStreamName, name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		i, err := c.Info(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return i
-	}
-
-	deadline := time.Now().Add(1500 * time.Millisecond)
-	for {
-		added := info(identityConsumerEmailAdded)
-		if added.Delivered.Consumer == 1 && added.NumAckPending == 0 && added.AckFloor.Consumer == 1 {
-			if added.NumRedelivered != 0 {
-				t.Fatalf("email_added redelivered %d times, want termination on delivery 1", added.NumRedelivered)
+	order := make(chan string, 3)
+	var addCalls int
+	procs := map[string]identityEventProcessor{
+		identitySubjectEmailAdded: func(context.Context, identityEvent) error {
+			order <- "add"
+			addCalls++
+			if addCalls == 1 {
+				return errIdentityRetryLater
 			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("email_added was not terminated on its first delivery: delivered=%d ack_pending=%d ack_floor=%d",
-				added.Delivered.Consumer, added.NumAckPending, added.AckFloor.Consumer)
-		}
-		time.Sleep(20 * time.Millisecond)
+			return nil
+		},
+		identitySubjectMeetingEmailChanged: func(context.Context, identityEvent) error { order <- "meeting"; return nil },
 	}
-	if n := resolveCalls.Load(); n != 1 {
-		t.Fatalf("processor ran %d times, want 1", n)
+	cc, err := c.Consume(newIdentityEventsIngestHandler(procs, 5), jetstream.PullMaxMessages(1))
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	for _, name := range []string{identityConsumerEmailRemoved, identityConsumerPrimaryEmailChanged} {
-		if i := info(name); i.Delivered.Consumer != 0 || i.NumPending != 1 {
-			t.Fatalf("%s: delivered=%d pending=%d, want its event left in the stream", name, i.Delivered.Consumer, i.NumPending)
+	defer cc.Stop()
+	for _, want := range []string{"add", "add", "meeting"} {
+		select {
+		case got := <-order:
+			if got != want {
+				t.Fatalf("got %s, want %s", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
 		}
 	}
 }

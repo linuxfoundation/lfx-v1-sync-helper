@@ -185,6 +185,38 @@ func TestEmailAddedSkipsWhenAlreadyMatching(t *testing.T) {
 	}
 }
 
+func TestEmailAddedRestoresSingleWrongPrimary(t *testing.T) {
+	for _, alreadyAdded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("already_added=%t", alreadyAdded), func(t *testing.T) {
+			v1 := &fakeIdentityV1{emails: []v1UserEmail{
+				row("a2gOld", "old@example.test", true, true, true),
+				row("a2gPrimary", "primary@example.test", false, true, true),
+			}}
+			if alreadyAdded {
+				v1.emails = append(v1.emails, row("a2gAdded", "added@example.test", false, true, true))
+			}
+			installIdentityStubs(t, v1, v2With("primary@example.test", "old@example.test", "primary@example.test", "added@example.test"), identityTestUserSFID)
+			evt := identityTestEvent(t, identityEmailData{Email: "added@example.test"})
+			if err := processEmailAdded(context.Background(), evt); err != nil {
+				t.Fatal(err)
+			}
+			if p := v1.primaries(); len(p) != 1 || p[0] != "primary@example.test" {
+				t.Fatalf("primaries = %v", p)
+			}
+			if r := v1.find("added@example.test"); r == nil || !r.Active || !r.IsVerified {
+				t.Fatalf("added row = %+v", r)
+			}
+			writes, rows := len(v1.writes), len(v1.emails)
+			if writes < 2 {
+				t.Fatalf("wrong primary was not promoted/demoted: %v", v1.writes)
+			}
+			if err := processEmailAdded(context.Background(), evt); err != nil || len(v1.writes) != writes || len(v1.emails) != rows {
+				t.Fatalf("replay err=%v writes=%v", err, v1.writes)
+			}
+		})
+	}
+}
+
 func TestEmailAddedStaleWhenNoLongerVerifiedInV2(t *testing.T) {
 	v1 := &fakeIdentityV1{emails: []v1UserEmail{row("a2g1", "jdoe@example.test", true, true, true)}}
 	installIdentityStubs(t, v1, v2With("jdoe@example.test", "jdoe@example.test"), identityTestUserSFID)

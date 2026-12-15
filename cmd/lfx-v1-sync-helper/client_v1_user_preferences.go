@@ -13,7 +13,7 @@ import (
 )
 
 // v1 user-service email-preference routes used by the meeting-invitation
-// handler (lfx-self-serve-ops#2073).
+// handler.
 
 // v1MeetingPreferenceType is the preference type that holds a user's
 // meeting-invitation address.

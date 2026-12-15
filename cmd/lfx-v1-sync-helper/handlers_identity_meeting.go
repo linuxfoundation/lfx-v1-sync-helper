@@ -13,10 +13,10 @@ import (
 )
 
 // processMeetingEmailChanged applies lfx-events.identity.meeting_email_changed
-// to the user's v1 Meeting email preference (lfx-self-serve-ops#2073).
+// to the user's v1 Meeting email preference.
 //
 // Unlike the email handlers it does not re-read v2: no internal read of the v2
-// meeting address exists yet (lfx-self-serve-ops#2128). Events are applied in
+// meeting address exists yet. Events are applied in
 // stream order (the consumer has MaxAckPending 1), and nothing is written when
 // v1 already matches, so a replay emits no preference event to ITX.
 //

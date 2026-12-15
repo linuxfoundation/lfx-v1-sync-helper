@@ -1036,10 +1036,9 @@ func main() {
 
 	logger.With("stream", committeeEventsStreamName, "consumer", committeeEventsConsumerName).Info("committee-events consumer started")
 
-	// Identity events (lfx-self-serve-ops#2073): one durable NACK Consumer per
-	// lfx-events.identity.* email subject, each started only when its
-	// IDENTITY_*_SYNC_ENABLED flag is set. A consumer that cannot be bound is
-	// logged and skipped so the other subscriptions stay up.
+	// Identity events: one wildcard durable NACK Consumer, started only when
+	// IDENTITY_SYNC_ENABLED is set. Bind failures are logged and skipped so
+	// the other subscriptions stay up.
 	identityConsumerCtxs := startIdentityEventConsumers(ctx, jsContext, cfg)
 	defer func() {
 		for _, consumeCtx := range identityConsumerCtxs {

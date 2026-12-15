@@ -603,30 +603,32 @@ sequenceDiagram
 
 The service consumes the auth service's identity events (`lfx-events.identity.*`, stream `identity_events`, contract in lfx-v2-auth-service `docs/events/identity.md`) and writes v2 email changes to the v1 user-service with its own M2M client. This replaces the Self Serve write-back of v1 emails.
 
-Each event type has its own durable NACK `Consumer`, defined in this chart (`natsResources.identity_events_consumers`), and its own enable flag (default `"false"`):
+One durable NACK `Consumer`, `v1-sync-helper-identity`, is defined in this chart (`natsResources.identity_events_consumers`) with filter `lfx-events.identity.*`. `IDENTITY_SYNC_ENABLED` starts it (default `"false"`). It dispatches these events:
 
-| Flag | Consumer | Filter subject | v1 change |
-| --- | --- | --- | --- |
-| `IDENTITY_EMAIL_ADDED_SYNC_ENABLED` | `v1-sync-helper-identity-email-added` | `lfx-events.identity.email_added` | Inserts or reactivates the email (active, verified); first restores v2's verified primary if v1 differs, even when the added address already matches |
-| `IDENTITY_EMAIL_REMOVED_SYNC_ENABLED` | `v1-sync-helper-identity-email-removed` | `lfx-events.identity.email_removed` | Deactivates the alternate email; first ensures v1 has exactly v2's active, verified primary when available, including retries after the removed row was already demoted |
-| `IDENTITY_PRIMARY_EMAIL_SYNC_ENABLED` | `v1-sync-helper-identity-primary-email-changed` | `lfx-events.identity.primary_email_changed` | Promotes the new primary and demotes every other primary row |
-| `IDENTITY_MEETING_EMAIL_SYNC_ENABLED` | `v1-sync-helper-identity-meeting-email-changed` | `lfx-events.identity.meeting_email_changed` | Sets, changes or deletes the `Meeting` email preference |
+| Event | v1 change |
+| --- | --- |
+| `email_added` | Inserts or reactivates the email (active, verified); first restores v2's verified primary if v1 differs, even when the added address already matches |
+| `email_removed` | Deactivates the alternate email; first ensures v1 has exactly v2's active, verified primary when available, including retries after the removed row was already demoted |
+| `primary_email_changed` | Promotes the new primary and demotes every other primary row |
+| `meeting_email_changed` | Sets, changes or deletes the `Meeting` email preference |
 
-Each consumer delivers one event at a time (`maxAckPending: 1`), in stream order. The email handlers re-read the user's current v2 emails from the auth service before writing, and write only what v1 is missing, so a replayed or late event changes nothing. A transient failure is retried with a delay (2s, 10s, 30s) up to five deliveries, then logged at ERROR and terminated. A v1 user-service 400 counts as transient, because user-service also returns 400 for its own database errors; other 4xx responses except 401, 404, 408 and 429 terminate the event at once. Logs identify the user by a hash of the Auth0 subject, never by email address.
+The consumer delivers one event at a time (`maxAckPending: 1`) across all event types, preserving stream order even through delayed retries. Startup checks the wildcard filter and `maxAckPending: 1`; invalid or missing durables are logged at ERROR and not started. The binary never creates or updates consumers. Events with no handler are expected on the wildcard and are DEBUG-logged and ACKed. The email handlers re-read the user's current v2 emails before writing, and write only what v1 is missing, so a replayed or late event changes nothing. A transient failure is retried with a delay (2s, 10s, 30s) up to five deliveries, then logged at ERROR and terminated. A v1 user-service 400 counts as transient because user-service also returns 400 for database errors; other 4xx responses except 401, 404, 408 and 429 terminate at once. Logs identify the user by a hash of the Auth0 subject, never by email address.
 
 **Zero-primary recovery.** If the verified v2 primary is missing in v1 and v1 has no primary, the helper first promotes an existing active, verified v1 address that is also verified in current v2 state by SFID. It then inserts and promotes the target and demotes the temporary primary. The bulk email route resets unknown addresses' primary flags and cannot create the first primary. With no eligible existing row (including an empty roster), the handler retries without writing; exhausted deliveries need manual repair. Each write can be retried from fresh v1 state; an add retry completes primary convergence before returning, even when a previous attempt left a temporary primary, an already-inserted target or multiple primaries after a failed demotion. With zero or multiple v1 primaries but no verified v2 primary, it retries without writing.
 
-**Pausing.** A handler whose flag is `"false"` does not bind its consumer, so the consumer keeps its position and its events wait in the stream. Enabling the flag again applies them in order. The stream keeps events for 7 days: resume a paused handler within 7 days, or the oldest events are lost. Changing a flag restarts the pod.
+**Pausing.** With `IDENTITY_SYNC_ENABLED="false"`, the consumer is not bound and retains its position. Enabling it applies waiting events in stream order. Resume within the stream's 7-day retention or the oldest events are lost. Changing either flag restarts the pod.
 
 **Rollout:**
 
-1. Deploy with all four flags `"false"`. The consumers are created with `deliverPolicy: new`, so they start at the first event published after they exist; earlier drift is not replayed.
-2. Enable the remove, primary and meeting handlers.
-3. Enable the add handler only at the Self Serve cutover (lfx-self-serve-ops#2145), when Self Serve stops writing v1 emails itself. Until then both would add the same row. The add consumer then works through every `email_added` event since step 1, so pause the meeting handler first and enable it again once the add consumer has no pending events. A meeting change waits for its address's v1 row and is terminated after five deliveries (about 72s).
+1. Deploy with `IDENTITY_SYNC_ENABLED="false"`. The durable is created with `deliverPolicy: new`; events predating its creation are not replayed.
+2. After confirming the go-live prerequisites, enable sync with `IDENTITY_SYNC_IGNORE_EMAIL_ADDS="true"` while Self Serve still writes v1 emails. Add events are ACKed without reads or writes; remove, primary and meeting events are processed normally.
+3. At the Self Serve cutover (lfx-self-serve-ops#2145), clear `IDENTITY_SYNC_IGNORE_EMAIL_ADDS`. Skipped additions do not catch up; alignment remediation (lfx-self-serve-ops#1233) covers existing drift. Alternatively, enable sync with the ignore flag false together with the Self Serve cutover.
+
+The single consumer removes the cross-consumer add backlog race: no meeting-handler pause/drain step is needed. A missing or unverified v1 address can still make a meeting event exhaust its bounded retries, for example after a failed add or existing drift. Before upgrading an environment that already ran the four old durables, stop its old helper pods and reconcile their pending/failed events before enabling the new durable. Those retained old consumers must not be consumed alongside the new one; a new durable does not inherit their positions.
 
 **Go-live prerequisites:** the auth service publishes the identity events in the environment (lfx-v2-auth-service PR #132); this service's NATS user may consume the `identity_events` stream (lfx-self-serve-ops#1184); and the v1 user-service authorizes this service's M2M client for the email and preference routes.
 
-Keep `app.replicas` at 1: the per-user lock that stops two handlers writing the same user at once is per process.
+Keep `app.replicas` at 1: the per-user lock is per process, and multiple processes sharing a durable can overlap on redelivery. Cross-replica serialization is required before scaling out.
 
 ### Combined sequence diagram
 
