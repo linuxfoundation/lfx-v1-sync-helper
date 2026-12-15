@@ -346,7 +346,13 @@ func checkMeetingEmailSkipLogs(t *testing.T, logged string) {
 		username, _ := record["username"].(string)
 		fields, actionable := want[username]
 		if !actionable {
-			if _, present := record["v1_meeting_email"]; present {
+			outcome, _ := record["outcome"].(string)
+			if outcome == "would_write" || outcome == "written" {
+				// Planned and completed writes carry the written value only.
+				if got := record["v1_meeting_email"]; got != username+"@example.org" {
+					t.Errorf("%s %s log v1_meeting_email = %v, want %q", username, outcome, got, username+"@example.org")
+				}
+			} else if _, present := record["v1_meeting_email"]; present {
 				t.Errorf("non-actionable log includes v1 address: %v", record)
 			}
 			if _, present := record["auth0_meeting_email"]; present {

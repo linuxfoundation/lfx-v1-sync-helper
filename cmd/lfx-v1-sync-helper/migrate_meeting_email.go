@@ -332,7 +332,8 @@ func (r meetingEmailMigrationResult) logFields() []any {
 // username in path, paced by auth0RateLimiter and bounded per user by
 // syncUserTimeout, like syncUsersFromFile. A failed user is logged and counted
 // without stopping the batch; the caller exits non-zero when any user failed.
-// Actionable skips are logged on dry runs too, for review before a live run.
+// Actionable skips are logged on dry runs too, for review before a live run,
+// and would_write and written lines carry the value being written.
 func migrateMeetingEmailsFromFile(ctx context.Context, path string, dryRun bool) (res meetingEmailMigrationResult, err error) {
 	res.outcomes = map[meetingEmailOutcome]int{}
 
@@ -375,9 +376,14 @@ func migrateMeetingEmailsFromFile(ctx context.Context, path string, dryRun bool)
 		case row.Blocked && row.Outcome == meetingEmailWouldWrite:
 			res.wouldWriteBlocked++
 		}
-		if row.Outcome.reportable() {
+		switch {
+		case row.Outcome.reportable():
 			res.reported++
 			log = log.With("v1_meeting_email", row.V1MeetingEmail, "auth0_meeting_email", row.Auth0MeetingEmail)
+		case row.Outcome == meetingEmailWouldWrite || row.Outcome == meetingEmailWritten:
+			// The planned or written value, so a dry-run review sees what each
+			// write would set, not only whom it touches.
+			log = log.With("v1_meeting_email", row.V1MeetingEmail)
 		}
 		log.With("outcome", string(row.Outcome), "blocked", row.Blocked).
 			InfoContext(ctx, "meeting email migration: user")
