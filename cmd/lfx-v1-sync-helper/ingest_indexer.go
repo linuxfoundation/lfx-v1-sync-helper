@@ -283,9 +283,22 @@ func processCommitteeMemberIndexingEvent(ctx context.Context, subject string, da
 			}
 			memberSFID = target.ContactSFID
 		}
+		data := body.Data
+		if isCommitteeEventRedelivery(ctx) {
+			current, err := refreshCommitteeMemberUpdateData(ctx, event.ObjectID, body.Data)
+			if err != nil {
+				return err
+			}
+			if current == nil {
+				logger.With("member_uid", event.ObjectID, "committee_sfid", committeeSFID).
+					InfoContext(ctx, "committee member no longer exists in v2, skipping redelivered update sync")
+				return nil // permanent: the member's delete event syncs v1
+			}
+			data = current
+		}
 		logger.With("member_uid", event.ObjectID, "member_sfid", memberSFID, "committee_sfid", committeeSFID, "project_sfid", projectSFID).
 			InfoContext(ctx, "committee member updated in v2 — syncing to v1")
-		return syncCommitteeMemberUpdateToV1(ctx, event.ObjectID, projectSFID, committeeSFID, memberSFID, recordSFID, body.Data)
+		return syncCommitteeMemberUpdateToV1(ctx, event.ObjectID, projectSFID, committeeSFID, memberSFID, recordSFID, data)
 
 	case "deleted":
 		// Suppress the indexer echo of our own v1→v2 DELETE at the
@@ -1096,6 +1109,27 @@ func syncCommitteeMemberUpdateToV1(ctx context.Context, memberUID, projectSFID, 
 	}
 	log.InfoContext(ctx, "successfully updated committee member in v1 from indexer event")
 	return nil
+}
+
+// refreshCommitteeMemberUpdateData returns the member's current v2 state, in
+// the indexer event body shape, for a redelivered update event
+// (withCommitteeEventRedelivery). A NAK lets newer events for the same member
+// run first (the org resolution retry waits committeeEventsMappingRetryDelay
+// twice), so PATCHing v1 from the redelivered body could overwrite a newer
+// edit's title, role and voting fields with older values; the no-op check
+// cannot catch it, because it is bypassed while the newer PATCH is fresh.
+// The current state is read like the create path's (currentMemberCreateData),
+// which yields the same PATCH fields as the event body. It returns nil, nil
+// when the member no longer exists in v2. An event without a committee_uid
+// cannot be re-read and keeps its body.
+func refreshCommitteeMemberUpdateData(ctx context.Context, memberUID string, eventData map[string]any) (map[string]any, error) {
+	committeeUID, _ := eventData["committee_uid"].(string)
+	if committeeUID == "" {
+		logger.With("member_uid", memberUID).
+			WarnContext(ctx, "no committee_uid in redelivered committee member update, syncing from the event body")
+		return eventData, nil
+	}
+	return readMemberCreateData(ctx, committeeUID, memberUID)
 }
 
 func mapV2MemberUpdatePayload(ctx context.Context, data map[string]any) (projectServiceCommitteeMemberUpdate, error) {

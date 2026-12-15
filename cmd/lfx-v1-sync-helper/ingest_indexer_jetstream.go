@@ -86,6 +86,9 @@ func newCommitteeEventsIngestHandler(committeeProc, memberProc, settingsProc com
 		if finalDelivery {
 			ctx = withFinalCommitteeEventDelivery(ctx)
 		}
+		if finalDelivery || (metadataErr == nil && metadata != nil && metadata.NumDelivered > 1) {
+			ctx = withCommitteeEventRedelivery(ctx)
+		}
 
 		var procErr error
 		switch {
@@ -181,6 +184,24 @@ func withFinalCommitteeEventDelivery(ctx context.Context) context.Context {
 func isFinalCommitteeEventDelivery(ctx context.Context) bool {
 	final, _ := ctx.Value(finalCommitteeEventDeliveryKey{}).(bool)
 	return final
+}
+
+type committeeEventRedeliveryKey struct{}
+
+// withCommitteeEventRedelivery marks ctx as processing a committee-events
+// message that was delivered before (NumDelivered > 1), or that is on its
+// final delivery. A NAK, delayed or not, lets later messages run first, so
+// the message's body may be older than the resource's current state; see
+// refreshCommitteeMemberUpdateData.
+func withCommitteeEventRedelivery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, committeeEventRedeliveryKey{}, true)
+}
+
+// isCommitteeEventRedelivery reports whether ctx came from
+// withCommitteeEventRedelivery.
+func isCommitteeEventRedelivery(ctx context.Context) bool {
+	redelivery, _ := ctx.Value(committeeEventRedeliveryKey{}).(bool)
+	return redelivery
 }
 
 // committeeEventsIngestHandler is the production JetStream handler for the committee-events stream.

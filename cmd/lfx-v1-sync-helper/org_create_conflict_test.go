@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -573,4 +574,116 @@ func TestSyncCommitteeMemberUpdateToV1OrgFallbackKeepsAccount(t *testing.T) {
 		t.Fatalf("syncCommitteeMemberUpdateToV1: %v", err)
 	}
 	assertMemberPatch(t, h, map[string]any{"Email": "first.last@example.com"})
+}
+
+// TestRedeliveredMemberUpdateDoesNotOverwriteNewerEdit covers an older update
+// event (edit A) that is redelivered after a newer edit (B) already reached
+// v2 and v1. A NAK, such as the delayed one an org resolution failure gets,
+// lets B's event run first. On a redelivery, and on the final delivery that
+// syncs without an organization, the PATCH must carry the member's current
+// v2 state, not A's body. The first delivery still PATCHes from the body.
+func TestRedeliveredMemberUpdateDoesNotOverwriteNewerEdit(t *testing.T) {
+	const (
+		projectSFID   = "a0a000000000001AAA"
+		committeeSFID = "a0a000000000002AAA"
+		contactSFID   = "lfContactSFID00002"
+		orgSFID       = "001000000000009AAA"
+	)
+	staleBody := map[string]any{
+		"Email": "first.last@example.com", "Title": "Old Title", "Role": "Old Role", "RoleStartDate": "", "RoleEndDate": "",
+		"VotingStatus": "Voting Rep", "VotingStartDate": "", "VotingEndDate": "",
+	}
+	currentBody := map[string]any{
+		"Email": "first.last@example.com", "Title": "New Title", "Role": "New Role", "RoleStartDate": "", "RoleEndDate": "",
+		"VotingStatus": "Alternate Voting Rep", "VotingStartDate": "", "VotingEndDate": "",
+	}
+	withOrg := func(body map[string]any) map[string]any {
+		out := map[string]any{"OrganizationID": orgSFID}
+		for k, v := range body {
+			out[k] = v
+		}
+		return out
+	}
+	tests := []struct {
+		name       string
+		deliveries uint64
+		createErr  error
+		deleted    bool
+		wantBody   map[string]any // nil: no PATCH
+	}{
+		{name: "first delivery PATCHes the event body", deliveries: 1, wantBody: withOrg(staleBody)},
+		{name: "retry PATCHes the current v2 member", deliveries: 2, wantBody: withOrg(currentBody)},
+		{name: "final delivery fallback PATCHes the current v2 member", deliveries: 3, createErr: createStatusErr(http.StatusConflict, conflictBodyName), wantBody: currentBody},
+		{name: "retry of a member deleted in v2 is skipped", deliveries: 2, deleted: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := setupSyncTest(t, http.StatusOK, `{}`)
+			captureLogs(t)
+			stubOrgResolution(t, tt.createErr, nil, nil)
+			h.seed(t, "committee_member.uid."+conflictTestMemberUID, projectSFID+":"+committeeSFID+":"+contactSFID)
+			fetches := 0
+			readMemberCreateData = currentMemberCreateData
+			fetchMemberForCreate = func(_ context.Context, committeeUID, uid string) (*committeeservice.CommitteeMemberFullWithReadonlyAttributes, string, error) {
+				fetches++
+				if committeeUID != conflictTestCommitteeUID || uid != conflictTestMemberUID {
+					t.Errorf("fetched member %s/%s, want %s/%s", committeeUID, uid, conflictTestCommitteeUID, conflictTestMemberUID)
+				}
+				if tt.deleted {
+					return nil, "", &committeeservice.NotFoundError{Message: "gone"}
+				}
+				// Edit B: the current v2 member.
+				member := &committeeservice.CommitteeMemberFullWithReadonlyAttributes{
+					UID: ptr(uid), CommitteeUID: ptr(committeeUID), Email: ptr("first.last@example.com"),
+					FirstName: ptr("First"), LastName: ptr("Last"), JobTitle: ptr("New Title"),
+					Organization: &struct {
+						ID      *string
+						Name    *string
+						Website *string
+					}{Name: ptr("Example Org"), Website: ptr("https://example.com")},
+				}
+				member.Role = &struct {
+					Name      string
+					StartDate *string
+					EndDate   *string
+				}{Name: "New Role"}
+				member.Voting = &struct {
+					Status    string
+					StartDate *string
+					EndDate   *string
+				}{Status: "Alternate Voting Rep"}
+				return member, "2", nil
+			}
+
+			// Edit A: the redelivered event body.
+			data := conflictTestMemberEventData()
+			data["job_title"] = "Old Title"
+			data["role"] = map[string]any{"name": "Old Role"}
+			data["voting"] = map[string]any{"status": "Voting Rep"}
+			body, err := json.Marshal(indexingEventBody{Data: data})
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, err := json.Marshal(indexingEvent{ObjectID: conflictTestMemberUID, ObjectType: string(markerResourceCommitteeMember), Action: "updated", Body: body})
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg := &fakeMsg{subject: "lfx.committee_member.updated", data: payload, deliveries: tt.deliveries}
+			newCommitteeEventsIngestHandler(processCommitteeIndexingEvent, processCommitteeMemberIndexingEvent, processCommitteeSettingsIndexingEvent)(msg)
+
+			if msg.ackCalls != 1 || msg.nakCalls != 0 {
+				t.Fatalf("ack=%d nak=%d; want ACK", msg.ackCalls, msg.nakCalls)
+			}
+			if wantFetches := map[bool]int{false: 0, true: 1}[tt.deliveries > 1]; fetches != wantFetches {
+				t.Errorf("v2 member fetches = %d, want %d", fetches, wantFetches)
+			}
+			if tt.wantBody == nil {
+				if requests := h.recordedRequests(); len(requests) != 0 {
+					t.Fatalf("requests = %+v; want none", requests)
+				}
+				return
+			}
+			assertMemberPatch(t, h, tt.wantBody)
+		})
+	}
 }
