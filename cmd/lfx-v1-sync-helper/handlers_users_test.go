@@ -516,11 +516,10 @@ func TestHandleAlternateEmailDelete(t *testing.T) {
 			rows:       []alternateEmailRow{inactiveRow(emailSfid, kvOldEmail), activeRow(otherSfid, "ALT@example.com")},
 		},
 		{
-			name:            "own sfid still active in a lagging replica → unlink",
-			v1Data:          payload(kvEmail),
-			userResult:      &V1User{Username: username},
-			rows:            []alternateEmailRow{activeRow(emailSfid, kvEmail)},
-			wantUnlinkEmail: kvEmail,
+			name:       "own sfid reactivated on primary before redelivery → preserve identity",
+			v1Data:     payload(kvEmail),
+			userResult: &V1User{Username: username},
+			rows:       []alternateEmailRow{activeRow(emailSfid, kvEmail)},
 		},
 		{
 			name:            "address on another inactive row → unlink",
@@ -750,10 +749,9 @@ func TestHandleAlternateEmailUpdateWithdrawal(t *testing.T) {
 			wantRetry: true,
 		},
 		{
-			// Without sfid the record id comes from the key, as in
-			// handleResourceDelete, so the event's own row (still active in
-			// a lagging replica) does not block the unlink.
-			name: "withdrawal without sfid → own row from key ignored, unlink",
+			// A missing payload sfid still recovers its diagnostic ID from
+			// the key; current primary ownership, including this row, wins.
+			name: "withdrawal without sfid → reactivated own row protected",
 			key:  "salesforce-alternate_email__c." + emailSfid,
 			v1Data: map[string]any{
 				"leadorcontactid":            userSfid,
@@ -766,7 +764,6 @@ func TestHandleAlternateEmailUpdateWithdrawal(t *testing.T) {
 				IsActive:     nullBool(true),
 				IsVerified:   nullBool(true),
 			}},
-			wantUnlinkEmail: "a@b.c",
 		},
 	}
 

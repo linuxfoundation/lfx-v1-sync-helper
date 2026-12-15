@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -388,5 +389,31 @@ func TestWithdrawalReplicaMissPreservesUnverifiedReplacement(t *testing.T) {
 	}
 	if _, err := collectWithdrawnEmailAddresses(t.Context(), "user-id"); err == nil {
 		t.Fatal("missing primary must fail cleanup despite empty replica")
+	}
+}
+
+func TestWithdrawalSameRowReactivationBeforeRedelivery(t *testing.T) {
+	for _, verified := range []bool{false, true} {
+		for _, withdrawnAgain := range []bool{false, true} {
+			t.Run(fmt.Sprintf("verified=%v/withdrawn-again=%v", verified, withdrawnAgain), func(t *testing.T) {
+				withdrawalTestDeps(t)
+				const email = "restored@example.com"
+				lookupMergedUserFn = func(context.Context, string) (*V1User, error) { return &V1User{Username: "alice"}, nil }
+				getPrimaryAlternateEmailsForUserFn = func(context.Context, string) ([]alternateEmailRow, error) {
+					return []alternateEmailRow{{SFID: "own", IsActive: nullBool(!withdrawnAgain), IsVerified: nullBool(verified), EmailAddress: nullString(email)}}, nil
+				}
+				auth0Users = &fakeAuth0Users{users: map[string]*management.User{mapUsernameToAuthSub("alice"): {ID: auth0.String(mapUsernameToAuthSub("alice"))}}}
+				unlinked := false
+				unlinkEmailIdentityFn = func(context.Context, *management.User, string) error { unlinked = true; return nil }
+				if handleAlternateEmailDelete(t.Context(), "salesforce-alternate_email__c.own", "own", map[string]any{
+					"leadorcontactid": "user-id", "alternate_email_address__c": email + ".old",
+				}) {
+					t.Fatal("unexpected retry")
+				}
+				if unlinked != withdrawnAgain {
+					t.Fatalf("unlinked=%v, withdrawn again=%v", unlinked, withdrawnAgain)
+				}
+			})
+		}
 	}
 }

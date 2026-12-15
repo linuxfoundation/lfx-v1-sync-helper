@@ -213,7 +213,7 @@ func handleAlternateEmailUpdate(ctx context.Context, key string, v1Data map[stri
 		emailSfid, _ := v1Data["sfid"].(string)
 		if emailSfid == "" {
 			// handleResourceDelete takes the record id from the key; do the
-			// same so the active-row guard can still ignore the event's own row.
+			// same so withdrawal diagnostics retain the email row ID.
 			_, emailSfid, _ = strings.Cut(key, ".")
 		}
 		logger.With("key", key, "email_sfid", emailSfid, "old_domain", isOld).
@@ -307,9 +307,8 @@ var getPrimaryAlternateEmailsForUserFn = dbGetPrimaryAlternateEmailsForUser
 //
 // The identity was linked under the address the row held before it was
 // withdrawn, so a trailing ".old" is stripped before the unlink. The unlink is
-// skipped when another active row of the same user (any row other than this
-// event's own sfid, which a lagging replica may still show as active) holds
-// that address, since the user still owns it.
+// skipped when any active primary-verified row of the same user holds that
+// address, including the event's own row reactivated before redelivery.
 //
 // The message is ACKed once the identity is confirmed gone or never linked:
 // unlinked, not linked (idempotent miss), primary row, address still active
@@ -382,9 +381,9 @@ func handleAlternateEmailDelete(ctx context.Context, key, emailSfid string, v1Da
 			ErrorContext(ctx, "cannot verify current alternate email ownership, requesting retry")
 		return true
 	}
-	if otherSfid, held := addressHeldByOtherActiveRow(rows, emailSfid, linkedAddr); held {
+	if otherSfid, held := addressHeldByOtherActiveRow(rows, "", linkedAddr); held {
 		logger.With("key", key, "email_sfid", emailSfid, "user_sfid", userSfid, "active_email_sfid", otherSfid).
-			DebugContext(ctx, "withdrawn alternate email address still active on another primary-verified row, skipping Auth0 unlink")
+			DebugContext(ctx, "withdrawn alternate email address still active on a primary-verified row, skipping Auth0 unlink")
 		return false
 	}
 
