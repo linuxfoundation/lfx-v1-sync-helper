@@ -60,6 +60,15 @@ var (
 	// final delivery the member is synced without an organization instead
 	// (see resolveOrgIDFromEventData).
 	errV1OrgCreateConflict = errors.New("org already exists")
+
+	// errV1OrgSearchFailed marks a v1 platform database error while
+	// resolving an org: the live account lookup of an SFID-shaped id, the
+	// domain search before a create, or the re-search after a create
+	// conflict. The committee-events consumer retries it with the same
+	// delayed NAK as errV1OrgCreateFailed, so a short database outage does
+	// not use up every delivery in seconds; on the final delivery the member
+	// is synced without an organization (see resolveOrgIDFromEventData).
+	errV1OrgSearchFailed = errors.New("org search failed")
 )
 
 // V1User represents a user from the v1-objects KV bucket. Used for both salesforce-merged_user (b2c)
@@ -453,12 +462,13 @@ func clearbitConflictName(message string) string {
 // with is searched for the way the Organization Service checks uniqueness
 // (findV1OrgAfterCreateConflict). If it is still not found the error wraps
 // errV1OrgCreateConflict as well as errV1OrgCreateFailed. A concurrent create
-// of the same org and any other create failure wrap errV1OrgCreateFailed.
+// of the same org and any other create failure wrap errV1OrgCreateFailed. A
+// database error in either search wraps errV1OrgSearchFailed.
 func resolveV1OrgID(ctx context.Context, name, website string) (string, error) {
 	if website != "" {
 		accountSFID, err := searchV1B2CAccountByDomainFn(ctx, normalizeDomain(website))
 		if err != nil {
-			return "", fmt.Errorf("org search failed: %w", err)
+			return "", fmt.Errorf("%w: %w", errV1OrgSearchFailed, err)
 		}
 		if accountSFID != "" {
 			return accountSFID, nil
@@ -481,7 +491,7 @@ func resolveV1OrgID(ctx context.Context, name, website string) (string, error) {
 	}
 	accountSFID, findErr := findV1OrgAfterCreateConflict(ctx, name, website, clearbitConflictName(conflict.message()))
 	if findErr != nil {
-		return "", fmt.Errorf("org search after create conflict failed: %w", findErr)
+		return "", fmt.Errorf("%w after create conflict: %w", errV1OrgSearchFailed, findErr)
 	}
 	if accountSFID != "" {
 		return accountSFID, nil
@@ -640,10 +650,18 @@ func isIndividualPlaceholderAccount(sfid string) bool {
 	return slices.Contains(v1IndividualPlaceholderAccountSFIDs, sfid)
 }
 
-// normalizeAccountSFID trims an account SFID and normalizes it to 18 chars
-// when it is a valid Salesforce ID.
+// normalizeAccountSFID trims an account SFID and expands a 15-char
+// Salesforce ID to its 18-char form. Any other value, including every
+// 18-char ID, is returned trimmed but otherwise unchanged:
+// sfidvalidator.Normalize18 recomputes the last three characters of an
+// 18-char ID, which rewrites an Organization Service account id ("lf" + 16
+// random alphanumerics, no Salesforce checksum) into an id no
+// salesforce.account row has.
 func normalizeAccountSFID(accountSFID string) string {
 	id := strings.TrimSpace(accountSFID)
+	if len(id) != 15 {
+		return id
+	}
 	if normalized, err := sfidvalidator.Normalize18(id); err == nil {
 		return normalized
 	}
@@ -662,7 +680,7 @@ func lookupLiveV1B2CAccountSFID(ctx context.Context, accountSFID string) (string
 	if id == "" || isIndividualPlaceholderAccount(id) {
 		return "", nil
 	}
-	row, err := dbLookupB2CAccountBySFID(ctx, id)
+	row, err := lookupB2CAccountBySFIDFn(ctx, id)
 	if err != nil {
 		return "", err
 	}

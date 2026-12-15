@@ -603,8 +603,8 @@ const accountOrgCreateConflictLimit = 100
 // Organization Service org create conflicts with, using its uniqueness
 // checks: isdeleted false, any record type, and website or account_domain__c
 // equal (as v1OrgServiceTrimmedWebsiteSQL) to trimmedWebsite, or name equal
-// case-insensitively to one of names. excludeSFIDs are left out. Oldest
-// first.
+// case-insensitively to one of names. excludeSFIDs are left out. Website
+// matches come first, then oldest first; see orgCreateConflictQuery.
 func dbFindAccountsForOrgCreateConflict(ctx context.Context, trimmedWebsite string, names, excludeSFIDs []string) ([]accountRow, error) {
 	lowerNames := make([]string, 0, len(names))
 	for _, name := range names {
@@ -618,7 +618,21 @@ func dbFindAccountsForOrgCreateConflict(ctx context.Context, trimmedWebsite stri
 	var rows []accountRow
 	qCtx, cancel := withQueryTimeout(ctx)
 	defer cancel()
-	q := b2cAccountSelect(&rows).
+	err := orgCreateConflictQuery(b2cAccountSelect(&rows), trimmedWebsite, lowerNames, excludeSFIDs).Scan(qCtx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query b2c accounts for org create conflict: %w", err)
+	}
+	return rows, nil
+}
+
+// orgCreateConflictQuery adds dbFindAccountsForOrgCreateConflict's filter,
+// order and limit to q, a select over salesforce.account AS a. lowerNames
+// must already be trimmed and lowercased. Website matches are ordered first,
+// before the limit, so name-only matches cannot crowd out the website match
+// findV1OrgAfterCreateConflict ranks first; within each group rows are
+// oldest first, then by sfid.
+func orgCreateConflictQuery(q *bun.SelectQuery, trimmedWebsite string, lowerNames, excludeSFIDs []string) *bun.SelectQuery {
+	q = q.
 		Where("a.isdeleted = false").
 		WhereGroup(" AND ", func(q *bun.SelectQuery) *bun.SelectQuery {
 			if trimmedWebsite != "" {
@@ -634,15 +648,14 @@ func dbFindAccountsForOrgCreateConflict(ctx context.Context, trimmedWebsite stri
 	if len(excludeSFIDs) > 0 {
 		q = q.Where("a.sfid NOT IN (?)", bun.List(excludeSFIDs))
 	}
-	err := q.
+	if trimmedWebsite != "" {
+		q = q.OrderExpr("("+v1OrgServiceTrimmedWebsiteSQL("a.website")+" = ? OR "+
+			v1OrgServiceTrimmedWebsiteSQL("a.account_domain__c")+" = ?) DESC NULLS LAST", trimmedWebsite, trimmedWebsite)
+	}
+	return q.
 		OrderExpr("a.createddate ASC NULLS LAST").
 		OrderExpr("a.sfid ASC").
-		Limit(accountOrgCreateConflictLimit).
-		Scan(qCtx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query b2c accounts for org create conflict: %w", err)
-	}
-	return rows, nil
+		Limit(accountOrgCreateConflictLimit)
 }
 
 // emailRowIsActive reports whether an alternate email row is usable: active

@@ -186,7 +186,11 @@ func currentMemberCreateData(ctx context.Context, committeeUID, uid string) (map
 		}
 		return *value
 	}
+	// uid and committee_uid match the indexer event body, so logs written
+	// from this data (such as the final-delivery org fallback WARN) name the
+	// member on the create path too.
 	data := map[string]any{
+		"uid": uid, "committee_uid": committeeUID,
 		"email": text(member.Email), "first_name": text(member.FirstName),
 		"last_name": text(member.LastName), "job_title": text(member.JobTitle),
 		"status": member.Status, "appointed_by": member.AppointedBy, "voting": nil,

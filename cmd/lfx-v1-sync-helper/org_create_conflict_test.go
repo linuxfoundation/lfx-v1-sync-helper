@@ -9,12 +9,16 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	committeeservice "github.com/linuxfoundation/lfx-v2-committee-service/gen/committee_service"
+	"github.com/uptrace/bun"
 )
 
 const (
@@ -181,6 +185,129 @@ func TestV1OrgServiceTrimmedWebsiteSQL(t *testing.T) {
 	}
 }
 
+// TestOrgCreateConflictQueryOrdersWebsiteMatchesFirst pins the conflict
+// query: website matches are ordered before the limit, so name-only matches
+// cannot crowd them out, and the website comparison trims no whitespace,
+// like the Organization Service.
+func TestOrgCreateConflictQueryOrdersWebsiteMatchesFirst(t *testing.T) {
+	db := testBunDB(t)
+	base := func() *bun.SelectQuery {
+		return db.NewSelect().ColumnExpr("a.sfid").TableExpr("salesforce.account AS a")
+	}
+	trimmed := func(column string) string {
+		return `RTRIM(REPLACE(REPLACE(REPLACE(` + column + `, 'https://', ''), 'http://', ''), 'www.', ''), '/')`
+	}
+	got := orgCreateConflictQuery(base(), "example.com", []string{"example org"}, []string{"001000000000001AAA"}).String()
+	want := `SELECT a.sfid FROM salesforce.account AS a WHERE (a.isdeleted = false) AND ((` +
+		trimmed("a.website") + ` = 'example.com') OR (` + trimmed("a.account_domain__c") + ` = 'example.com') OR (lower(a.name) IN ('example org'))) ` +
+		`AND (a.sfid NOT IN ('001000000000001AAA')) ` +
+		`ORDER BY (` + trimmed("a.website") + ` = 'example.com' OR ` + trimmed("a.account_domain__c") + ` = 'example.com') DESC NULLS LAST, ` +
+		`a.createddate ASC NULLS LAST, a.sfid ASC LIMIT 100`
+	if got != want {
+		t.Errorf("query =\n%s\nwant\n%s", got, want)
+	}
+
+	got = orgCreateConflictQuery(base(), "", []string{"example org"}, nil).String()
+	want = `SELECT a.sfid FROM salesforce.account AS a WHERE (a.isdeleted = false) AND ((lower(a.name) IN ('example org'))) ` +
+		`ORDER BY a.createddate ASC NULLS LAST, a.sfid ASC LIMIT 100`
+	if got != want {
+		t.Errorf("name-only query =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestResolveOrgIDOrFallbackBoundsHungCreate verifies that a hung
+// Organization Service create gives up at the org resolution deadline,
+// leaving the handler context alive for the member write: before the final
+// delivery the error takes the delayed NAK, on it the member has no org.
+func TestResolveOrgIDOrFallbackBoundsHungCreate(t *testing.T) {
+	for _, final := range []bool{false, true} {
+		t.Run(map[bool]string{false: "before final delivery", true: "final delivery"}[final], func(t *testing.T) {
+			captureLogs(t)
+			stubOrgResolution(t, nil, nil, nil)
+			createV1OrgInOrgSvcFn = func(ctx context.Context, _, _ string) (*V1Organization, error) {
+				<-ctx.Done()
+				return nil, fmt.Errorf("failed to send org create request: %w", ctx.Err())
+			}
+			origTimeout, origReserve := orgResolutionTimeout, orgResolutionReserve
+			t.Cleanup(func() { orgResolutionTimeout, orgResolutionReserve = origTimeout, origReserve })
+			orgResolutionTimeout, orgResolutionReserve = time.Hour, 5*time.Second
+
+			// The handler deadline leaves the org resolution 50 ms.
+			ctx, cancel := context.WithTimeout(t.Context(), orgResolutionReserve+50*time.Millisecond)
+			defer cancel()
+			if final {
+				ctx = withFinalCommitteeEventDelivery(ctx)
+			}
+			data := conflictTestMemberEventData()
+			org := data["organization"].(map[string]any)
+			got, err := resolveOrgIDOrFallback(ctx, data, "", org["name"].(string), org["website"].(string))
+			if ctx.Err() != nil {
+				t.Fatalf("handler context ended (%v); want time left for the member write", ctx.Err())
+			}
+			if final {
+				if err != nil || got != "" {
+					t.Fatalf("resolveOrgIDOrFallback() = %q, %v; want no organization and no error", got, err)
+				}
+				return
+			}
+			if !errors.Is(err, errV1OrgCreateFailed) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("resolveOrgIDOrFallback() error = %v; want errV1OrgCreateFailed wrapping the deadline", err)
+			}
+		})
+	}
+}
+
+// TestOrgResolutionContextDeadline checks the org resolution deadline:
+// orgResolutionTimeout, or orgResolutionReserve before the caller's
+// deadline when that is sooner, and never later than the caller's.
+func TestOrgResolutionContextDeadline(t *testing.T) {
+	origTimeout, origReserve := orgResolutionTimeout, orgResolutionReserve
+	t.Cleanup(func() { orgResolutionTimeout, orgResolutionReserve = origTimeout, origReserve })
+	orgResolutionTimeout, orgResolutionReserve = 25*time.Second, 30*time.Second
+	tests := []struct {
+		name     string
+		parent   time.Duration // 0: no deadline
+		wantLeft time.Duration
+	}{
+		{name: "no caller deadline", wantLeft: 25 * time.Second},
+		{name: "ample caller deadline", parent: 65 * time.Second, wantLeft: 25 * time.Second},
+		{name: "short caller deadline", parent: 40 * time.Second, wantLeft: 10 * time.Second},
+		{name: "caller deadline inside the reserve", parent: 20 * time.Second, wantLeft: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parent := t.Context()
+			if tt.parent > 0 {
+				var cancel context.CancelFunc
+				parent, cancel = context.WithTimeout(parent, tt.parent)
+				defer cancel()
+			}
+			ctx, cancel := orgResolutionContext(parent)
+			defer cancel()
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				t.Fatal("org resolution context has no deadline")
+			}
+			if left := time.Until(deadline); left > tt.wantLeft || left < tt.wantLeft-time.Second {
+				t.Fatalf("deadline in %v, want about %v", left, tt.wantLeft)
+			}
+		})
+	}
+}
+
+// TestResolveOrgIDAccountLookupError verifies that a database error in the
+// live account lookup of an SFID-shaped id takes the org search retry.
+func TestResolveOrgIDAccountLookupError(t *testing.T) {
+	errDB := errors.New("connection refused")
+	orig := lookupLiveV1B2CAccountSFIDFn
+	t.Cleanup(func() { lookupLiveV1B2CAccountSFIDFn = orig })
+	lookupLiveV1B2CAccountSFIDFn = func(context.Context, string) (string, error) { return "", errDB }
+	_, err := resolveOrgID(t.Context(), conflictTestOrgSFID, "Example Org", "https://example.com")
+	if !errors.Is(err, errV1OrgSearchFailed) || !errors.Is(err, errDB) {
+		t.Fatalf("resolveOrgID() error = %v; want errV1OrgSearchFailed wrapping the database error", err)
+	}
+}
+
 // TestResolveV1OrgIDCreateConflict covers resolveV1OrgID after the
 // Organization Service rejects a create with each of its 409 messages and
 // with other errors.
@@ -231,8 +358,8 @@ func TestResolveV1OrgIDCreateConflict(t *testing.T) {
 				t.Errorf("error %v: failed=%v conflict=%v; want failed=%v conflict=%v", err,
 					errors.Is(err, errV1OrgCreateFailed), errors.Is(err, errV1OrgCreateConflict), tt.wantFailed, tt.wantConflict)
 			}
-			if tt.findErr != nil && !errors.Is(err, tt.findErr) {
-				t.Errorf("error %v does not wrap the search error", err)
+			if tt.findErr != nil && (!errors.Is(err, tt.findErr) || !errors.Is(err, errV1OrgSearchFailed)) {
+				t.Errorf("error %v does not wrap the search error and errV1OrgSearchFailed", err)
 			}
 			if stub.creates != 1 || stub.domainSearches != 1 || stub.conflictFinds != tt.wantFind {
 				t.Errorf("creates=%d domain searches=%d conflict finds=%d; want 1, 1, %d",
@@ -272,7 +399,9 @@ func TestFindV1OrgAfterCreateConflictRanking(t *testing.T) {
 	}
 }
 
-func conflictTestMemberData() map[string]any {
+// conflictTestMemberEventData is the member as an lfx.committee_member.updated
+// indexer event body carries it, uid and committee_uid included.
+func conflictTestMemberEventData() map[string]any {
 	return map[string]any{
 		"uid":           conflictTestMemberUID,
 		"committee_uid": conflictTestCommitteeUID,
@@ -283,20 +412,53 @@ func conflictTestMemberData() map[string]any {
 	}
 }
 
+// stubConflictTestMember makes committee-service return the conflict test
+// member, so the create path reads it through currentMemberCreateData; the
+// uid and committee_uid in its data come from there, not from a fixture.
+func stubConflictTestMember(t *testing.T) {
+	t.Helper()
+	origFetch, origRead := fetchMemberForCreate, readMemberCreateData
+	t.Cleanup(func() { fetchMemberForCreate, readMemberCreateData = origFetch, origRead })
+	readMemberCreateData = currentMemberCreateData
+	fetchMemberForCreate = func(_ context.Context, committeeUID, uid string) (*committeeservice.CommitteeMemberFullWithReadonlyAttributes, string, error) {
+		if committeeUID != conflictTestCommitteeUID || uid != conflictTestMemberUID {
+			t.Errorf("fetched member %s/%s, want %s/%s", committeeUID, uid, conflictTestCommitteeUID, conflictTestMemberUID)
+		}
+		return &committeeservice.CommitteeMemberFullWithReadonlyAttributes{
+			UID: ptr(uid), CommitteeUID: ptr(committeeUID), Email: ptr("first.last@example.com"),
+			FirstName: ptr("First"), LastName: ptr("Last"),
+			Organization: &struct {
+				ID      *string
+				Name    *string
+				Website *string
+			}{Name: ptr("Example Org"), Website: ptr("https://example.com")},
+		}, "1", nil
+	}
+}
+
 // TestCommitteeEventsHandlerOrgResolutionFailure drives an org resolution
-// failure through the committee-events handler: before the final delivery
-// a failed create (unresolved conflict, concurrent create, or other) is
-// retried with the delayed NAK; on the final delivery the member proceeds
-// without an organization, is ACKed, and the fallback is logged at WARN with
-// the member and organization.
+// failure on the member create path through the committee-events handler:
+// before the final delivery a failed create (unresolved conflict, concurrent
+// create, or other) or a database error in the domain search or the
+// conflict re-search is retried with the delayed NAK; on the final delivery
+// the member proceeds without an organization, is ACKed, and the fallback is
+// logged at WARN with the member and organization. The member's ids come
+// from currentMemberCreateData.
 func TestCommitteeEventsHandlerOrgResolutionFailure(t *testing.T) {
+	errDB := errors.New("connection refused")
 	tests := []struct {
 		name         string
 		createErr    error
+		searchErr    error
+		findErr      error
 		deliveries   uint64
 		wantNakDelay bool
 		wantFallback string
 	}{
+		{name: "domain search error before final delivery", searchErr: errDB, deliveries: 1, wantNakDelay: true},
+		{name: "domain search error on final delivery", searchErr: errDB, deliveries: 3, wantFallback: "search failed with a database error"},
+		{name: "conflict search error before final delivery", createErr: createStatusErr(http.StatusConflict, conflictBodyName), findErr: errDB, deliveries: 2, wantNakDelay: true},
+		{name: "conflict search error on final delivery", createErr: createStatusErr(http.StatusConflict, conflictBodyName), findErr: errDB, deliveries: 3, wantFallback: "search failed with a database error"},
 		{name: "conflict before final delivery", createErr: createStatusErr(http.StatusConflict, conflictBodyName), deliveries: 1, wantNakDelay: true},
 		{name: "conflict on final delivery", createErr: createStatusErr(http.StatusConflict, conflictBodyName), deliveries: 3, wantFallback: "create conflicts with an existing org"},
 		{name: "concurrent create before final delivery", createErr: createStatusErr(http.StatusConflict, conflictBodyConcurrent), deliveries: 2, wantNakDelay: true},
@@ -307,10 +469,18 @@ func TestCommitteeEventsHandlerOrgResolutionFailure(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			logs := captureLogs(t)
-			stubOrgResolution(t, tt.createErr, nil, nil)
+			stubOrgResolution(t, tt.createErr, nil, tt.findErr)
+			if tt.searchErr != nil {
+				searchV1B2CAccountByDomainFn = func(context.Context, string) (string, error) { return "", tt.searchErr }
+			}
+			stubConflictTestMember(t)
 			var gotOrgID string
 			proc := func(ctx context.Context, _ string, _ []byte) error {
-				orgID, err := resolveOrgIDFromEventData(ctx, conflictTestMemberData())
+				data, err := currentMemberCreateData(ctx, conflictTestCommitteeUID, conflictTestMemberUID)
+				if err != nil {
+					t.Fatalf("currentMemberCreateData: %v", err)
+				}
+				orgID, err := resolveOrgIDFromEventData(ctx, data)
 				gotOrgID = orgID
 				return err
 			}
@@ -327,7 +497,7 @@ func TestCommitteeEventsHandlerOrgResolutionFailure(t *testing.T) {
 				t.Fatalf("ack=%d nak=%d org=%q; want ACK without an organization", msg.ackCalls, msg.nakCalls, gotOrgID)
 			}
 			out := logs.String()
-			for _, want := range []string{"level=WARN", tt.wantFallback, conflictTestMemberUID, conflictTestCommitteeUID, "organization_name=\"Example Org\"", "organization_website=https://example.com"} {
+			for _, want := range []string{"level=WARN", tt.wantFallback, "member_uid=" + conflictTestMemberUID, "committee_uid=" + conflictTestCommitteeUID, "organization_name=\"Example Org\"", "organization_website=https://example.com"} {
 				if !strings.Contains(out, want) {
 					t.Errorf("logs missing %q:\n%s", want, out)
 				}
@@ -352,19 +522,18 @@ func TestSyncCommitteeMemberCreateToV1OrgCreateConflict(t *testing.T) {
 	for _, final := range []bool{false, true} {
 		t.Run(map[bool]string{false: "before final delivery", true: "final delivery"}[final], func(t *testing.T) {
 			h := setupSyncTest(t, http.StatusOK, `{"ID":"11111111-2222-3333-4444-555555555556","MemberID":"lfContactSFID00002"}`)
-			captureLogs(t)
+			logs := captureLogs(t)
 			stubOrgResolution(t, createStatusErr(http.StatusConflict, conflictBodyName), nil, nil)
 			origResolve := resolveV1UserSFIDByEmailFn
 			t.Cleanup(func() { resolveV1UserSFIDByEmailFn = origResolve })
 			resolveV1UserSFIDByEmailFn = func(context.Context, string) (string, error) { return "", nil }
-			data := conflictTestMemberData()
-			readMemberCreateData = func(context.Context, string, string) (map[string]any, error) { return data, nil }
+			stubConflictTestMember(t)
 
 			ctx := t.Context()
 			if final {
 				ctx = withFinalCommitteeEventDelivery(ctx)
 			}
-			err := syncCommitteeMemberCreateToV1(ctx, conflictTestMemberUID, conflictTestCommitteeUID, projectSFID, committeeSFID, data)
+			err := syncCommitteeMemberCreateToV1(ctx, conflictTestMemberUID, conflictTestCommitteeUID, projectSFID, committeeSFID, nil)
 			requests := h.recordedRequests()
 			if !final {
 				if !errors.Is(err, errV1OrgCreateConflict) || len(requests) != 0 {
@@ -375,9 +544,17 @@ func TestSyncCommitteeMemberCreateToV1OrgCreateConflict(t *testing.T) {
 			if err != nil {
 				t.Fatalf("syncCommitteeMemberCreateToV1: %v", err)
 			}
-			want := map[string]any{"Email": "first.last@example.com", "FirstName": "First", "LastName": "Last"}
+			// currentMemberCreateData sends an empty role and voting status
+			// as v1NoRole and v1NoVotingStatus; there is no OrganizationID.
+			want := map[string]any{"Email": "first.last@example.com", "FirstName": "First", "LastName": "Last", "Role": v1NoRole, "VotingStatus": v1NoVotingStatus}
 			if len(requests) != 1 || requests[0].Method != http.MethodPost || requests[0].Path != path || !reflect.DeepEqual(requests[0].Body, want) {
 				t.Fatalf("requests = %+v; want one POST %s with body %v", requests, path, want)
+			}
+			out := logs.String()
+			for _, want := range []string{"create conflicts with an existing org", "member_uid=" + conflictTestMemberUID, "committee_uid=" + conflictTestCommitteeUID} {
+				if !strings.Contains(out, want) {
+					t.Errorf("logs missing %q:\n%s", want, out)
+				}
 			}
 		})
 	}
@@ -390,7 +567,7 @@ func TestSyncCommitteeMemberUpdateToV1OrgFallbackKeepsAccount(t *testing.T) {
 	h := setupSyncTest(t, http.StatusOK, `{}`)
 	captureLogs(t)
 	stubOrgResolution(t, createStatusErr(http.StatusConflict, conflictBodyWebsite), nil, nil)
-	data := conflictTestMemberData()
+	data := conflictTestMemberEventData()
 	ctx := withFinalCommitteeEventDelivery(t.Context())
 	if err := syncCommitteeMemberUpdateToV1(ctx, conflictTestMemberUID, "a0a000000000001AAA", "a0a000000000002AAA", "lfContactSFID00002", "", data); err != nil {
 		t.Fatalf("syncCommitteeMemberUpdateToV1: %v", err)

@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -228,6 +229,13 @@ func TestNormalizeAccountSFIDAndPlaceholders(t *testing.T) {
 	if got := normalizeAccountSFID("not-an-sfid"); got != "not-an-sfid" {
 		t.Fatalf("normalizeAccountSFID() = %q, want input unchanged", got)
 	}
+	// An 18-char id is never rewritten: an Organization Service id has no
+	// Salesforce checksum, so recomputing one would change it.
+	for _, id := range []string{testLFOrgID, " " + testLFOrgID + " ", "0014100001NrJWnAAN"} {
+		if got := normalizeAccountSFID(id); got != strings.TrimSpace(id) {
+			t.Fatalf("normalizeAccountSFID(%q) = %q, want it trimmed and otherwise unchanged", id, got)
+		}
+	}
 	for _, id := range v1IndividualPlaceholderAccountSFIDs {
 		if !isIndividualPlaceholderAccount(normalizeAccountSFID(id[:15])) {
 			t.Fatalf("15-char form of placeholder %s not recognized", id)
@@ -235,6 +243,45 @@ func TestNormalizeAccountSFIDAndPlaceholders(t *testing.T) {
 	}
 	if isIndividualPlaceholderAccount("001000000000001AAA") {
 		t.Fatal("non-placeholder account reported as placeholder")
+	}
+}
+
+// TestResolveOrgIDKeepsAccountIDs sends account ids through resolveOrgID
+// and the live salesforce.account check: the exact sfid the row holds must
+// reach the query. An Organization Service id ("lf" + 16 characters, no
+// Salesforce checksum) with no website resolves only by that exact lookup,
+// so rewriting it would sync the member without its organization.
+func TestResolveOrgIDKeepsAccountIDs(t *testing.T) {
+	const sfid18 = "001000000000003AAA"
+	tests := []struct {
+		name, orgID, wantQuery string
+	}{
+		{name: "organization service id", orgID: testLFOrgID, wantQuery: testLFOrgID},
+		{name: "18-char Salesforce id", orgID: sfid18, wantQuery: sfid18},
+		{name: "15-char Salesforce id", orgID: sfid18[:15], wantQuery: sfid18},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			orig := lookupB2CAccountBySFIDFn
+			t.Cleanup(func() { lookupB2CAccountBySFIDFn = orig })
+			var queried []string
+			lookupB2CAccountBySFIDFn = func(_ context.Context, sfid string) (*accountRow, error) {
+				queried = append(queried, sfid)
+				if sfid != tt.wantQuery {
+					return nil, nil
+				}
+				return &accountRow{ID: sfid, Name: nullString("Example Org"), IsDeleted: sql.NullBool{Valid: true}}, nil
+			}
+			captureLogs(t)
+
+			got, err := resolveOrgID(t.Context(), tt.orgID, "Example Org", "")
+			if err != nil || got != tt.wantQuery {
+				t.Fatalf("resolveOrgID(%q) = %q, %v; want %q", tt.orgID, got, err, tt.wantQuery)
+			}
+			if !reflect.DeepEqual(queried, []string{tt.wantQuery}) {
+				t.Fatalf("salesforce.account queried for %v, want [%s]", queried, tt.wantQuery)
+			}
+		})
 	}
 }
 

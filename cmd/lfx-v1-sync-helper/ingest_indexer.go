@@ -1319,9 +1319,10 @@ func tombstoneCommitteeMemberDeleteMappings(ctx context.Context, log *slog.Logge
 // for the same organization fields is reused.
 //
 // A member is never dropped because of its organization. An org resolution
-// error is returned (so the committee-events consumer retries it; failed org
-// creates, including unresolved create conflicts, with a delayed NAK) unless
-// the context is the event's final delivery (withFinalCommitteeEventDelivery).
+// error is returned (so the committee-events consumer retries it with a
+// delayed NAK: failed org creates, including unresolved create conflicts,
+// and database errors in the org searches) unless the context is the event's
+// final delivery (withFinalCommitteeEventDelivery).
 // On the final delivery the error is logged at WARN and "" is returned, so the
 // member syncs to v1 without an OrganizationID. The OrganizationID field is
 // omitempty on both the create and the update payload, so an update without
@@ -1351,18 +1352,47 @@ func resolveOrgIDFromEventData(ctx context.Context, data map[string]any) (string
 	return accountSFID, err
 }
 
-// resolveOrgIDOrFallback is resolveOrgID with the final-delivery fallback
-// described on resolveOrgIDFromEventData.
+// Org resolution runs under its own deadline (orgResolutionContext), so a
+// hung Organization Service POST (v1HTTPClient has no client timeout) or a
+// slow replica cannot use up the handler's committeeEventsProcessingTimeout
+// and leave no time for the member write that follows, which the
+// final-delivery fallback still needs.
+var (
+	// orgResolutionTimeout caps one org resolution.
+	orgResolutionTimeout = 25 * time.Second
+	// orgResolutionReserve is the part of the caller's deadline org
+	// resolution leaves for the member write after it.
+	orgResolutionReserve = 30 * time.Second
+)
+
+// orgResolutionContext returns a child of ctx whose deadline is
+// orgResolutionTimeout from now, or orgResolutionReserve before ctx's own
+// deadline when that is sooner.
+func orgResolutionContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := orgResolutionTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, max(time.Until(deadline)-orgResolutionReserve, 0))
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+// resolveOrgIDOrFallback is resolveOrgID, under orgResolutionContext, with
+// the final-delivery fallback described on resolveOrgIDFromEventData.
 func resolveOrgIDOrFallback(ctx context.Context, data map[string]any, orgID, orgName, orgWebsite string) (string, error) {
-	accountSFID, err := resolveOrgID(ctx, orgID, orgName, orgWebsite)
+	resolveCtx, cancel := orgResolutionContext(ctx)
+	accountSFID, err := resolveOrgID(resolveCtx, orgID, orgName, orgWebsite)
+	cancel()
 	if err == nil || !isFinalCommitteeEventDelivery(ctx) {
 		return accountSFID, err
 	}
 	memberUID, _ := data["uid"].(string)
 	committeeUID, _ := data["committee_uid"].(string)
 	msg := "v1 organization could not be resolved on the final delivery; syncing committee member to v1 without an organization (set its account in v1 by hand)"
-	if errors.Is(err, errV1OrgCreateConflict) {
+	switch {
+	case errors.Is(err, errV1OrgCreateConflict):
 		msg = "v1 organization create conflicts with an existing org that the website and name search did not find; syncing committee member to v1 without an organization (set its account in v1 by hand)"
+	case errors.Is(err, errV1OrgSearchFailed):
+		msg = "v1 organization search failed with a database error on the final delivery; syncing committee member to v1 without an organization (set its account in v1 by hand)"
 	}
 	logger.With(errKey, err,
 		"member_uid", memberUID,
@@ -1403,7 +1433,7 @@ func resolveOrgID(ctx context.Context, orgID, orgName, orgWebsite string) (strin
 	if orgID != "" {
 		accountSFID, err := lookupLiveV1B2CAccountSFIDFn(ctx, orgID)
 		if err != nil {
-			return "", fmt.Errorf("failed to look up v1 account %s: %w", orgID, err)
+			return "", fmt.Errorf("%w: failed to look up v1 account %s: %w", errV1OrgSearchFailed, orgID, err)
 		}
 		if accountSFID != "" {
 			return accountSFID, nil
