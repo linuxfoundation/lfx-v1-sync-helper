@@ -1,14 +1,26 @@
 # Copyright The Linux Foundation and each contributor to LFX.
 # SPDX-License-Identifier: MIT
 
-"""Offline tests for compare_committee_members (placeholder people, example.com emails)."""
+"""Offline tests for compare_committee_members.
 
+Placeholder people and example.com emails only; no network.
+"""
+
+import contextlib
 import http.client
 import io
+import json
+import os
+import pathlib
+import re
+import subprocess
+import tempfile
 import unittest
 import urllib.error
 import urllib.request
 import urllib.response
+from typing import ClassVar
+from unittest import mock
 
 import compare_committee_members as ccm
 
@@ -282,6 +294,20 @@ class MatchCommittees(unittest.TestCase):
         self.assertEqual([c["uid"] for c in v2_left], ["a"])
         self.assertEqual(len(v1_left), 2)
 
+    def test_loose_match_does_not_take_another_exact_match(self):
+        # "board" sorts first by uid, but "Board" matches the v1 name exactly
+        for uids in (("a", "b"), ("b", "a")):
+            pairs, v2_left, v1_left = ccm.match_committees(
+                [{"uid": uids[0], "name": "board"}, {"uid": uids[1], "name": "Board"}],
+                [{"ID": "1", "Name": "Board"}],
+            )
+            self.assertEqual(
+                [(c["uid"], v["ID"], how) for c, v, how in pairs],
+                [(uids[1], "1", "exact")],
+            )
+            self.assertEqual([c["uid"] for c in v2_left], [uids[0]])
+            self.assertEqual(v1_left, [])
+
     def test_ambiguous_loose_match_is_unpaired(self):
         pairs, v2_left, _ = ccm.match_committees(
             [{"uid": "a", "name": "tac"}],
@@ -291,14 +317,29 @@ class MatchCommittees(unittest.TestCase):
         self.assertEqual(len(v2_left), 1)
 
 
-def line(uid, findings, status="mismatch"):
-    return {
+def line(uid, findings, status="mismatch", **kw):
+    ln = {
         "key": ccm.committee_key(uid),
         "committee_uid": uid,
         "name": "C",
         "project_slug": "p",
         "status": status,
         "findings": findings,
+    }
+    ln.update(kw)
+    return ln
+
+
+def v1_only_line(v1_project_id, v1_committee_id):
+    return {
+        "key": ccm.committee_key(None, v1_committee_id),
+        "committee_uid": "",
+        "name": "C",
+        "project_slug": "p",
+        "v1_project_id": v1_project_id,
+        "v1_committee_id": v1_committee_id,
+        "status": "v1_only_committee",
+        "findings": [],
     }
 
 
@@ -360,9 +401,9 @@ class FakeV1(ccm.Http):
         self.requests.append(dict(params))
         n = sum(1 for p in self.requests if p["offset"] == 0) - 1
         flat = self.reads[min(n, len(self.reads) - 1)]
-        off, size = params["offset"], params["pageSize"]
+        off, end = params["offset"], params["offset"] + params["pageSize"]
         return {
-            "Data": [v1_row(r) for r in flat[off : off + size]],
+            "Data": [v1_row(r) for r in flat[off:end]],
             "Metadata": {"TotalSize": self.total},
         }
 
@@ -413,6 +454,288 @@ class V1Paged(unittest.TestCase):
         self.assertEqual(sum(1 for r in rows if r["ID"] is None), 1)
 
 
+class FakeResponse:
+    def __init__(self, data, status=200):
+        self.status, self._body = status, json.dumps(data).encode()
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class ScriptedOpener:
+    """Replays HTTP status codes (int) or bodies (anything else); no network."""
+
+    def __init__(self, script):
+        self.script, self.auth = list(script), []
+
+    def open(self, req, timeout=None):
+        self.auth.append(req.get_header("Authorization"))
+        item = self.script.pop(0)
+        if not isinstance(item, tuple):
+            return FakeResponse(item)
+        code, headers = item
+        hdrs = http.client.HTTPMessage()
+        for k, v in headers.items():
+            hdrs[k] = v
+        raise urllib.error.HTTPError(req.full_url, code, "err", hdrs, io.BytesIO())
+
+
+class HttpRetry(unittest.TestCase):
+    def setUp(self):
+        self.tokens = iter(["tok-1", "tok-2", "tok-3"])
+        run = mock.patch.object(ccm.subprocess, "run", side_effect=self.fake_token)
+        self.token_calls = run.start()
+        self.addCleanup(run.stop)
+        sleep = mock.patch.object(ccm.time, "sleep")
+        self.sleep = sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def fake_token(self, argv, **kw):
+        self.assertEqual(argv, ["lfx", "auth", "token"])
+        return subprocess.CompletedProcess(argv, 0, next(self.tokens) + "\n", "")
+
+    def get(self, script, retries=5):
+        h = ccm.Http()
+        h._opener = ScriptedOpener(script)
+        return h, h.get("v2", "/x", {"v": "1"}, retries=retries)
+
+    def waits(self):
+        return [c.args[0] for c in self.sleep.call_args_list]
+
+    def test_5xx_backs_off_exponentially(self):
+        _, res = self.get([(503, {}), (502, {}), {"ok": 1}])
+        self.assertEqual(res, (200, {"ok": 1}))
+        self.assertEqual(self.waits(), [2, 4])
+
+    def test_429_honors_retry_after(self):
+        _, res = self.get([(429, {"Retry-After": "7"}), (429, {}), {"ok": 1}])
+        self.assertEqual(res, (200, {"ok": 1}))
+        self.assertEqual(self.waits(), [7, 4])
+
+    def test_retry_after_is_capped(self):
+        self.get([(429, {"Retry-After": "600"}), {"ok": 1}])
+        self.assertEqual(self.waits(), [60])
+
+    def test_gives_up_after_retries(self):
+        _, res = self.get([(500, {})] * 3, retries=2)
+        self.assertEqual(res, (500, None))
+        self.assertEqual(self.waits(), [2, 4])
+
+    def test_other_errors_are_not_retried(self):
+        _, res = self.get([(404, {})])
+        self.assertEqual(res, (404, None))
+        self.assertEqual(self.waits(), [])
+
+    def test_401_refreshes_the_token_once(self):
+        h, res = self.get([(401, {}), {"ok": 1}])
+        self.assertEqual(res, (200, {"ok": 1}))
+        self.assertEqual(h._opener.auth, ["Bearer tok-1", "Bearer tok-2"])
+        self.assertEqual(self.token_calls.call_count, 2)
+        self.assertEqual(self.waits(), [])
+
+    def test_second_401_is_returned(self):
+        _, res = self.get([(401, {}), (401, {})])
+        self.assertEqual(res, (401, None))
+        self.assertEqual(self.token_calls.call_count, 2)
+
+    def test_token_is_reused_between_requests(self):
+        h = ccm.Http()
+        h._opener = ScriptedOpener([{"a": 1}, {"b": 2}])
+        h.get("v1", "/x")
+        h.get("v2", "/y")
+        self.assertEqual(self.token_calls.call_count, 1)
+        self.assertEqual(h.calls, {"v1": 1, "v2": 1})
+
+
+class V1Tree(unittest.TestCase):
+    def test_subcommittees_flattened_and_shortfall_recorded(self):
+        h = ccm.Http()
+        tree = [{"ID": "1", "Subcommittees": [{"ID": "2"}]}, {"ID": "3"}]
+        h.get_ok = lambda *a, **k: {"Data": tree, "Metadata": {"TotalSize": 4}}
+        rows, hidden = h.v1_tree("p1")
+        self.assertEqual([r["ID"] for r in rows], ["1", "3", "2"])
+        self.assertEqual(hidden, 1)
+
+
+class World:
+    """Canned v1 and v2 data for FakeApi."""
+
+    def __init__(self):
+        self.v1_projects = [
+            {"ID": "p1", "Slug": "proj-a", "Name": "A", "Status": "Active"},
+            {"ID": "p2", "Slug": "proj-b", "Name": "B", "Status": "Active"},
+            {"ID": "p3", "Slug": "proj-c", "Name": "C", "Status": "Archived"},
+        ]
+        self.trees = {
+            "p1": [
+                {"ID": "c1", "Name": "Board"},
+                {"ID": "c2", "Name": "TAC"},
+                {"ID": "c3", "Name": "Legal", "TotalMembers": 2},
+            ],
+            "p2": [{"ID": "c9", "Name": "TSC", "TotalMembers": 7}],
+            "p3": [],
+        }
+        self.v1_members = {"c1": [v1_row(1)], "c2": [v1_row(2)]}
+        self.v2_committees = [
+            {
+                "uid": "u1",
+                "name": "Board",
+                "project_uid": "v2p",
+                "project_slug": "proj-a",
+            },
+            {
+                "uid": "u2",
+                "name": "TAC",
+                "project_uid": "v2p",
+                "project_slug": "proj-a",
+            },
+        ]
+        self.v2_members = {
+            "u1": [v2_member(1)],
+            "u2": [v2_member(2, job_title="Director")],
+        }
+
+
+class FakeApi(ccm.Http):
+    """Http that answers every GET from a World. No network."""
+
+    world = None
+    instances: ClassVar[list] = []
+
+    def __init__(self, v1_base=ccm.V1_BASE, v2_base=ccm.V2_BASE):
+        super().__init__(v1_base, v2_base)
+        self.paths = []
+        FakeApi.instances.append(self)
+
+    def get(self, side, path, params=None, retries=5):
+        w, path = self.world, path.lstrip("/")
+        params = dict(params or {})
+        self.paths.append((side, path.split("?")[0], params))
+        self.calls[side] += 1
+        if side == "v2" and path.startswith("query/resources"):
+            return 200, {"resources": [{"data": c} for c in w.v2_committees]}
+        m = re.fullmatch(r"committees/([^/]+)/members", path)
+        if side == "v2" and m:
+            rows = w.v2_members.get(m[1])
+            return (404, None) if rows is None else (200, rows)
+        if path == "project-service/v1/projects":
+            if "slug" in params:
+                hit = [p for p in w.v1_projects if p["Slug"] == params["slug"]]
+                return 200, {"Data": hit}
+            return 200, self.page(w.v1_projects, params)
+        m = re.fullmatch(r"project-service/v2/projects/([^/]+)/committees", path)
+        if m:
+            tree = w.trees[m[1]]
+            return 200, {"Data": tree, "Metadata": {"TotalSize": len(tree)}}
+        m = re.fullmatch(
+            r"project-service/v2/projects/[^/]+/committees/([^/]+)/members", path
+        )
+        if m:
+            return 200, self.page(w.v1_members.get(m[1], []), params)
+        raise AssertionError(f"unexpected GET {side} {path}")
+
+    @staticmethod
+    def page(rows, params):
+        off, end = params["offset"], params["offset"] + params["pageSize"]
+        return {"Data": rows[off:end], "Metadata": {"TotalSize": len(rows)}}
+
+
+class CmdRun(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name)
+        for p in (
+            mock.patch.dict(os.environ, {"LFX_V1V2_CHECK_DIR": tmp.name}),
+            mock.patch.object(ccm, "Http", FakeApi),
+            mock.patch.object(ccm, "git_sha", lambda: ""),
+            mock.patch.object(FakeApi, "world", World()),
+            mock.patch.object(FakeApi, "instances", []),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_tool(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ccm.main(["run", "--workers", "2", *argv]), 0)
+        run = pathlib.Path(out.getvalue().split()[0])
+        rows = ccm.read_lines(run)
+        return run, {ln["key"]: ln for ln in rows}
+
+    def cache(self):
+        return json.loads((self.dir / "cache" / "committee-map.json").read_text())
+
+    def test_full_run_covers_v1_projects_without_v2_committees(self):
+        _, rows = self.run_tool()
+        self.assertEqual(
+            {k: ln["status"] for k, ln in rows.items()},
+            {
+                "v2:u1": "match",
+                "v2:u2": "mismatch",
+                "v1:c3": "v1_only_committee",
+                "v1:c9": "v1_only_committee",
+            },
+        )
+        self.assertEqual(rows["v1:c9"]["project_slug"], "proj-b")
+        self.assertEqual(rows["v1:c9"]["v1_project_id"], "p2")
+        self.assertEqual(rows["v1:c9"]["reason"], "no v2 committee in this project")
+        # the paired project's tree is read once, not again by the sweep
+        trees = [
+            p for _s, p, _q in FakeApi.instances[-1].paths if p.endswith("/committees")
+        ]
+        self.assertEqual(
+            sorted(trees),
+            [f"project-service/v2/projects/{p}/committees" for p in ("p1", "p2", "p3")],
+        )
+        self.assertEqual(set(self.cache()), {"u1", "u2"})
+
+    def test_scoped_run_uses_the_pairing_cache(self):
+        self.run_tool()
+        _, rows = self.run_tool("--committee", "u2")
+        self.assertEqual(list(rows), ["v2:u2"])
+        self.assertEqual(rows["v2:u2"]["pairing"], "cache")
+        self.assertEqual(rows["v2:u2"]["status"], "mismatch")
+        paths = [p for _s, p, _q in FakeApi.instances[-1].paths]
+        self.assertNotIn("project-service/v1/projects", paths)
+        self.assertFalse(any(p.endswith("/committees") for p in paths))
+
+    def test_refresh_map_drops_a_pair_that_became_unpaired(self):
+        self.run_tool()
+        FakeApi.world.trees["p1"][1]["Name"] = "Technical Advisory Council"
+        _, rows = self.run_tool("--committee", "u2", "--refresh-map")
+        self.assertEqual(rows["v2:u2"]["status"], "unpaired_v2")
+        self.assertNotIn("u2", self.cache())
+
+    def test_recheck_writes_missing_v2_row(self):
+        full, _ = self.run_tool()
+        FakeApi.world.v2_committees.pop()  # u2 is no longer listed in v2
+        recheck, rows = self.run_tool("--recheck", full.name)
+        self.assertEqual(rows["v2:u2"]["status"], "missing_v2")
+        self.assertEqual(rows["v2:u2"]["name"], "TAC")
+        self.assertEqual(rows["v2:u2"]["v1_committee_id"], "c2")
+        self.assertNotIn("u2", self.cache())
+        d = ccm.drift(ccm.read_lines(full), ccm.read_lines(recheck))
+        self.assertEqual(d["fixed"], [])
+        self.assertEqual(
+            d["unchecked"], ["v2:u2|first.last2@example.com|field|job_title|"]
+        )
+        self.assertEqual(d["new"], ["v2:u2|||missing_v2|"])
+        # the missing committee stays in the next recheck's scope
+        _, rows = self.run_tool("--recheck", recheck.name)
+        self.assertEqual(rows["v2:u2"]["status"], "missing_v2")
+
+    def test_committee_flag_writes_missing_v2_row(self):
+        _, rows = self.run_tool("--committee", "gone")
+        self.assertEqual(rows["v2:gone"]["status"], "missing_v2")
+
+
 class Summary(unittest.TestCase):
     def test_markdown_cell_is_escaped(self):
         self.assertEqual(ccm.md("a | b\nc"), "a \\| b c")
@@ -456,6 +779,63 @@ class Drift(unittest.TestCase):
         old = [line("u1", [], "unpaired_v2")]
         new = [line("u1", [], "match")]
         self.assertEqual(len(ccm.drift(old, new)["fixed"]), 1)
+
+    def test_repaired_v1_only_committee_is_fixed(self):
+        old = [v1_only_line("p1", "c1")]
+        new = [line("u1", [], "match", v1_project_id="p1", v1_committee_id="c1")]
+        d = ccm.drift(old, new)
+        self.assertEqual(d["fixed"], ["v1:c1|||v1_only_committee|"])
+        self.assertEqual((d["new"], d["unchecked"]), ([], []))
+
+    def test_v1_only_committee_paired_but_roster_errored_is_fixed(self):
+        old = [v1_only_line("p1", "c1")]
+        new = [line("u1", [], "error", v1_project_id="p1", v1_committee_id="c1")]
+        d = ccm.drift(old, new)
+        self.assertEqual(d["fixed"], ["v1:c1|||v1_only_committee|"])
+
+    def test_still_v1_only_committee_persists(self):
+        old = [v1_only_line("p1", "c1")]
+        d = ccm.drift(old, [v1_only_line("p1", "c1")])
+        self.assertEqual(d["persisting"], ["v1:c1|||v1_only_committee|"])
+        self.assertEqual(d["fixed"], [])
+
+    def test_v1_only_committee_of_another_project_is_out_of_scope(self):
+        old = [v1_only_line("p1", "c1")]
+        new = [line("u1", [], "match", v1_project_id="p2", v1_committee_id="c1")]
+        d = ccm.drift(old, new)
+        self.assertEqual((d["fixed"], d["persisting"], d["unchecked"]), ([], [], []))
+
+    def test_unpaired_committee_member_findings_are_unchecked(self):
+        old = [line("u1", [finding("a@example.com")])]
+        new = [line("u1", [], "unpaired_v2")]
+        d = ccm.drift(old, new)
+        self.assertEqual(
+            (len(d["fixed"]), len(d["unchecked"]), len(d["new"])), (0, 1, 1)
+        )
+
+    def test_missing_v2_committee_is_unchecked_not_fixed(self):
+        old = [
+            line("u1", [finding("a@example.com")]),
+            line("u2", [], "unpaired_v2"),
+        ]
+        new = [line("u1", [], "missing_v2"), line("u2", [], "missing_v2")]
+        d = ccm.drift(old, new)
+        self.assertEqual(d["fixed"], [])
+        self.assertEqual(len(d["unchecked"]), 2)
+        self.assertEqual(len(d["new"]), 2)
+
+    def test_pairing_finding_after_error(self):
+        old = [line("u1", [], "unpaired_v2")]
+        # an error before pairing says nothing about the pairing
+        d = ccm.drift(old, [line("u1", [], "error")])
+        self.assertEqual((d["fixed"], len(d["unchecked"])), ([], 1))
+        # an error after pairing (the row names its v1 committee) repaired it
+        d = ccm.drift(old, [line("u1", [], "error", v1_committee_id="c1")])
+        self.assertEqual(len(d["fixed"]), 1)
+
+    def test_error_persists(self):
+        d = ccm.drift([line("u1", [], "error")], [line("u1", [], "error")])
+        self.assertEqual(len(d["persisting"]), 1)
 
 
 if __name__ == "__main__":

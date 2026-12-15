@@ -19,7 +19,7 @@ Subcommands:
 
   uv run compare_committee_members.py run                      # full sweep
   uv run compare_committee_members.py run --committee <v2 uid> # pilot / one committee
-  uv run compare_committee_members.py run --recheck latest     # only last run's problems
+  uv run compare_committee_members.py run --recheck latest     # last run's problems
   uv run compare_committee_members.py summary latest
   uv run compare_committee_members.py diff <old run> latest
 
@@ -27,13 +27,16 @@ Endpoints (all GET):
   v2  /query/resources?v=1&type=committee        list every committee (paginated)
   v2  /committees/{uid}/members?v=1              full roster, unpaginated
   v1  project-service/v1/projects?slug=<slug>    v1 project for a v2 project slug
+  v1  project-service/v1/projects                all v1 projects (full runs only)
   v1  project-service/v2/projects/{p}/committees committee tree (subcommittees nested)
   v1  project-service/v2/projects/{p}/committees/{c}/members?pageSize=&offset=
 
 Pairing:
   Committees: v2 project slug -> v1 project; then committee name, exact first,
   then trimmed and case-insensitive. Confirmed pairs are cached in
-  <data dir>/cache/committee-map.json.
+  <data dir>/cache/committee-map.json. A full run also reads the committee tree
+  of every v1 project that no v2 committee points at, and reports each of its
+  committees as v1_only_committee.
   Members: by email (trimmed, lowercased) within a committee pair; a member
   left on one side is cross-checked by username (known-gap:alternate-email).
 
@@ -201,7 +204,8 @@ def v2_view(m):
 
 
 def norm_name(v):
-    """Committee name key for the loose match: trimmed, inner space collapsed, casefolded."""
+    """Committee name key for the loose match: trimmed, inner space collapsed,
+    casefolded."""
     return re.sub(r"\s+", " ", s(v)).casefold()
 
 
@@ -272,7 +276,8 @@ def tag_field(field, v1v, v2v, v2_member, v1_member=None):
         # (handlers_committees.go), so dates without a status never reach v2.
         return "known-gap:voting-dates-without-status"
     if field == "voting_start" and s(v1v) and not s(v2v):
-        # lfx-v1-sync-helper#256 reads votind_start_date__c; existing members not backfilled.
+        # lfx-v1-sync-helper#256 reads votind_start_date__c; existing members
+        # are not backfilled.
         return "known-gap:voting-start-not-backfilled"
     if (
         field in ("role_start", "role_end")
@@ -451,28 +456,34 @@ def tag_alternate_emails(findings, v1v, v2v):
 def match_committees(v2_committees, v1_tree):
     """Pair one project's v2 committees with its flattened v1 committees.
 
+    Every exact match in the project is made before any loose match, so a
+    loose match cannot take a v1 committee that another v2 committee matches
+    exactly. A name that several v1 committees share exactly is left unpaired.
+
     Returns (pairs [(v2, v1, how)], v2_unpaired, v1_unpaired).
     """
     v1_left = list(v1_tree)
-    pairs, v2_left = [], []
+    pairs, loose_todo, v2_left = [], [], []
     for c in sorted(v2_committees, key=lambda c: s(c.get("uid"))):
         exact = [v for v in v1_left if v.get("Name") == c.get("name")]
-        if len(exact) > 1:
+        if len(exact) == 1:
+            v1_left.remove(exact[0])
+            pairs.append((c, exact[0], "exact"))
+        elif exact:
             v2_left.append(c)
-            continue
-        hit, how = (exact[0] if exact else None), "exact"
-        if hit is None:
-            cands = [
-                v
-                for v in v1_left
-                if norm_name(v.get("Name")) == norm_name(c.get("name"))
-            ]
-            hit, how = (cands[0], "loose") if len(cands) == 1 else (None, "")
-        if hit is None:
+        else:
+            loose_todo.append(c)
+    for c in loose_todo:
+        cands = [
+            v for v in v1_left if norm_name(v.get("Name")) == norm_name(c.get("name"))
+        ]
+        if len(cands) == 1:
+            v1_left.remove(cands[0])
+            pairs.append((c, cands[0], "loose"))
+        else:
             v2_left.append(c)
-            continue
-        v1_left.remove(hit)
-        pairs.append((c, hit, how))
+    pairs.sort(key=lambda p: s(p[0].get("uid")))
+    v2_left.sort(key=lambda c: s(c.get("uid")))
     return pairs, v2_left, v1_left
 
 
@@ -677,7 +688,8 @@ class Http:
         total = (d.get("Metadata") or {}).get("TotalSize")
         if len(d.get("Data") or []) >= V1_TREE_PAGE:
             raise ApiError(
-                f"v1 committees of {project_id}: more than {V1_TREE_PAGE} top-level committees"
+                f"v1 committees of {project_id}: more than {V1_TREE_PAGE}"
+                " top-level committees"
             )
         return tree, max(0, (total or 0) - len(tree))
 
@@ -804,22 +816,20 @@ def cmd_run(args):
     v2_all = http.v2_query([("type", "committee")])
     log(f"  {len(v2_all)} v2 committees")
 
-    scope = None
+    scope, prev_rows = None, {}
     if args.committee:
         scope = set(args.committee)
     elif prev:
-        scope = {
-            ln["committee_uid"]
+        prev_rows = {
+            ln["committee_uid"]: ln
             for ln in read_lines(prev)
             if ln.get("committee_uid") and ln["status"] not in ("match",)
         }
+        scope = set(prev_rows)
         log(f"  recheck of {prev.name}: {len(scope)} committees")
     full = scope is None
     committees = [c for c in v2_all if full or c.get("uid") in scope]
-    if scope:
-        missing = scope - {c.get("uid") for c in committees}
-        for uid in sorted(missing):
-            log(f"  {uid}: not in the v2 committee list (deleted or not visible)")
+    missing = sorted(scope - {c.get("uid") for c in committees}) if scope else []
 
     # Group by project UID: a committee's indexed project_slug is only set when
     # the committee is written, so it can be stale after a slug rename.
@@ -839,6 +849,7 @@ def cmd_run(args):
     os.chmod(out_path, 0o600)
     counters = collections.Counter()
     hidden_by_project = {}
+    resolved_v1_projects = set()
 
     def emit(line):
         with out_lock, open(out_path, "a") as out:
@@ -881,7 +892,8 @@ def cmd_run(args):
         return None, None
 
     def resolve_project(pkey, comms):
-        """Return [(v2 committee, v1 project id, v1 committee, how)] plus emitted unpaired lines."""
+        """Return [(v2 committee, v1 project id, v1 committee, how)]; unpaired
+        and v1-only committees are emitted as they are found."""
         cached = [(c, cache.get(c["uid"])) for c in comms]
         if not full and all(v for _c, v in cached):
             return [
@@ -915,6 +927,8 @@ def cmd_run(args):
                 emit(line)
             return []
         pid = s(proj.get("ID"))
+        with cache_lock:
+            resolved_v1_projects.add(pid)
         tree, hidden = http.v1_tree(pid)
         if hidden:
             with cache_lock:
@@ -967,12 +981,69 @@ def cmd_run(args):
                 emit(line)
         return res
 
+    def sweep_v1_projects():
+        """Full runs: report the committees of v1 projects that no v2 committee
+        points at. Projects with a v2 committee are covered by resolve_project;
+        this reads the v1 project list once and the committee tree of each
+        other project, and writes every committee found as v1_only_committee."""
+        v2_slugs = {s(c.get("project_slug")).lower() for c in v2_all}
+        try:
+            projects = http.v1_paged("project-service/v1/projects")
+        except BAD_DATA as e:
+            line = base_line()
+            line.update(
+                key="v1-projects",
+                status="error",
+                error=f"v1 project list: {type(e).__name__}: {e}",
+            )
+            return emit(line)
+        todo = [
+            p
+            for p in projects
+            if s(p.get("ID"))
+            and s(p.get("ID")) not in resolved_v1_projects
+            and s(p.get("Slug")).lower() not in v2_slugs
+        ]
+        log(f"  {len(todo)} v1 projects with no v2 committee; reading their trees")
+
+        def one(p):
+            pid, slug = s(p.get("ID")), s(p.get("Slug"))
+            try:
+                tree, hidden = http.v1_tree(pid)
+            except BAD_DATA as e:
+                line = base_line(v1p=pid)
+                line.update(
+                    key=f"v1-project:{pid}",
+                    project_slug=slug,
+                    status="error",
+                    error=f"v1 committees of project {slug}: {e}",
+                )
+                return emit(line)
+            if hidden:
+                with cache_lock:
+                    hidden_by_project[slug] = hidden
+            for v1c in tree:
+                line = base_line(None, v1c, pid)
+                line.update(
+                    project_slug=slug,
+                    project_name=s(p.get("Name")),
+                    v1_project_status=s(p.get("Status")),
+                    status="v1_only_committee",
+                    reason="no v2 committee in this project",
+                    v1_total_members=v1c.get("TotalMembers"),
+                )
+                emit(line)
+
+        with cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
+            list(ex.map(one, todo))
+
     def compare_one(c, pid, v1c, how):
         line = base_line(c, v1c, pid)
         line["pairing"] = how
         try:
             v1_rows = http.v1_paged(
-                f"project-service/v2/projects/{seg(pid)}/committees/{seg(v1c['ID'])}/members"
+                f"project-service/v2/projects/{seg(pid)}"
+                f"/committees/{seg(v1c['ID'])}/members"
             )
             st, v2_rows = http.get(
                 "v2", f"/committees/{seg(c['uid'])}/members", {"v": "1"}
@@ -1003,6 +1074,21 @@ def cmd_run(args):
         )
         emit(line)
 
+    # A requested committee that is not in the v2 list keeps a row, so `diff`
+    # reports its old findings as unchecked and the next recheck asks again.
+    for uid in missing:
+        log(f"  {uid}: not in the v2 committee list (deleted or not visible)")
+        old = prev_rows.get(uid, {})
+        line = base_line({"uid": uid})
+        for k in ("name", "project_slug", "project_uid", "project_name", "category"):
+            line[k] = s(old.get(k))
+        line["v1_project_id"] = s(old.get("v1_project_id"))
+        line["v1_committee_id"] = s(old.get("v1_committee_id"))
+        line.update(status="missing_v2", reason="not in the v2 committee list")
+        emit(line)
+        with cache_lock:
+            cache.pop(uid, None)
+
     pairs = []
     with cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
         futs = {
@@ -1021,6 +1107,8 @@ def cmd_run(args):
                         error=f"project {s(comms[0].get('project_slug'))}: {e}",
                     )
                     emit(line)
+    if full:
+        sweep_v1_projects()
     log(f"  {len(pairs)} committee pairs; comparing rosters ...")
     with cf.ThreadPoolExecutor(max_workers=args.workers) as ex:
         list(ex.map(lambda p: compare_one(*p), pairs))
@@ -1099,13 +1187,15 @@ def write_summary(run_dir):
         "known_gaps_only",
         "mismatch",
         "unpaired_v2",
+        "missing_v2",
         "v1_only_committee",
         "error",
     ):
         r.append(f"| {k} | {st[k]} |")
     r += [
         "",
-        f"Paired committees: {paired}; members compared v1 {members['v1']}, v2 {members['v2']}. "
+        f"Paired committees: {paired}; members compared v1 {members['v1']}, "
+        f"v2 {members['v2']}. "
         f"Committees fully matching: {st['match'] + st['known_gaps_only']} of {paired}"
         + (
             f" ({100 * (st['match'] + st['known_gaps_only']) / paired:.1f}%)."
@@ -1143,11 +1233,13 @@ def write_summary(run_dir):
         "|---|---|---|---|",
     ]
     r += [f"| {n} | {md(p)} | {md(nm)} | {u} |" for n, p, nm, u in worst[:40]]
-    errs = [ln for ln in lines if ln["status"] in ("error", "unpaired_v2")]
+    errs = [
+        ln for ln in lines if ln["status"] in ("error", "unpaired_v2", "missing_v2")
+    ]
     if errs:
         r += [
             "",
-            "## Errors and unpaired v2 committees",
+            "## Errors and unpaired or missing v2 committees",
             "",
             "| Status | Project | Committee | Detail |",
             "|---|---|---|---|",
@@ -1170,12 +1262,20 @@ def cmd_summary(args):
 # --------------------------------------------------------------------------
 # diff (drift between runs)
 # --------------------------------------------------------------------------
+# A committee whose rosters were both read and compared.
+COMPARED_STATUSES = ("match", "known_gaps_only", "mismatch")
+# Committee-level statuses that `diff` tracks as a finding of their own.
+COMMITTEE_STATUSES = ("unpaired_v2", "v1_only_committee", "missing_v2", "error")
+# A committee whose pairing is not known either: its pairing status is unchecked.
+UNKNOWN_PAIRING = ("error", "missing_v2")
+
+
 def index_findings(lines):
     idx = {}
     for ln in lines:
         for f in ln["findings"]:
             idx[finding_key(ln, f)] = (ln, f)
-        if ln["status"] in ("unpaired_v2", "v1_only_committee", "error"):
+        if ln["status"] in COMMITTEE_STATUSES:
             idx[f"{ln['key']}|||{ln['status']}|"] = (
                 ln,
                 {
@@ -1191,25 +1291,59 @@ def index_findings(lines):
 
 
 def drift(old_lines, new_lines):
-    """Compare findings of two runs. Only committees present in the new run are
-    in scope, so a recheck does not report unchecked committees as fixed. A
-    committee that errored in the new run was not checked either: its old
-    findings are reported as unchecked, not fixed."""
-    scope = {ln["key"] for ln in new_lines}
-    errored = {ln["key"] for ln in new_lines if ln["status"] == "error"}
-    old_all = index_findings(old_lines)
-    old = {
-        k: v
-        for k, v in old_all.items()
-        if v[0]["key"] in scope and v[0]["key"] not in errored
+    """Compare findings of two runs.
+
+    Only committees present in the new run are in scope, so a recheck does not
+    report unchecked committees as fixed. A v1-only committee (key `v1:<id>`)
+    that the new run pairs with a v2 committee is in scope under its v2 key,
+    matched by v1 project and committee ID, so creating it in v2 shows as fixed.
+
+    An old finding absent from the new run is fixed only if the new run
+    checked it: a member finding needs both rosters compared (a status in
+    COMPARED_STATUSES), and a committee-level finding needs the pairing to be
+    known (not `missing_v2`, nor an `error` before pairing). Otherwise it is
+    unchecked."""
+    by_key = {ln["key"]: ln for ln in new_lines}
+    by_v1 = {
+        (ln.get("v1_project_id"), ln.get("v1_committee_id")): ln
+        for ln in new_lines
+        if ln.get("v1_committee_id")
+        and ln["status"] not in ("unpaired_v2", "missing_v2")
     }
+
+    def new_row(old_ln):
+        row = by_key.get(old_ln["key"])
+        if row is None and old_ln["key"].startswith("v1:"):
+            v1 = (old_ln.get("v1_project_id"), old_ln.get("v1_committee_id"))
+            row = by_v1.get(v1)
+        return row
+
+    def checked(f, row):
+        if f["kind"] not in COMMITTEE_STATUSES:
+            return row["status"] in COMPARED_STATUSES
+        # an error row that names its v1 committee failed after pairing
+        return row["status"] not in UNKNOWN_PAIRING or bool(
+            row["status"] == "error" and row.get("v1_committee_id")
+        )
+
+    old_all = index_findings(old_lines)
     new = index_findings(new_lines)
-    unchecked = sorted(k for k, v in old_all.items() if v[0]["key"] in errored)
+    fixed, persisting, unchecked = [], [], []
+    for k, (old_ln, f) in old_all.items():
+        row = new_row(old_ln)
+        if row is None:
+            continue  # committee not in the new run: out of scope
+        if k in new:
+            persisting.append(k)
+        elif checked(f, row):
+            fixed.append(k)
+        else:
+            unchecked.append(k)
     return {
-        "new": sorted(set(new) - set(old) - set(unchecked)),
-        "fixed": sorted(set(old) - set(new)),
-        "persisting": sorted(set(new) & set(old)),
-        "unchecked": unchecked,
+        "new": sorted(set(new) - set(old_all)),
+        "fixed": sorted(fixed),
+        "persisting": sorted(persisting),
+        "unchecked": sorted(unchecked),
         "_old": old_all,
         "_new": new,
     }
@@ -1252,8 +1386,10 @@ def cmd_diff(args):
         (
             f"New {len(d['new'])}, fixed {len(d['fixed'])}, "
             f"persisting {len(d['persisting'])}, unchecked {len(d['unchecked'])} "
-            f"(scope: committees in {new_run.name}; unchecked = old findings on "
-            "committees that errored in it)."
+            f"(scope: committees in {new_run.name}; unchecked = old findings it "
+            "could not check: member findings on a committee it did not compare, "
+            "and pairing findings on a committee that errored before pairing or "
+            "is missing from v2)."
         ),
         "",
         "| State | Tag | Field / kind | Findings |",
@@ -1284,7 +1420,9 @@ def main(argv=None):
         metavar="RUN",
         help="only committees that were not a full match in RUN ('latest')",
     )
-    r.add_argument("--workers", type=int, default=24)
+    r.add_argument(
+        "--workers", type=int, default=24, help="concurrent requests (default 24)"
+    )
     r.add_argument(
         "--refresh-map", action="store_true", help="ignore the cached committee pairing"
     )

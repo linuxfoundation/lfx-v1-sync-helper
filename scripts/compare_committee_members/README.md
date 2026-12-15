@@ -11,11 +11,15 @@ Log in first with `lfx auth login`, then:
 uv run compare_committee_members.py run                      # full sweep
 uv run compare_committee_members.py run --committee <v2 uid> # one committee (repeatable)
 uv run compare_committee_members.py run --recheck latest     # only the last run's problems
+uv run compare_committee_members.py run --refresh-map        # ignore the cached committee pairing
+uv run compare_committee_members.py run --workers 8          # concurrent requests (default 24)
 uv run compare_committee_members.py summary latest           # rewrite summary.md
 uv run compare_committee_members.py diff <old run> latest    # drift: new / fixed / persisting
 ```
 
 `run` also writes `summary.md` when it finishes. A run directory can be named by its timestamp, by its full path, or as `latest`.
+
+`--workers` sets how many requests run at once against the production APIs; lower it to go easier on them. `--refresh-map` makes a `--committee` or `--recheck` run ignore the pairing cache and pair its committees again (a full run always does).
 
 ## Run data
 
@@ -39,7 +43,8 @@ Each committee line has one of these statuses:
 | `known_gaps_only` | Every finding is tagged `known-gap:*`. |
 | `mismatch` | At least one `real` finding. |
 | `unpaired_v2` | No v1 committee was found for this v2 committee: no v1 project for its slug, or no committee with its name. |
-| `v1_only_committee` | A v1 committee under a paired project that has no v2 committee with the same name. Full runs only. |
+| `missing_v2` | A committee that `--committee` or `--recheck` asked for is no longer in the v2 committee list (deleted, or not visible to the token). The row keeps the previous run's name and project, and the next `--recheck` asks for it again. |
+| `v1_only_committee` | A v1 committee with no v2 counterpart: either under a paired project with no v2 committee of the same name, or under a v1 project that has no v2 committee at all. Full runs only. |
 | `error` | An API call failed after retries. |
 
 ## How it pairs records
@@ -47,11 +52,20 @@ Each committee line has one of these statuses:
 Committees are paired in two steps:
 
 1. v2 committees are grouped by `project_uid`, and each slug seen on that project's committees is tried, most common first, against `project-service/v1/projects?slug=`. A committee's indexed `project_slug` is set only when the committee is written, so it can be stale after a project slug rename.
-2. The v1 committee tree is flattened, and committees are matched by name: an exact match first, then a trimmed, case-insensitive match. A name that several v1 committees share is left unpaired rather than guessed.
+2. The v1 committee tree is flattened, and committees are matched by name: every exact match in the project first, then a trimmed, case-insensitive match among the committees left, so a loose match never takes a v1 committee that another v2 committee matches exactly. A name that several v1 committees share is left unpaired rather than guessed.
 
 Confirmed pairs are cached, so `--committee` and `--recheck` runs skip the project and tree calls. A full run rebuilds the cache, and a scoped run drops the pair of any committee it finds unpaired. The cache is kept per pair of API bases, and `--recheck` and `diff` refuse runs made against different bases.
 
 Members are paired by email, trimmed and lowercased, within a committee pair. A member left on one side is then cross-checked by username (case-insensitive) against the other side's roster; see `known-gap:alternate-email`.
+
+## Coverage
+
+A full run checks every v1 committee:
+
+- For each v1 project that some v2 committee points at, the v1 committee tree is read, and every v1 committee left unpaired is reported as `v1_only_committee`.
+- Every other v1 project is then read from `project-service/v1/projects` (one paged list), and its committee tree is read too. Each committee found is reported as `v1_only_committee` with the reason `no v2 committee in this project` and the v1 project's `v1_project_status`. Most of these projects have no committees, so this adds about one small GET per project, roughly 1,500 on production.
+
+`--committee` and `--recheck` runs check only the v2 committees they name.
 
 ## Compared fields and normalization
 
@@ -87,7 +101,12 @@ A finding is either `real` or one of the known sync-helper gaps below. Known gap
 
 ## Tracking drift
 
-`diff OLD NEW` matches findings on the key committee + email + kind + field, and reports each as new, fixed or persisting. Only committees present in `NEW` are in scope, so diffing a `--recheck` run against a full run never reports unchecked committees as fixed. Findings on a committee that errored in `NEW` are reported as unchecked, not fixed.
+`diff OLD NEW` matches findings on the key committee + email + kind + field, and reports each as new, fixed, persisting or unchecked. A committee's status other than a compared pairing (`unpaired_v2`, `missing_v2`, `v1_only_committee`, `error`) is tracked as a finding of its own.
+
+- Only committees present in `NEW` are in scope, so diffing a `--recheck` run against a full run never reports unchecked committees as fixed.
+- A `v1_only_committee` row is keyed by its v1 committee ID. When a later run pairs that v1 committee (same v1 project and committee ID) with a v2 committee, the old `v1_only_committee` finding is reported as fixed.
+- A member finding is fixed only if `NEW` compared both rosters (`match`, `known_gaps_only` or `mismatch`). On a committee that is `unpaired_v2`, `missing_v2` or `error` in `NEW`, old member findings are reported as unchecked.
+- A committee-level finding, such as an old `unpaired_v2`, is unchecked when the committee is `missing_v2` in `NEW` or errored before it was paired.
 
 Typical loop:
 
@@ -97,7 +116,7 @@ Typical loop:
 
 ## Expected time
 
-Measured on production on 2026-12-14 with 24 workers:
+Measured on production on 2026-12-14 with 24 workers, before full runs also swept v1 projects with no v2 committee:
 
 | Run | Time |
 |---|---|
