@@ -538,10 +538,13 @@ func v1OrgServiceTrimmedWebsite(value string) string {
 
 // findV1OrgAfterCreateConflict looks for the salesforce.account row an
 // Organization Service create conflicted with, using the service's own
-// uniqueness rules rather than the domain search that missed it: website or
-// account_domain__c equal to the website as the service trims it
+// uniqueness rules, slightly widened, rather than the domain search that
+// missed it: website (the service's check) or account_domain__c (which the
+// service does not check, but which the domain search treats as the primary
+// domain) equal to the website as the service trims it
 // (trimV1OrgServiceWebsite), or a name equal case-insensitively to name or
-// to clearbitName (the legal name in a Clearbit conflict); not soft-deleted,
+// to clearbitName (the legal name in a Clearbit conflict, which the service
+// compares exactly); not soft-deleted,
 // of any record type, excluding the individual placeholder accounts. A
 // website match ranks above a name-only match, then
 // compareAccountsForDomainMatch against the v2 website's domain; several

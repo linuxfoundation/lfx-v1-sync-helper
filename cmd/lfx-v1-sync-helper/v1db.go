@@ -601,9 +601,12 @@ const accountOrgCreateConflictLimit = 100
 
 // dbFindAccountsForOrgCreateConflict returns the salesforce.account rows an
 // Organization Service org create conflicts with, using its uniqueness
-// checks: isdeleted false, any record type, and website or account_domain__c
-// equal (as v1OrgServiceTrimmedWebsiteSQL) to trimmedWebsite, or name equal
-// case-insensitively to one of names. excludeSFIDs are left out. Website
+// checks, slightly widened: isdeleted false, any record type, and website
+// (the service's check) or account_domain__c (not checked by the service;
+// the primary domain the domain search also matches) equal (as
+// v1OrgServiceTrimmedWebsiteSQL) to trimmedWebsite, or name equal
+// case-insensitively to one of names (the service compares the Clearbit
+// legal name exactly). excludeSFIDs are left out. Website
 // matches come first, then oldest first; see orgCreateConflictQuery.
 func dbFindAccountsForOrgCreateConflict(ctx context.Context, trimmedWebsite string, names, excludeSFIDs []string) ([]accountRow, error) {
 	lowerNames := make([]string, 0, len(names))
