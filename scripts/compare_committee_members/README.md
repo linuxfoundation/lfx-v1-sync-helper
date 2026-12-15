@@ -40,7 +40,7 @@ Each committee line has one of these statuses:
 | Status | Meaning |
 |---|---|
 | `match` | No findings. |
-| `known_gaps_only` | Every finding is tagged `known-gap:*`. |
+| `known_gaps_only` | The rosters still differ, but every finding is tagged `known-gap:*`: a difference the sync helper makes by design or by a known defect, such as a v1 member with a blank email that is never synced. It is not a match; `summary` counts it with `match` only as "no real findings", and reports `match` alone as identical rosters. |
 | `mismatch` | At least one `real` finding. |
 | `unpaired_v2` | No v1 committee was found for this v2 committee: no v1 project for its slug, or no committee with its name. |
 | `missing_v2` | A committee that `--committee` or `--recheck` asked for is no longer in the v2 committee list (deleted, or not visible to the token). The row keeps the previous run's name and project, and the next `--recheck` asks for it again. |
@@ -52,7 +52,7 @@ Each committee line has one of these statuses:
 Committees are paired in two steps:
 
 1. v2 committees are grouped by `project_uid`, and each slug seen on that project's committees is tried, most common first, against `project-service/v1/projects?slug=`. A committee's indexed `project_slug` is set only when the committee is written, so it can be stale after a project slug rename.
-2. The v1 committee tree is flattened, and committees are matched by name: every exact match in the project first, then a trimmed, case-insensitive match among the committees left, so a loose match never takes a v1 committee that another v2 committee matches exactly. A name that several v1 committees share is left unpaired rather than guessed.
+2. The v1 committee tree is flattened, and committees are matched by name: every exact match in the project first, then a trimmed, case-insensitive match among the committees left, so a loose match never takes a v1 committee that another v2 committee matches exactly. A name that several v1 committees share is left unpaired rather than guessed, and so is a loose name that several of the v1 committees left, or several of the v2 committees left, share (v1 `Board` with v2 `board` and `BOARD`). Only made pairs are cached, so an ambiguous one never is.
 
 Confirmed pairs are cached, so `--committee` and `--recheck` runs skip the project and tree calls. A full run rebuilds the cache, and a scoped run drops the pair of any committee it finds unpaired. The cache is kept per pair of API bases, and `--recheck` and `diff` refuse runs made against different bases.
 
@@ -63,7 +63,7 @@ Members are paired by email, trimmed and lowercased, within a committee pair. A 
 A full run checks every v1 committee:
 
 - For each v1 project that some v2 committee points at, the v1 committee tree is read, and every v1 committee left unpaired is reported as `v1_only_committee`.
-- Every other v1 project is then read from `project-service/v1/projects` (one paged list), and its committee tree is read too. Each committee found is reported as `v1_only_committee` with the reason `no v2 committee in this project` and the v1 project's `v1_project_status`. Most of these projects have no committees, so this adds about one small GET per project, roughly 1,500 on production.
+- Every other v1 project is then read from `project-service/v1/projects` (one paged list), and its committee tree is read too. Each committee found is reported as `v1_only_committee` with the reason `no v2 committee in this project` and the v1 project's `v1_project_status`. A v1 project is left out of this sweep by the v1 project ID a v2 project resolved to, so a stale indexed slug cannot hide another v1 project that now owns it; only the slugs of v2 projects that resolved to no v1 project, or failed with an error, are left out by slug. Most of these projects have no committees, so this adds about one small GET per project, roughly 1,500 on production.
 
 `--committee` and `--recheck` runs check only the v2 committees they name.
 

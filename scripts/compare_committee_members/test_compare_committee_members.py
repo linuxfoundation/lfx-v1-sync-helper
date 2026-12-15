@@ -316,6 +316,16 @@ class MatchCommittees(unittest.TestCase):
         self.assertEqual(pairs, [])
         self.assertEqual(len(v2_left), 1)
 
+    def test_case_distinct_v2_names_loose_match_is_unpaired(self):
+        for uids in (("a", "b"), ("b", "a")):
+            pairs, v2_left, v1_left = ccm.match_committees(
+                [{"uid": uids[0], "name": "board"}, {"uid": uids[1], "name": "BOARD"}],
+                [{"ID": "1", "Name": "Board"}],
+            )
+            self.assertEqual(pairs, [])
+            self.assertEqual([c["uid"] for c in v2_left], ["a", "b"])
+            self.assertEqual([v["ID"] for v in v1_left], ["1"])
+
 
 def line(uid, findings, status="mismatch", **kw):
     ln = {
@@ -468,8 +478,21 @@ class FakeResponse:
         return False
 
 
+class TruncatedResponse(FakeResponse):
+    """A 200 response whose body read raises, as when the connection closes
+    before the advertised Content-Length arrives."""
+
+    def __init__(self, exc):
+        super().__init__(None)
+        self._exc = exc
+
+    def read(self):
+        raise self._exc
+
+
 class ScriptedOpener:
-    """Replays HTTP status codes (int) or bodies (anything else); no network."""
+    """Replays HTTP errors ((code, headers)), body read failures (exceptions)
+    or bodies (anything else); no network."""
 
     def __init__(self, script):
         self.script, self.auth = list(script), []
@@ -477,6 +500,8 @@ class ScriptedOpener:
     def open(self, req, timeout=None):
         self.auth.append(req.get_header("Authorization"))
         item = self.script.pop(0)
+        if isinstance(item, BaseException):
+            return TruncatedResponse(item)
         if not isinstance(item, tuple):
             return FakeResponse(item)
         code, headers = item
@@ -525,6 +550,18 @@ class HttpRetry(unittest.TestCase):
     def test_gives_up_after_retries(self):
         _, res = self.get([(500, {})] * 3, retries=2)
         self.assertEqual(res, (500, None))
+        self.assertEqual(self.waits(), [2, 4])
+
+    def test_truncated_body_is_retried(self):
+        cut = http.client.IncompleteRead(b'{"o', 10)
+        _, res = self.get([cut, {"ok": 1}])
+        self.assertEqual(res, (200, {"ok": 1}))
+        self.assertEqual(self.waits(), [2])
+
+    def test_truncated_body_after_retries_is_an_api_error(self):
+        cut = http.client.IncompleteRead(b"", 10)
+        with self.assertRaisesRegex(ccm.ApiError, "IncompleteRead|bytes read"):
+            self.get([cut] * 3, retries=2)
         self.assertEqual(self.waits(), [2, 4])
 
     def test_other_errors_are_not_retried(self):
@@ -696,6 +733,47 @@ class CmdRun(unittest.TestCase):
         )
         self.assertEqual(set(self.cache()), {"u1", "u2"})
 
+    def test_stale_slug_does_not_hide_another_v1_project(self):
+        # u2 still carries proj-b, project p1's old slug, now owned by p2
+        FakeApi.world.v2_committees[1]["project_slug"] = "proj-b"
+        _, rows = self.run_tool()
+        self.assertEqual(rows["v2:u2"]["v1_project_id"], "p1")
+        self.assertEqual(rows["v1:c9"]["status"], "v1_only_committee")
+        self.assertEqual(rows["v1:c9"]["reason"], "no v2 committee in this project")
+
+    def test_unresolved_project_slug_is_not_swept(self):
+        # no v1 project matches proj-x, so its v1 namesake is not swept as v1-only
+        FakeApi.world.v2_committees.append(
+            {"uid": "u9", "name": "TSC", "project_uid": "v2x", "project_slug": "proj-x"}
+        )
+        FakeApi.world.v1_projects.append(
+            {"ID": "p9", "Slug": "Proj-X", "Name": "X", "Status": "Active"}
+        )
+        FakeApi.world.trees["p9"] = [{"ID": "c99", "Name": "TSC"}]
+        _, rows = self.run_tool()
+        self.assertEqual(rows["v2:u9"]["status"], "unpaired_v2")
+        self.assertNotIn("v1:c99", rows)
+
+    def test_ambiguous_loose_pair_is_unpaired_and_not_cached(self):
+        FakeApi.world.v2_committees[0]["name"] = "board"
+        FakeApi.world.v2_committees.append(
+            {
+                "uid": "u3",
+                "name": "BOARD",
+                "project_uid": "v2p",
+                "project_slug": "proj-a",
+            }
+        )
+        _, rows = self.run_tool()
+        for k in ("v2:u1", "v2:u3"):
+            self.assertEqual(rows[k]["status"], "unpaired_v2")
+            self.assertEqual(
+                rows[k]["reason"],
+                "several v2 committees have this name ignoring case and spacing",
+            )
+        self.assertEqual(rows["v1:c1"]["status"], "v1_only_committee")
+        self.assertEqual(set(self.cache()), {"u2"})
+
     def test_scoped_run_uses_the_pairing_cache(self):
         self.run_tool()
         _, rows = self.run_tool("--committee", "u2")
@@ -739,6 +817,19 @@ class CmdRun(unittest.TestCase):
 class Summary(unittest.TestCase):
     def test_markdown_cell_is_escaped(self):
         self.assertEqual(ccm.md("a | b\nc"), "a \\| b c")
+
+    def test_known_gaps_only_is_not_counted_as_identical(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = pathlib.Path(tmp)
+            gap = dict(finding("", "blank_email"), kind="v1_only", tag="known-gap:x")
+            ln = line("u1", [gap], status="known_gaps_only")
+            (run / "committees.jsonl").write_text(json.dumps(ln) + "\n")
+            with contextlib.redirect_stderr(io.StringIO()):
+                ccm.write_summary(run)
+            text = (run / "summary.md").read_text()
+        self.assertIn("identical rosters (match): 0 of 1 (0.0%)", text)
+        self.assertIn("no real findings (match + known_gaps_only): 1 of 1", text)
+        self.assertNotIn("fully matching", text)
 
 
 class Drift(unittest.TestCase):

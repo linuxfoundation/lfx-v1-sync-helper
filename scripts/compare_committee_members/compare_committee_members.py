@@ -54,6 +54,7 @@ import collections
 import concurrent.futures as cf
 import datetime as dt
 import hashlib
+import http.client
 import json
 import os
 import pathlib
@@ -458,7 +459,9 @@ def match_committees(v2_committees, v1_tree):
 
     Every exact match in the project is made before any loose match, so a
     loose match cannot take a v1 committee that another v2 committee matches
-    exactly. A name that several v1 committees share exactly is left unpaired.
+    exactly. A name that several v1 committees share exactly is left unpaired,
+    and so is a loose name that several v1 committees, or several still
+    unpaired v2 committees, share (v1 `Board` with v2 `board` and `BOARD`).
 
     Returns (pairs [(v2, v1, how)], v2_unpaired, v1_unpaired).
     """
@@ -473,11 +476,14 @@ def match_committees(v2_committees, v1_tree):
             v2_left.append(c)
         else:
             loose_todo.append(c)
+    v2_loose = collections.Counter(
+        norm_name(c.get("name")) for c in loose_todo + v2_left
+    )
     for c in loose_todo:
         cands = [
             v for v in v1_left if norm_name(v.get("Name")) == norm_name(c.get("name"))
         ]
-        if len(cands) == 1:
+        if len(cands) == 1 and v2_loose[norm_name(c.get("name"))] == 1:
             v1_left.remove(cands[0])
             pairs.append((c, cands[0], "loose"))
         else:
@@ -615,7 +621,13 @@ class Http:
                     time.sleep(wait)
                     continue
                 return e.code, None
-            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            except (
+                urllib.error.URLError,
+                http.client.HTTPException,  # IncompleteRead: body cut short
+                TimeoutError,
+                OSError,
+                ValueError,
+            ) as e:
                 if attempt < retries:
                     attempt += 1
                     time.sleep(min(30, 2**attempt))
@@ -849,7 +861,7 @@ def cmd_run(args):
     os.chmod(out_path, 0o600)
     counters = collections.Counter()
     hidden_by_project = {}
-    resolved_v1_projects = set()
+    resolved_v1_projects, resolved_pkeys = set(), set()
 
     def emit(line):
         with out_lock, open(out_path, "a") as out:
@@ -929,6 +941,7 @@ def cmd_run(args):
         pid = s(proj.get("ID"))
         with cache_lock:
             resolved_v1_projects.add(pid)
+            resolved_pkeys.add(pkey)
         tree, hidden = http.v1_tree(pid)
         if hidden:
             with cache_lock:
@@ -938,6 +951,7 @@ def cmd_run(args):
         pairs, v2_left, v1_left = match_committees(all_v2, tree)
         in_scope = {c["uid"] for c in comms}
         names = collections.Counter(v.get("Name") for v in tree)
+        v2_names = collections.Counter(norm_name(c.get("name")) for c in v2_left)
         with cache_lock:
             for c in v2_left:
                 cache.pop(c["uid"], None)
@@ -959,7 +973,12 @@ def cmd_run(args):
                     reason=(
                         "several v1 committees have this name"
                         if names[c.get("name")] > 1
-                        else "no v1 committee with this name"
+                        else (
+                            "several v2 committees have this name"
+                            " ignoring case and spacing"
+                            if v2_names[norm_name(c.get("name"))] > 1
+                            else "no v1 committee with this name"
+                        )
                     )
                     + (
                         f" (v1 API omits {hidden} of this project's committees)"
@@ -985,8 +1004,16 @@ def cmd_run(args):
         """Full runs: report the committees of v1 projects that no v2 committee
         points at. Projects with a v2 committee are covered by resolve_project;
         this reads the v1 project list once and the committee tree of each
-        other project, and writes every committee found as v1_only_committee."""
-        v2_slugs = {s(c.get("project_slug")).lower() for c in v2_all}
+        other project, and writes every committee found as v1_only_committee.
+        A project is skipped by the v1 project ID it resolved to; only the
+        slugs of v2 projects that did not resolve (no v1 match, or an error)
+        are skipped by slug, so a stale indexed slug of a resolved project
+        cannot hide another v1 project that now owns that slug."""
+        v2_slugs = {
+            s(c.get("project_slug")).lower()
+            for c in v2_all
+            if project_key(c) not in resolved_pkeys
+        }
         try:
             projects = http.v1_paged("project-service/v1/projects")
         except BAD_DATA as e:
@@ -1196,12 +1223,16 @@ def write_summary(run_dir):
         "",
         f"Paired committees: {paired}; members compared v1 {members['v1']}, "
         f"v2 {members['v2']}. "
-        f"Committees fully matching: {st['match'] + st['known_gaps_only']} of {paired}"
+        f"Committees with identical rosters (match): {st['match']} of {paired}"
+        + (f" ({100 * st['match'] / paired:.1f}%)" if paired else "")
+        + "; with no real findings (match + known_gaps_only): "
+        f"{st['match'] + st['known_gaps_only']} of {paired}"
         + (
             f" ({100 * (st['match'] + st['known_gaps_only']) / paired:.1f}%)."
             if paired
             else "."
-        ),
+        )
+        + " known_gaps_only rosters still differ, only in ways tagged known-gap.",
         "",
         "## Findings by tag",
         "",
