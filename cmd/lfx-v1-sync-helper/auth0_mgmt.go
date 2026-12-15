@@ -631,10 +631,22 @@ func existingEmailLink(ctx context.Context, primaryUser *management.User, email 
 			if !strings.EqualFold(profileEmail, email) {
 				continue
 			}
-			// Linked to our primary user (rare race after the Read above)
-			// but unverified: report it like the identities check above.
-			if u.GetID() == primaryAuth0ID && !emailIdentityVerified(identity) {
-				return false, linkedEmailUnverifiedError(ctx, primaryAuth0ID, email, identity.GetUserID(), "already_linked")
+			// Search is eventually consistent. Revalidate same-user hits by
+			// ID, then apply the verification gate to the fresh identity.
+			if u.GetID() == primaryAuth0ID {
+				current, readErr := fetchAuth0User(ctx, primaryAuth0ID)
+				if readErr != nil {
+					return false, fmt.Errorf("verifying current email identity ownership: %w", readErr)
+				}
+				currentID := linkedEmailIdentityUserID(current, email)
+				if currentID == "" {
+					continue
+				}
+				for _, currentIdentity := range current.Identities {
+					if currentIdentity.GetProvider() == "email" && currentIdentity.GetConnection() == "email" && currentIdentity.GetUserID() == currentID && !emailIdentityVerified(currentIdentity) {
+						return false, linkedEmailUnverifiedError(ctx, primaryAuth0ID, email, currentID, "already_linked")
+					}
+				}
 			}
 			// Email is already linked somewhere. Even if it happens to be
 			// to our primary user, abort: idempotency is satisfied either way.
@@ -801,29 +813,52 @@ func linkEmailIdentity(ctx context.Context, primaryUser *management.User, email 
 	return true, nil
 }
 
+// linkedEmailIdentityUserID returns the user ID of the "email" connection
+// identity linked to primaryUser whose profile email equals email
+// (case-insensitive), or "" when no such identity is linked. Identities from
+// other providers or connections are never matched.
+func linkedEmailIdentityUserID(primaryUser *management.User, email string) string {
+	if primaryUser == nil {
+		return ""
+	}
+	for _, identity := range primaryUser.Identities {
+		if identity.GetProvider() != "email" || identity.GetConnection() != "email" {
+			continue
+		}
+		if profileEmail, _ := identity.GetProfileData()["email"].(string); strings.EqualFold(profileEmail, email) {
+			return identity.GetUserID()
+		}
+	}
+	return ""
+}
+
+// safeWithdrawalError preserves retry classification without exposing Auth0
+// response bodies (which can contain personal data) in withdrawal logs.
+type safeWithdrawalError struct{ cause error }
+
+func (e safeWithdrawalError) Error() string {
+	var mgmtErr management.Error
+	if errors.As(e.cause, &mgmtErr) {
+		return fmt.Sprintf("Auth0 withdrawal request failed (status %d)", mgmtErr.Status())
+	}
+	return "Auth0 withdrawal request failed"
+}
+
+func (e safeWithdrawalError) Unwrap() error { return e.cause }
+
 // unlinkEmailIdentity removes a linked email identity from the primary Auth0 account.
 // It is idempotent: if the email is not linked, it returns nil. The caller must
 // pass the pre-fetched primary Auth0 user to avoid a redundant Management API read.
 func unlinkEmailIdentity(ctx context.Context, primaryUser *management.User, email string) error {
 	primaryAuth0ID := primaryUser.GetID()
 
-	// Find the email identity matching this email address.
-	var secondaryUserID string
-	for _, identity := range primaryUser.Identities {
-		if identity.GetProvider() == "email" && identity.GetConnection() == "email" {
-			if profileEmail, _ := identity.GetProfileData()["email"].(string); strings.EqualFold(profileEmail, email) {
-				secondaryUserID = identity.GetUserID()
-				break
-			}
-		}
-	}
-
+	secondaryUserID := linkedEmailIdentityUserID(primaryUser, email)
 	if secondaryUserID == "" {
-		// Backfill seeds an Auth0 linked identity for every active v1 alt
-		// email, so an unlink request that finds nothing is unexpected and
-		// worth surfacing. Still idempotent — return nil.
-		logger.With("auth0_user_id", primaryAuth0ID, "email", email).
-			WarnContext(ctx, "email not linked to user, nothing to unlink")
+		// Expected for a redelivered withdrawal whose unlink already
+		// succeeded, and for an address that was never linked (unverified,
+		// or withdrawn before it was synced). Idempotent — return nil.
+		logger.With("auth0_user_id", primaryAuth0ID).
+			InfoContext(ctx, "email not linked to user, nothing to unlink")
 		return nil
 	}
 
@@ -835,10 +870,10 @@ func unlinkEmailIdentity(ctx context.Context, primaryUser *management.User, emai
 		if errors.As(err, &mgmtErr) && mgmtErr.Status() == http.StatusNotFound {
 			return nil
 		}
-		return fmt.Errorf("failed to unlink email %s from user %s: %w", email, primaryAuth0ID, err)
+		return safeWithdrawalError{err}
 	}
 
-	logger.With("auth0_user_id", primaryAuth0ID, "email", email).
+	logger.With("auth0_user_id", primaryAuth0ID, "email_identity_id", secondaryUserID).
 		InfoContext(ctx, "unlinked email identity from Auth0 user")
 	return nil
 }
