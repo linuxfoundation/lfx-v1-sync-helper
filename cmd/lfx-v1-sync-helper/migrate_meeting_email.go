@@ -247,6 +247,8 @@ func migrateMeetingEmailForUser(ctx context.Context, username string, dryRun boo
 		row.Outcome = skip
 		return row, nil
 	}
+	// Keep the known active address for an Auth0-not-found skip.
+	row.V1MeetingEmail = strings.ToLower(strings.TrimSpace(pref.Address.String))
 
 	// The v1 lookup ignores case but mapUsernameToAuthSub does not, so derive
 	// the Auth0 ID from the stored username, as the skills sync does. A blank

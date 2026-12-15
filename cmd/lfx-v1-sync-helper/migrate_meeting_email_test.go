@@ -336,7 +336,7 @@ func checkMeetingEmailSkipLogs(t *testing.T, logged string) {
 		"unverified": {"auth0|unverified", "unverified_in_auth0", "unverified@example.org", ""},
 		"ghost":      {"auth0|ghost", "v1_user_not_found", "", ""},
 		"shared":     {"auth0|shared", "v1_user_ambiguous", "", ""},
-		"noauth0":    {"auth0|noauth0", "auth0_user_not_found", "", ""},
+		"noauth0":    {"auth0|noauth0", "auth0_user_not_found", "noauth0@example.org", ""},
 	}
 	for _, line := range strings.Split(strings.TrimSpace(logged), "\n") {
 		var record map[string]any
