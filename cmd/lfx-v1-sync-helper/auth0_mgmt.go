@@ -474,6 +474,18 @@ func linkEmailIdentity(ctx context.Context, primaryUser *management.User, email 
 			if !strings.EqualFold(profileEmail, email) {
 				continue
 			}
+			// Search is eventually consistent. A just-unlinked identity can
+			// still appear on our own account; verify it with a user-ID read
+			// before declaring this link complete.
+			if u.GetID() == primaryAuth0ID {
+				current, readErr := fetchAuth0User(ctx, primaryAuth0ID)
+				if readErr != nil {
+					return false, fmt.Errorf("verifying current email identity ownership: %w", readErr)
+				}
+				if linkedEmailIdentityUserID(current, email) == "" {
+					continue
+				}
+			}
 			// Email is already linked somewhere. Even if it happens to be
 			// to our primary user (rare race after the Read above), abort:
 			// idempotency is satisfied either way.

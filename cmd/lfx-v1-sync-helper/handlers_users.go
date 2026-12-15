@@ -208,7 +208,7 @@ func handleAlternateEmailUpdate(ctx context.Context, key string, v1Data map[stri
 	// field is reported and retried by handleAlternateEmailDelete like a soft
 	// delete, rather than dropped as an additive update would be.
 	emailAddr, _ := v1Data["alternate_email_address__c"].(string)
-	isOld := hasOldDomainSuffix(emailAddr)
+	isOld := hasOldDomainSuffix(strings.TrimSpace(emailAddr))
 	if isActive, ok := v1Data["active__c"].(bool); (ok && !isActive) || isOld {
 		emailSfid, _ := v1Data["sfid"].(string)
 		if emailSfid == "" {
@@ -297,6 +297,8 @@ func handleAlternateEmailUpdate(ctx context.Context, key string, v1Data map[stri
 	return false
 }
 
+var getPrimaryAlternateEmailsForUserFn = dbGetPrimaryAlternateEmailsForUser
+
 // handleAlternateEmailDelete processes a withdrawal of an alternate email
 // record (soft delete, active__c=false, or the v1 ".old" rename, see
 // handleAlternateEmailUpdate) by unlinking the corresponding linked identity
@@ -378,10 +380,20 @@ func handleAlternateEmailDelete(ctx context.Context, key, emailSfid string, v1Da
 			ErrorContext(ctx, "failed to read alternate emails for Auth0 email unlink, requesting retry")
 		return true
 	}
-	if otherSfid, held := addressHeldByOtherActiveRow(rows, emailSfid, linkedAddr); held {
-		logger.With("key", key, "email_sfid", emailSfid, "user_sfid", userSfid, "active_email_sfid", otherSfid).
-			DebugContext(ctx, "withdrawn alternate email address still active on another row, skipping Auth0 unlink")
-		return false
+	if _, held := addressHeldByOtherActiveRow(rows, emailSfid, linkedAddr); held {
+		// A lagging replica can show each of two withdrawn rows as still
+		// owned by the other. Only a primary-verified read can justify ACK.
+		rows, err = getPrimaryAlternateEmailsForUserFn(ctx, userSfid)
+		if err != nil {
+			logger.With(errKey, safeWithdrawalError{err}, "key", key, "email_sfid", emailSfid, "user_sfid", userSfid).
+				ErrorContext(ctx, "cannot verify current alternate email ownership, requesting retry")
+			return true
+		}
+		if otherSfid, held := addressHeldByOtherActiveRow(rows, emailSfid, linkedAddr); held {
+			logger.With("key", key, "email_sfid", emailSfid, "user_sfid", userSfid, "active_email_sfid", otherSfid).
+				DebugContext(ctx, "withdrawn alternate email address still active on another primary-verified row, skipping Auth0 unlink")
+			return false
+		}
 	}
 
 	auth0UserID := mapUsernameToAuthSub(v1User.Username)

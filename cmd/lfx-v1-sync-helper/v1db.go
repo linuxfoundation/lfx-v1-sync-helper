@@ -290,6 +290,35 @@ func dbGetAlternateEmailsForUser(ctx context.Context, userSfid string) ([]altern
 	return rows, nil
 }
 
+// dbGetPrimaryAlternateEmailsForUser rechecks continued ownership on one
+// primary connection. A replica cannot prove a withdrawn address is still held.
+func dbGetPrimaryAlternateEmailsForUser(ctx context.Context, userSfid string) ([]alternateEmailRow, error) {
+	if v1DB == nil {
+		return nil, errors.New("v1 database unavailable for primary ownership check")
+	}
+	qCtx, cancel := withQueryTimeout(ctx)
+	defer cancel()
+	var rows []alternateEmailRow
+	err := v1DB.RunInTx(qCtx, &sql.TxOptions{ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		var standby bool
+		if err := tx.NewRaw("SELECT pg_is_in_recovery()").Scan(ctx, &standby); err != nil {
+			return fmt.Errorf("checking primary alternate email source: %w", err)
+		}
+		if standby {
+			return errors.New("alternate email ownership requires a primary v1 database source")
+		}
+		return tx.NewSelect().Model(&rows).
+			Where("ae.leadorcontactid = ?", userSfid).
+			Where("ae.isdeleted IS NOT TRUE").
+			OrderExpr("ae.primary_email__c DESC NULLS LAST, ae.sfid ASC").
+			Scan(ctx)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("reading primary alternate email ownership: %w", err)
+	}
+	return rows, nil
+}
+
 // dbGetAlternateEmailsForUserIncludingDeleted returns every alternate email
 // row for a user, soft-deleted rows included, primary-flagged rows first.
 // Re-sync uses it to find withdrawn addresses whose Auth0 identities must be

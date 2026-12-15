@@ -409,15 +409,20 @@ func withdrawalTestDeps(t *testing.T) {
 	origLookup := lookupMergedUserFn
 	origUnlink := unlinkEmailIdentityFn
 	origRows := getAlternateEmailsForUserFn
+	origPrimaryRows := getPrimaryAlternateEmailsForUserFn
 	origAuth0Users := auth0Users
 	t.Cleanup(func() {
 		logger = origLogger
 		lookupMergedUserFn = origLookup
 		unlinkEmailIdentityFn = origUnlink
 		getAlternateEmailsForUserFn = origRows
+		getPrimaryAlternateEmailsForUserFn = origPrimaryRows
 		auth0Users = origAuth0Users
 	})
 	logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	getPrimaryAlternateEmailsForUserFn = func(ctx context.Context, userSfid string) ([]alternateEmailRow, error) {
+		return getAlternateEmailsForUserFn(ctx, userSfid)
+	}
 }
 
 // TestHandleAlternateEmailDelete exercises the withdrawal handler:

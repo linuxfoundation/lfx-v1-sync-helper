@@ -74,6 +74,7 @@ func collectEmailLinkCandidates(ctx context.Context, userSfid string) (candidate
 	seenEmails := make(map[string]bool)
 	for i := range rows {
 		row := &rows[i]
+		row.EmailAddress.String = strings.TrimSpace(row.EmailAddress.String)
 		email := row.EmailAddress.String
 		isPrimary := row.IsPrimary.Valid && row.IsPrimary.Bool
 		isVerified := row.IsVerified.Valid && row.IsVerified.Bool
