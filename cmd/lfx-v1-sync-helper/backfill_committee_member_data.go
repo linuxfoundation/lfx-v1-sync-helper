@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -46,6 +47,9 @@ type memberDataField struct {
 	v1 func(row map[string]any) string
 	// v2 returns the normalized current v2 value; "" means v2 has none.
 	v2 func(m *committeeservice.CommitteeMemberFullWithReadonlyAttributes) string
+	// valid reports whether a non-empty normalized v1 value may be written;
+	// nil accepts any value.
+	valid func(value string) bool
 	// set writes value into an update payload built from the current member.
 	set func(p *committeeservice.UpdateCommitteeMemberPayload, value string)
 	// precheck returns a skip reason when the field must not be written for
@@ -73,6 +77,12 @@ var memberDataFields = map[string]memberDataField{
 				return ""
 			}
 			return extractDateOnly(strings.TrimSpace(stringPtrToString(m.Voting.StartDate)))
+		},
+		// Only a real calendar date is written, never a placeholder such as
+		// "None" or "null" that the column might hold.
+		valid: func(value string) bool {
+			_, err := time.Parse(time.DateOnly, value)
+			return err == nil
 		},
 		set: func(p *committeeservice.UpdateCommitteeMemberPayload, value string) {
 			if p.Voting == nil {
@@ -141,7 +151,8 @@ type memberDataChange struct {
 // computeMemberDataChanges decides, per field, whether to write the v1 value
 // into v2. An empty v1 value is never written, so the command never clears a
 // v2 value. Without overwrite a field is written only when v2 is empty; with
-// overwrite, whenever the normalized values differ. skips maps each field
+// overwrite, whenever the normalized values differ. A v1 value the field
+// does not accept is skipped as v1_invalid. skips maps each field
 // that is not written for a reason other than already matching to that
 // reason.
 func computeMemberDataChanges(fields []memberDataField, member *committeeservice.CommitteeMemberFullWithReadonlyAttributes, row map[string]any, overwrite bool) (changes []memberDataChange, skips map[string]string) {
@@ -156,6 +167,10 @@ func computeMemberDataChanges(fields []memberDataField, member *committeeservice
 		v1Value := f.v1(row)
 		if v1Value == "" {
 			skips[f.name] = "v1_empty"
+			continue
+		}
+		if f.valid != nil && !f.valid(v1Value) {
+			skips[f.name] = "v1_invalid"
 			continue
 		}
 		v2Value := f.v2(member)
@@ -187,7 +202,8 @@ func memberPayloadDiffs(m *committeeservice.CommitteeMemberFullWithReadonlyAttri
 		str(name, extractDateOnly(strings.TrimSpace(stringPtrToString(a))), extractDateOnly(strings.TrimSpace(stringPtrToString(b))))
 	}
 	str("username", stringPtrToString(m.Username), stringPtrToString(p.Username))
-	str("email", stringPtrToString(m.Email), p.Email)
+	// Compared like the member no-op check: trimmed, case-insensitive.
+	str("email", strings.ToLower(strings.TrimSpace(stringPtrToString(m.Email))), strings.ToLower(strings.TrimSpace(p.Email)))
 	str("first_name", stringPtrToString(m.FirstName), stringPtrToString(p.FirstName))
 	str("last_name", stringPtrToString(m.LastName), stringPtrToString(p.LastName))
 	str("job_title", stringPtrToString(m.JobTitle), stringPtrToString(p.JobTitle))
@@ -237,6 +253,10 @@ type backfillMemberDataOpts struct {
 	inputDuplicates int
 	// wait paces writes; nil uses a limiter at emitRate.
 	wait func(context.Context) error
+	// readWait paces each member's reads; nil uses a limiter at
+	// memberScopedReadRate, as the scoped member backfill does, since the
+	// deployment shares NATS.
+	readWait func(context.Context) error
 }
 
 // Per-member actions. Skip and failure actions carry a reason after the colon.
@@ -305,9 +325,11 @@ type memberDataOutcome struct {
 	fields []string
 	skips  map[string]string
 	err    error
-	// wrote is true when the update request was sent, whatever its outcome;
-	// it counts toward --limit.
-	wrote bool
+	// attempted is true when a live run reached the write step for the
+	// member, whatever the outcome; it counts toward --limit, so a failure
+	// before the request (token, marker) cannot make the run try more members
+	// than the limit.
+	attempted bool
 }
 
 func memberDataSkip(reason string) memberDataOutcome {
@@ -352,10 +374,18 @@ func backfillCommitteeMemberData(ctx context.Context, opts backfillMemberDataOpt
 		}
 		wait = rate.NewLimiter(rate.Limit(emitRate), 1).Wait
 	}
+	readWait := opts.readWait
+	if readWait == nil {
+		readWait = rate.NewLimiter(memberScopedReadRate, 1).Wait
+	}
 
 	writes := 0
 	for _, target := range targets {
 		if ctx.Err() != nil {
+			res.interrupted = true
+			break
+		}
+		if err := readWait(ctx); err != nil {
 			res.interrupted = true
 			break
 		}
@@ -374,7 +404,7 @@ func backfillCommitteeMemberData(ctx context.Context, opts backfillMemberDataOpt
 		default:
 			res.failed[out.reason]++
 		}
-		if out.wrote || out.kind == memberDataWouldUpdate {
+		if out.attempted || out.kind == memberDataWouldUpdate {
 			writes++
 		}
 
@@ -422,9 +452,12 @@ func expandMemberDataTargets(ctx context.Context, explicit []committeeMemberTarg
 		add(t)
 	}
 	for _, committeeUID := range committees {
-		members, err := listCommitteeMembersForBackfill(ctx, committeeUID)
+		listCtx, cancel := context.WithTimeout(ctx, memberDataTimeout)
+		members, err := listCommitteeMembersForBackfill(listCtx, committeeUID)
+		cancel()
 		if err != nil {
-			return nil, 0, fmt.Errorf("list members of committee %s: %w", committeeUID, err)
+			// By type only: the service message can echo request values.
+			return nil, 0, fmt.Errorf("list members of committee %s: %s", committeeUID, committeeErrorKind(err))
 		}
 		for _, m := range members {
 			memberUID := stringPtrToString(m.UID)
@@ -460,7 +493,7 @@ func listCommitteeMembersForBackfill(ctx context.Context, committeeUID string) (
 // used its write budget: a member that would be written is skipped instead.
 func backfillOneMemberData(parent context.Context, target committeeMemberTarget, opts backfillMemberDataOpts, limitReached bool, wait func(context.Context) error) memberDataOutcome {
 	ctx, cancel := context.WithTimeout(parent, memberDataTimeout)
-	defer cancel()
+	defer func() { cancel() }()
 	committeeUID, memberUID := target.CommitteeUID, target.MemberUID
 
 	// 1. Current v2 member and its ETag.
@@ -523,7 +556,11 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 	if err != nil {
 		return memberDataFail("marker_read", err)
 	}
-	if fresh || recentV1CommitteeMemberWrite(ctx, logger.With("member_uid", memberUID), memberUID) {
+	recent, err := memberDataRecentV1Write(ctx, memberUID)
+	if err != nil {
+		return memberDataFail("marker_read", err)
+	}
+	if fresh || recent {
 		return memberDataSkip("pending_marker")
 	}
 
@@ -546,7 +583,17 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 		return memberDataOutcome{kind: memberDataWouldUpdate, fields: changed, skips: skips}
 	}
 
+	withFields := func(o memberDataOutcome) memberDataOutcome {
+		o.fields, o.skips, o.attempted = changed, skips, true
+		return o
+	}
+
 	// 6. Write: the current record with only the changed fields altered.
+	// Never without an ETag: an unconditional full replace could overwrite
+	// a concurrent edit made since the read.
+	if etag == "" {
+		return withFields(memberDataFail("no_etag", errors.New("committee-service returned no ETag")))
+	}
 	payload := memberToUpdatePayload(member, committeeUID, memberUID, etag)
 	for _, c := range changes {
 		c.field.set(payload, c.value)
@@ -554,13 +601,16 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 	payload.SkipEnrichment = true
 	payload.IfMatch = stringToStringPtr(etag)
 
-	withFields := func(o memberDataOutcome) memberDataOutcome {
-		o.fields, o.skips = changed, skips
-		return o
-	}
-	if err := wait(ctx); err != nil {
+	// Pace on the run context, not the per-member read timeout, so a low
+	// --emit-rate cannot exhaust it; the write gets its own timeout. A stale
+	// ETag after a long wait only makes the update fail with a conflict.
+	if err := wait(parent); err != nil {
 		return withFields(memberDataFail("interrupted", err))
 	}
+	cancel()
+	ctx, cancel = context.WithTimeout(parent, memberDataTimeout)
+	defer cancel()
+
 	// The helper's own service principal, never an impersonated v1 editor:
 	// committee-service audits this write, and the v1 lastmodifiedbyid did
 	// not make it.
@@ -570,25 +620,25 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 	}
 	payload.BearerToken = &token
 
-	// The v1→v2 marker makes the v2→v1 path drop this write's indexer echo
-	// instead of PATCHing v1. Without it the echo would still meet the no-op
-	// check, but this command does not write unmarked.
+	// The v1→v2 marker makes the v2→v1 path drop this write's indexer echo.
+	// Without it the echo would reach the member no-op check, which PATCHes
+	// v1 with v2's values whenever any other field differs, so this command
+	// never writes unmarked.
 	if err := putPendingMarker(ctx, markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, memberUID); err != nil {
 		return withFields(memberDataFail("marker_write", err))
 	}
-	_, err = committeeClient.UpdateCommitteeMember(ctx, payload)
-	wroteFields := func(o memberDataOutcome) memberDataOutcome {
-		o = withFields(o)
-		o.wrote = true
-		return o
-	}
-	if err != nil {
-		deletePendingMarker(context.WithoutCancel(ctx), markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, memberUID)
+	if _, err := committeeClient.UpdateCommitteeMember(ctx, payload); err != nil {
+		// Remove the marker only when the write certainly did not happen. A
+		// timeout, 5xx or transport error may have committed it, so the
+		// marker stays to suppress that echo (it expires on its own).
+		if isDefinitiveMemberUpdateFailure(err) {
+			deletePendingMarker(context.WithoutCancel(ctx), markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, memberUID)
+		}
 		var conflict *committeeservice.ConflictError
 		if errors.As(err, &conflict) {
-			return wroteFields(memberDataFail("etag_conflict", errors.New(committeeErrorKind(err))))
+			return withFields(memberDataFail("etag_conflict", errors.New(committeeErrorKind(err))))
 		}
-		return wroteFields(memberDataFail("update", errors.New(committeeErrorKind(err))))
+		return withFields(memberDataFail("update", errors.New(committeeErrorKind(err))))
 	}
 
 	// 7. Verify.
@@ -599,12 +649,49 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 		} else {
 			err = errors.New(committeeErrorKind(err))
 		}
-		return wroteFields(memberDataFail("verify_read", err))
+		return withFields(memberDataFail("verify_read", err))
 	}
 	if diffs := memberPayloadDiffs(after, payload); len(diffs) > 0 {
-		return wroteFields(memberDataFail("verify_mismatch", fmt.Errorf("fields differ after write: %s", strings.Join(diffs, ","))))
+		return withFields(memberDataFail("verify_mismatch", fmt.Errorf("fields differ after write: %s", strings.Join(diffs, ","))))
 	}
-	return wroteFields(memberDataOutcome{kind: memberDataUpdated})
+	return withFields(memberDataOutcome{kind: memberDataUpdated})
+}
+
+// isDefinitiveMemberUpdateFailure reports a committee-service rejection that
+// proves the update was not applied: a conflict (stale ETag), bad request,
+// forbidden or not found.
+func isDefinitiveMemberUpdateFailure(err error) bool {
+	var (
+		badRequest *committeeservice.BadRequestError
+		conflict   *committeeservice.ConflictError
+		forbidden  *committeeservice.ForbiddenError
+		notFound   *committeeservice.NotFoundError
+	)
+	return errors.As(err, &badRequest) || errors.As(err, &conflict) || errors.As(err, &forbidden) || errors.As(err, &notFound)
+}
+
+// memberDataRecentV1Write reports whether this service PATCHed the member in
+// v1 within v1MemberWriteFreshness, so the v1-objects replica may not show
+// that write yet. Unlike recentV1CommitteeMemberWrite it returns a store
+// error instead of treating it as recent, so the member counts as failed
+// rather than silently skipped. An unparseable record counts as recent.
+func memberDataRecentV1Write(ctx context.Context, memberUID string) (bool, error) {
+	entry, err := mappingStore.Get(ctx, v1CommitteeMemberWriteKey(memberUID))
+	if errors.Is(err, ErrKeyNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if isTombstonedMapping(entry.Value) {
+		return false, nil
+	}
+	tsPart, _, _ := strings.Cut(strings.TrimSpace(string(entry.Value)), ":")
+	ts, err := strconv.ParseInt(tsPart, 10, 64)
+	if err != nil {
+		return true, nil
+	}
+	return time.Since(time.Unix(ts, 0)) <= v1MemberWriteFreshness, nil
 }
 
 // memberDataRecordSFID returns the platform-community__c record SFID of a
@@ -760,4 +847,14 @@ func prepareBackfillMemberData(in prepareMemberDataInput) (backfillMemberDataOpt
 
 		inputDuplicates: targets.Duplicates,
 	}, nil
+}
+
+// memberDataRejectedFlags are other one-shots' flags that
+// --backfill-committee-member-data does not use. They are rejected rather
+// than ignored, so an operator cannot believe a run was narrowed when it was
+// not.
+var memberDataRejectedFlags = []string{
+	"relax-committee-settings", "exclude-project", "abandon-hold", "settle-timeout",
+	"records", "exclude-stage-prefix", "include-stage-prefix", "allow-formation",
+	"check-slugs", "check-committee-names", "force",
 }

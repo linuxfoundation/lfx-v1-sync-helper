@@ -200,6 +200,12 @@ func main() {
 	// any configuration or connection is loaded.
 	var memberDataOpts backfillMemberDataOpts
 	if *doBackfillCommitteeMemberData {
+		// Other commands' scoping and behaviour flags would be silently
+		// ignored (e.g. --exclude-project would not exclude anything).
+		if stray := setFlagsAmong(memberDataRejectedFlags); len(stray) > 0 {
+			fmt.Fprintf(os.Stderr, "error: %s not valid with --backfill-committee-member-data\n", strings.Join(stray, ", "))
+			os.Exit(2)
+		}
 		var err error
 		memberDataOpts, err = prepareBackfillMemberData(prepareMemberDataInput{
 			fields:            *memberDataFieldsFlag,

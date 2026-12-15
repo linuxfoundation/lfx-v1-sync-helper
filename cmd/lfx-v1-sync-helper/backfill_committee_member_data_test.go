@@ -127,6 +127,9 @@ type mdTest struct {
 	// verify read differs.
 	corruptAfterUpdate bool
 	waits              int
+	readWaits          int
+	// noETag makes the member read return no ETag.
+	noETag bool
 }
 
 func setupMemberDataTest(t *testing.T) *mdTest {
@@ -151,7 +154,11 @@ func setupMemberDataTest(t *testing.T) *mdTest {
 				return nil, &committeeservice.NotFoundError{Message: "not found"}
 			}
 			etag := strconv.Itoa(mt.etags[p.MemberUID])
-			return &committeeservice.GetCommitteeMemberResult{Member: cloneMember(t, m), Etag: &etag}, nil
+			res := &committeeservice.GetCommitteeMemberResult{Member: cloneMember(t, m), Etag: &etag}
+			if mt.noETag {
+				res.Etag = nil
+			}
+			return res, nil
 		},
 		ListCommitteeMembersEndpoint: func(_ context.Context, req any) (any, error) {
 			mt.listCalls++
@@ -224,6 +231,11 @@ func (mt *mdTest) addMember(n int, member *committeeservice.CommitteeMemberFullW
 	mt.setV1Row(recordSFID, v1Row)
 }
 
+// ListErr makes every committee listing fail with err.
+func (mt *mdTest) ListErr(err error) {
+	committeeClient.ListCommitteeMembersEndpoint = func(context.Context, any) (any, error) { return nil, err }
+}
+
 func (mt *mdTest) setV1Row(recordSFID string, row map[string]any) {
 	mt.t.Helper()
 	b, err := json.Marshal(row)
@@ -241,9 +253,10 @@ func (mt *mdTest) opts(targets ...committeeMemberTarget) backfillMemberDataOpts 
 		mt.t.Fatal(err)
 	}
 	return backfillMemberDataOpts{
-		fields:  fields,
-		targets: targets,
-		wait:    func(context.Context) error { mt.waits++; return nil },
+		fields:   fields,
+		targets:  targets,
+		wait:     func(context.Context) error { mt.waits++; return nil },
+		readWait: func(context.Context) error { mt.readWaits++; return nil },
 	}
 }
 
@@ -326,6 +339,8 @@ func TestComputeMemberDataChanges(t *testing.T) {
 		{name: "equal, fill is noop", member: withVoting("Voting Rep", strp("2020-05-01")), v1Start: "2020-05-01"},
 		{name: "v1 empty never clears", member: withVoting("Voting Rep", strp("2019-01-01")), v1Start: "", overwrite: true, wantSkip: "v1_empty"},
 		{name: "v1 absent", member: withVoting("Voting Rep", nil), v1Start: nil, wantSkip: "v1_empty"},
+		{name: "v1 placeholder None", member: withVoting("Voting Rep", nil), v1Start: "None", wantSkip: "v1_invalid"},
+		{name: "v1 not a date", member: withVoting("Voting Rep", nil), v1Start: "2020-13-45", wantSkip: "v1_invalid"},
 		{name: "voting status unset", member: withVoting("", nil), v1Start: "2020-05-01", wantSkip: "voting_status_unset"},
 		{name: "voting status None", member: withVoting("None", nil), v1Start: "2020-05-01", wantSkip: "voting_status_unset"},
 		{name: "no voting block", member: noVoting, v1Start: "2020-05-01", wantSkip: "voting_status_unset"},
@@ -555,7 +570,20 @@ func TestBackfillMemberData_PendingMarker(t *testing.T) {
 		}
 	})
 
-	t.Run("deleted when the update fails", func(t *testing.T) {
+	t.Run("deleted when the update is definitively rejected", func(t *testing.T) {
+		mt := setupMemberDataTest(t)
+		mt.addMember(1, mdFullMember(1), nil)
+		mt.updateErr = &committeeservice.BadRequestError{Message: "placeholder@example.invalid rejected"}
+		res := mt.run(mt.opts(mdTarget(1)))
+		if res.failed["update"] != 1 {
+			t.Fatalf("failed = %v, want update", res.failed)
+		}
+		if _, err := mt.store.Get(t.Context(), markerKey); err == nil {
+			t.Error("marker left after a rejected update")
+		}
+	})
+
+	t.Run("kept when the update outcome is unknown", func(t *testing.T) {
 		mt := setupMemberDataTest(t)
 		mt.addMember(1, mdFullMember(1), nil)
 		mt.updateErr = &committeeservice.InternalServerError{Message: "boom"}
@@ -563,8 +591,8 @@ func TestBackfillMemberData_PendingMarker(t *testing.T) {
 		if res.failed["update"] != 1 {
 			t.Fatalf("failed = %v, want update", res.failed)
 		}
-		if _, err := mt.store.Get(t.Context(), markerKey); err == nil {
-			t.Error("marker left after a failed update")
+		if _, err := mt.store.Get(t.Context(), markerKey); err != nil {
+			t.Errorf("marker removed after an ambiguous failure: %v", err)
 		}
 	})
 
@@ -766,5 +794,91 @@ func TestCommitteeErrorKindNeverEchoesMessage(t *testing.T) {
 	got := committeeErrorKind(err)
 	if strings.Contains(got, "@") || got != "committee-service error: bad_request" {
 		t.Errorf("kind = %q", got)
+	}
+}
+
+func TestBackfillMemberData_NoETagNoWrite(t *testing.T) {
+	mt := setupMemberDataTest(t)
+	mt.addMember(1, mdFullMember(1), nil)
+	mt.noETag, mt.failOnWrite = true, true
+	res := mt.run(mt.opts(mdTarget(1)))
+	if res.failed["no_etag"] != 1 {
+		t.Fatalf("failed = %v, want no_etag", res.failed)
+	}
+}
+
+func TestBackfillMemberData_V2ToV1RecordReadError(t *testing.T) {
+	mt := setupMemberDataTest(t)
+	mt.addMember(1, mdFullMember(1), nil)
+	mt.failOnWrite = true
+	// Fail only the read of the v2->v1 write record.
+	key := v1CommitteeMemberWriteKey(mdMemberUID(1))
+	store := &failingGetStore{fakeMappingStore: mt.store, failKey: key}
+	mappingStore = store
+	res := mt.run(mt.opts(mdTarget(1)))
+	if res.failed["marker_read"] != 1 {
+		t.Fatalf("result = %+v, want failed marker_read", res)
+	}
+}
+
+// failingGetStore fails Get for one key.
+type failingGetStore struct {
+	*fakeMappingStore
+	failKey string
+}
+
+func (s *failingGetStore) Get(ctx context.Context, key string) (MappingEntry, error) {
+	if key == s.failKey {
+		return MappingEntry{}, fmt.Errorf("store unavailable")
+	}
+	return s.fakeMappingStore.Get(ctx, key)
+}
+
+func TestBackfillMemberData_LimitCountsFailedAttempts(t *testing.T) {
+	mt := setupMemberDataTest(t)
+	for n := 1; n <= 3; n++ {
+		mt.addMember(n, mdFullMember(n), nil)
+	}
+	mt.failOnWrite = true
+	mt.store.putHook = func(context.Context) { mt.store.nextPutErr = fmt.Errorf("store down") }
+	opts := mt.opts(mdTarget(1), mdTarget(2), mdTarget(3))
+	opts.limit = 1
+	res := mt.run(opts)
+	if res.failed["marker_write"] != 1 || res.skipped["limit"] != 2 {
+		t.Fatalf("result = %+v, want one marker_write failure then the limit", res)
+	}
+}
+
+func TestBackfillMemberData_ReadsArePaced(t *testing.T) {
+	mt := setupMemberDataTest(t)
+	filled := mdFullMember(1)
+	filled.Voting.StartDate = strp("2020-05-01")
+	mt.addMember(1, filled, nil)
+	mt.addMember(2, mdFullMember(2), nil)
+	opts := mt.opts(mdTarget(1), mdTarget(2), mdTarget(3))
+	opts.dryRun = true
+	mt.run(opts)
+	if mt.readWaits != 3 {
+		t.Errorf("read waits = %d, want one per member", mt.readWaits)
+	}
+}
+
+func TestBackfillMemberData_ListErrorHidesMessage(t *testing.T) {
+	mt := setupMemberDataTest(t)
+	mt.ListErr(&committeeservice.InternalServerError{Message: "placeholder@example.invalid"})
+	opts := mt.opts()
+	opts.committees = []string{mdCommitteeUID}
+	_, err := backfillCommitteeMemberData(t.Context(), opts)
+	if err == nil || strings.Contains(err.Error(), "@") {
+		t.Fatalf("err = %v, want a listing error without the service message", err)
+	}
+}
+
+func TestMemberPayloadDiffs_EmailCaseInsensitive(t *testing.T) {
+	m := mdFullMember(1)
+	p := memberToUpdatePayload(m, mdCommitteeUID, mdMemberUID(1), "1")
+	p.Email = " PLACEHOLDER@Example.Invalid "
+	if diffs := memberPayloadDiffs(m, p); len(diffs) != 0 {
+		t.Errorf("diffs = %v, want none for an email that differs only in case and spaces", diffs)
 	}
 }

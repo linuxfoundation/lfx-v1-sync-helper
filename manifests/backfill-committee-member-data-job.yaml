@@ -17,7 +17,9 @@
 # (<client_id>@clients), not by the v1 row's last editor. committee-service
 # audits every write: each updated member gets one audit event, a new ETag and
 # updated_at, a committee_member.updated event and an indexer update. The
-# v1->v2 pending marker keeps the echo from being PATCHed back to v1.
+# v1->v2 pending marker keeps the echo from being PATCHed back to v1; if an
+# echo got through, v1 would be PATCHed with every v2 field that differs, so
+# run members with other v1/v2 differences last, one at a time.
 #
 # Scope is always explicit: the targets ConfigMap below, and/or
 # --committee-members / --committee <v2 committee uid> in args.
@@ -34,7 +36,7 @@
 #
 # Dry run (default): "--dry-run" is already in args. Live run: remove it.
 # Writes are paced by --emit-rate (default 1/s for this job); --limit caps
-# writes (unlimited unless passed).
+# write attempts (unlimited unless passed).
 #
 # Deploy with:
 #   kubectl --context lfx-v2-prod -n v1-sync-helper delete job backfill-committee-member-data --ignore-not-found

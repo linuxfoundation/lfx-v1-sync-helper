@@ -256,7 +256,7 @@ Rollout runbook for `voting_start_date` (each step is the operator's call; the i
 5. **The 18 `hold_conflicting_fields` members last,** one at a time, after confirming echo suppression on the earlier batches. Leave out the `skip_no_v2_voting_status` (4) and `already_filled` (1) rows; the one future-dated (2027) value needs confirmation first.
 6. **Recheck** with `compare_committee_members` (`run --recheck latest`, then `diff`). The `voting-start-not-backfilled` known gap should be gone for the updated members.
 
-A member that fails (`failed_*`, for example an `etag_conflict` from a concurrent edit) is left unchanged and can be re-run: the command is idempotent, and members that already have the value are reported as `noop`.
+If the pending marker does not suppress an echo, the v2→v1 path PATCHes v1 with v2's values for every field that differs, which is why members with other v1/v2 differences go last. A member that fails (`failed_*`, for example an `etag_conflict` from a concurrent edit) can be re-run: the command is idempotent, and members that already have the value are reported as `noop`.
 
 **Unmapped-project backfill (`--backfill-projects`):**
 
