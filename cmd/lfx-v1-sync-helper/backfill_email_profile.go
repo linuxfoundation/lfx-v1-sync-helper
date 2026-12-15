@@ -119,18 +119,6 @@ func collectWithdrawnEmailAddresses(ctx context.Context, userSfid string) (map[s
 		rows[i].EmailAddress.String = strings.TrimSpace(rows[i].EmailAddress.String)
 	}
 
-	active := make(map[string]bool)
-	for i := range rows {
-		row := &rows[i]
-		deleted := row.IsDeleted.Valid && row.IsDeleted.Bool
-		if deleted || !emailRowIsActive(row) {
-			continue
-		}
-		if addr := strings.ToLower(strings.TrimSpace(row.EmailAddress.String)); addr != "" {
-			active[addr] = true
-		}
-	}
-
 	withdrawn := make(map[string]string)
 	var primaryRows []alternateEmailRow
 	primaryRead := false
@@ -145,20 +133,18 @@ func collectWithdrawnEmailAddresses(ctx context.Context, userSfid string) (map[s
 			continue
 		}
 		lower := strings.ToLower(addr)
-		if active[lower] {
-			if !primaryRead {
-				primaryRows, err = getPrimaryAlternateEmailsForUserFn(ctx, userSfid)
-				if err != nil {
-					return nil, fmt.Errorf("verifying primary ownership for withdrawn emails: %w", err)
-				}
-				for i := range primaryRows {
-					primaryRows[i].EmailAddress.String = strings.TrimSpace(primaryRows[i].EmailAddress.String)
-				}
-				primaryRead = true
+		if !primaryRead {
+			primaryRows, err = getPrimaryAlternateEmailsForUserFn(ctx, userSfid)
+			if err != nil {
+				return nil, fmt.Errorf("verifying primary ownership for withdrawn emails: %w", err)
 			}
-			if _, held := addressHeldByOtherActiveRow(primaryRows, "", addr); held {
-				continue
+			for i := range primaryRows {
+				primaryRows[i].EmailAddress.String = strings.TrimSpace(primaryRows[i].EmailAddress.String)
 			}
+			primaryRead = true
+		}
+		if _, held := addressHeldByOtherActiveRow(primaryRows, "", addr); held {
+			continue
 		}
 		if _, seen := withdrawn[lower]; !seen {
 			withdrawn[lower] = addr
@@ -239,13 +225,15 @@ func reconcileAlternateEmailIdentities(ctx context.Context, auth0User *managemen
 
 	for _, c := range candidates {
 		if dryRun {
-			if !emailLinkEligibility(ctx, auth0User, c.email) {
-				logger.With("auth0_user_id", auth0UserID, "email", c.email).
-					Info("[dry-run] email link not eligible, would skip")
+			action, err := previewEmailLink(ctx, auth0User, c.email)
+			if err != nil {
+				logger.With("error", err, "auth0_user_id", auth0UserID, "email", c.email).
+					Warn("[dry-run] email link would fail")
+				errs = append(errs, fmt.Errorf("linking email %s: %w", c.email, err))
 				continue
 			}
-			logger.With("auth0_user_id", auth0UserID, "email", c.email).
-				Info("[dry-run] would link alternate email to Auth0 user")
+			logger.With("auth0_user_id", auth0UserID, "email", c.email, "action", action).
+				Info("[dry-run] email link preview")
 			continue
 		}
 

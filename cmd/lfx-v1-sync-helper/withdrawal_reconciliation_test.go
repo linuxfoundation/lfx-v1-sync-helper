@@ -16,6 +16,7 @@ import (
 )
 
 func TestWithdrawalReactivatedAddressSnapshot(t *testing.T) {
+	stubWithdrawalPrimaryRows(t)
 	for _, outcome := range []string{"success", "failure", "dry-run"} {
 		t.Run(outcome, func(t *testing.T) {
 			origAll, origLive := getAllAlternateEmailsForUserFn, getAlternateEmailsForUserFn
@@ -69,6 +70,7 @@ func TestWithdrawalReactivatedAddressSnapshot(t *testing.T) {
 }
 
 func TestWithdrawalLogsExcludeAddresses(t *testing.T) {
+	stubWithdrawalPrimaryRows(t)
 	const email = "private@example.com"
 	for _, outcome := range []string{"success", "failure", "dry-run"} {
 		t.Run(outcome, func(t *testing.T) {
@@ -147,6 +149,7 @@ func TestWithdrawalHandlerLogsExcludeAddresses(t *testing.T) {
 }
 
 func TestWithdrawalReactivationThroughRealLink(t *testing.T) {
+	stubWithdrawalPrimaryRows(t)
 	for _, outcome := range []string{"stale", "current", "read-error"} {
 		t.Run(outcome, func(t *testing.T) {
 			origAll, origLive, origUsers := getAllAlternateEmailsForUserFn, getAlternateEmailsForUserFn, auth0Users
@@ -194,6 +197,7 @@ func TestWithdrawalReactivationThroughRealLink(t *testing.T) {
 
 func TestWithdrawalPaddedCandidateAndEntry(t *testing.T) {
 	withdrawalTestDeps(t)
+	stubWithdrawalPrimaryRows(t)
 	origAll, origLink := getAllAlternateEmailsForUserFn, linkEmailIdentityFn
 	t.Cleanup(func() { getAllAlternateEmailsForUserFn, linkEmailIdentityFn = origAll, origLink })
 	const email = "alt@example.com"
@@ -329,5 +333,60 @@ func TestWithdrawalPrimaryFailureDiagnostic(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "requires a primary v1 database source") || strings.Contains(logs.String(), "Auth0 withdrawal request failed") {
 		t.Fatal("misleading primary failure diagnostic")
+	}
+}
+
+// stubWithdrawalPrimaryRows models a primary snapshot at the withdrawal read,
+// separate from the later link-candidate query. Individual freshness tests inject
+// their own independent primary result instead.
+func stubWithdrawalPrimaryRows(t *testing.T) {
+	t.Helper()
+	orig := getPrimaryAlternateEmailsForUserFn
+	t.Cleanup(func() { getPrimaryAlternateEmailsForUserFn = orig })
+	getPrimaryAlternateEmailsForUserFn = func(ctx context.Context, userSfid string) ([]alternateEmailRow, error) {
+		rows, err := getAllAlternateEmailsForUserFn(ctx, userSfid)
+		live := make([]alternateEmailRow, 0, len(rows))
+		for _, row := range rows {
+			if !row.IsDeleted.Valid || !row.IsDeleted.Bool {
+				live = append(live, row)
+			}
+		}
+		return live, err
+	}
+}
+
+func TestWithdrawalReplicaMissPreservesUnverifiedReplacement(t *testing.T) {
+	withdrawalTestDeps(t)
+	origAll := getAllAlternateEmailsForUserFn
+	t.Cleanup(func() { getAllAlternateEmailsForUserFn = origAll })
+	const email = "alt@example.com"
+	getAlternateEmailsForUserFn = func(context.Context, string) ([]alternateEmailRow, error) { return nil, nil }
+	getAllAlternateEmailsForUserFn = func(context.Context, string) ([]alternateEmailRow, error) {
+		return []alternateEmailRow{{SFID: "own", IsActive: nullBool(false), EmailAddress: nullString(email)}}, nil
+	}
+	getPrimaryAlternateEmailsForUserFn = func(context.Context, string) ([]alternateEmailRow, error) {
+		return []alternateEmailRow{{SFID: "replacement", IsActive: nullBool(true), IsVerified: nullBool(false), EmailAddress: nullString(email)}}, nil
+	}
+	lookupMergedUserFn = func(context.Context, string) (*V1User, error) { return &V1User{Username: "alice"}, nil }
+	unlinkEmailIdentityFn = func(context.Context, *management.User, string) error { t.Fatal("unlinked owned address"); return nil }
+	if handleAlternateEmailDelete(t.Context(), "salesforce-alternate_email__c.own", "own", map[string]any{
+		"leadorcontactid": "user-id", "alternate_email_address__c": email,
+	}) {
+		t.Fatal("unexpected retry")
+	}
+	withdrawn, err := collectWithdrawnEmailAddresses(t.Context(), "user-id")
+	if err != nil || len(withdrawn) != 0 {
+		t.Fatalf("owned address selected: %v %v", withdrawn, err)
+	}
+	getPrimaryAlternateEmailsForUserFn = func(context.Context, string) ([]alternateEmailRow, error) {
+		return nil, errors.New("primary unavailable")
+	}
+	if !handleAlternateEmailDelete(t.Context(), "salesforce-alternate_email__c.own", "own", map[string]any{
+		"leadorcontactid": "user-id", "alternate_email_address__c": email,
+	}) {
+		t.Fatal("missing primary must retry despite empty replica")
+	}
+	if _, err := collectWithdrawnEmailAddresses(t.Context(), "user-id"); err == nil {
+		t.Fatal("missing primary must fail cleanup despite empty replica")
 	}
 }

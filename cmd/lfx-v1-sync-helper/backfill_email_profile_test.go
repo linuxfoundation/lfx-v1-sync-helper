@@ -5,6 +5,8 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"os"
 	"path/filepath"
@@ -16,7 +18,68 @@ import (
 	"github.com/auth0/go-auth0"
 	"github.com/auth0/go-auth0/management"
 	"golang.org/x/time/rate"
+
+	"github.com/uptrace/bun"
+	"github.com/uptrace/bun/dialect/pgdialect"
 )
+
+func TestSyncSingleUserDryRun(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		identity management.UserIdentity
+		wantErr  error
+	}{
+		{"unverified linked identity fails", newUnverifiedEmailIdentity("alternate", "alt@example.com"), errLinkedEmailUnverified},
+		{"verified linked identity succeeds", newEmailIdentity("alternate", "alt@example.com"), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const userSFID = "003000000000001AAA"
+			primaryID := mapUsernameToAuthSub("dry-run-user")
+			fake := &fakeAuth0Users{users: map[string]*management.User{
+				primaryID: {ID: auth0.String(primaryID), Identities: []*management.UserIdentity{&tc.identity}},
+			}}
+			t.Cleanup(setupLinkTest(t, fake))
+
+			originalDB, originalKV, originalEmails := v1DB, v1KV, getAlternateEmailsForUserFn
+			originalLink := linkEmailIdentityFn
+			linkEmailIdentityFn = func(context.Context, *management.User, string) (bool, error) {
+				t.Fatal("dry run reached the live email-link path")
+				return false, nil
+			}
+			connector := &staffContactTestConnector{query: func(_ context.Context, _ string) (driver.Rows, error) {
+				return &staffContactTestRows{contacts: []string{userSFID}}, nil
+			}}
+			db := bun.NewDB(sql.OpenDB(connector), pgdialect.New())
+			v1DB = db
+			v1KV = newFakeKV() // No merged profile: isolate the alternate-email branch.
+			getAlternateEmailsForUserFn = func(_ context.Context, sfid string) ([]alternateEmailRow, error) {
+				if sfid != userSFID {
+					t.Fatalf("user SFID = %q, want %q", sfid, userSFID)
+				}
+				return []alternateEmailRow{
+					{SFID: "primary", IsActive: nullBool(true), IsPrimary: nullBool(true), EmailAddress: nullString("primary@example.com")},
+					{SFID: "alternate", IsActive: nullBool(true), IsVerified: nullBool(true), EmailAddress: nullString("alt@example.com")},
+				}, nil
+			}
+			t.Cleanup(func() {
+				_ = db.Close()
+				v1DB, v1KV, getAlternateEmailsForUserFn = originalDB, originalKV, originalEmails
+				linkEmailIdentityFn = originalLink
+			})
+
+			err := syncSingleUser(context.Background(), "dry-run-user", true)
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("syncSingleUser(dryRun=true) error = %v, want %v", err, tc.wantErr)
+			}
+			if fake.readCtx == nil {
+				t.Error("expected Auth0 user read")
+			}
+			if len(fake.created)+len(fake.updated)+len(fake.linked)+len(fake.unlinked)+len(fake.calls) != 0 {
+				t.Fatalf("dry run wrote to Auth0: %+v", fake)
+			}
+		})
+	}
+}
 
 func TestCollectEmailLinkCandidates(t *testing.T) {
 	origFn := getAlternateEmailsForUserFn
@@ -294,6 +357,7 @@ func TestCollectWithdrawnEmailAddresses(t *testing.T) {
 // v1-known identities are unlinked, candidates are linked, and identities v1
 // never recorded, other providers and active rows are left alone.
 func TestReconcileAlternateEmailIdentities(t *testing.T) {
+	stubWithdrawalPrimaryRows(t)
 	origAll := getAllAlternateEmailsForUserFn
 	origLive := getAlternateEmailsForUserFn
 	origLink := linkEmailIdentityFn

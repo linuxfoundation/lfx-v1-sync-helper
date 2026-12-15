@@ -374,26 +374,18 @@ func handleAlternateEmailDelete(ctx context.Context, key, emailSfid string, v1Da
 		return true
 	}
 
-	rows, err := getAlternateEmailsForUserFn(ctx, userSfid)
+	// Replica misses are as unsafe as stale active rows: always prove current
+	// ownership on a primary before deciding whether to unlink.
+	rows, err := getPrimaryAlternateEmailsForUserFn(ctx, userSfid)
 	if err != nil {
 		logger.With(errKey, err, "key", key, "email_sfid", emailSfid, "user_sfid", userSfid).
-			ErrorContext(ctx, "failed to read alternate emails for Auth0 email unlink, requesting retry")
+			ErrorContext(ctx, "cannot verify current alternate email ownership, requesting retry")
 		return true
 	}
-	if _, held := addressHeldByOtherActiveRow(rows, emailSfid, linkedAddr); held {
-		// A lagging replica can show each of two withdrawn rows as still
-		// owned by the other. Only a primary-verified read can justify ACK.
-		rows, err = getPrimaryAlternateEmailsForUserFn(ctx, userSfid)
-		if err != nil {
-			logger.With(errKey, err, "key", key, "email_sfid", emailSfid, "user_sfid", userSfid).
-				ErrorContext(ctx, "cannot verify current alternate email ownership, requesting retry")
-			return true
-		}
-		if otherSfid, held := addressHeldByOtherActiveRow(rows, emailSfid, linkedAddr); held {
-			logger.With("key", key, "email_sfid", emailSfid, "user_sfid", userSfid, "active_email_sfid", otherSfid).
-				DebugContext(ctx, "withdrawn alternate email address still active on another primary-verified row, skipping Auth0 unlink")
-			return false
-		}
+	if otherSfid, held := addressHeldByOtherActiveRow(rows, emailSfid, linkedAddr); held {
+		logger.With("key", key, "email_sfid", emailSfid, "user_sfid", userSfid, "active_email_sfid", otherSfid).
+			DebugContext(ctx, "withdrawn alternate email address still active on another primary-verified row, skipping Auth0 unlink")
+		return false
 	}
 
 	auth0UserID := mapUsernameToAuthSub(v1User.Username)
