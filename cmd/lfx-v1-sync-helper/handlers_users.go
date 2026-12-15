@@ -381,7 +381,7 @@ func handleAlternateEmailDelete(ctx context.Context, key, emailSfid string, v1Da
 			ErrorContext(ctx, "cannot verify current alternate email ownership, requesting retry")
 		return true
 	}
-	if otherSfid, held := addressHeldByOtherActiveRow(rows, "", linkedAddr); held {
+	if otherSfid, held := addressHeldByActiveRow(rows, linkedAddr); held {
 		logger.With("key", key, "email_sfid", emailSfid, "user_sfid", userSfid, "active_email_sfid", otherSfid).
 			DebugContext(ctx, "withdrawn alternate email address still active on a primary-verified row, skipping Auth0 unlink")
 		return false
@@ -424,13 +424,12 @@ func handleAlternateEmailDelete(ctx context.Context, key, emailSfid string, v1Da
 	return false
 }
 
-// addressHeldByOtherActiveRow reports whether a row other than emailSfid is
-// active (see emailRowIsActive) and holds addr (trimmed, case-insensitive),
-// returning that row's sfid.
-func addressHeldByOtherActiveRow(rows []alternateEmailRow, emailSfid, addr string) (string, bool) {
+// addressHeldByActiveRow reports whether any active row holds addr (trimmed,
+// case-insensitive), returning that row's sfid.
+func addressHeldByActiveRow(rows []alternateEmailRow, addr string) (string, bool) {
 	for i := range rows {
 		row := &rows[i]
-		if row.SFID == emailSfid || !emailRowIsActive(row) {
+		if !emailRowIsActive(row) {
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(row.EmailAddress.String), addr) {

@@ -143,7 +143,7 @@ func collectWithdrawnEmailAddresses(ctx context.Context, userSfid string) (map[s
 			}
 			primaryRead = true
 		}
-		if _, held := addressHeldByOtherActiveRow(primaryRows, "", addr); held {
+		if _, held := addressHeldByActiveRow(primaryRows, addr); held {
 			continue
 		}
 		if _, seen := withdrawn[lower]; !seen {
