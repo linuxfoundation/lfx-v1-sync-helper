@@ -134,6 +134,15 @@ func TestSyncCommitteeMembersFlagValidation(t *testing.T) {
 		{"file with --backfill-committees", []string{"--sync-committee-members-file", "/nonexistent", "--backfill-committees"}, "mutually exclusive"},
 		{"bad uid", []string{"--sync-committee-members", "not-a-uuid:" + syncMembersMemberUID}, "canonical lowercase UUIDs"},
 		{"missing file", []string{"--sync-committee-members-file", t.TempDir() + "/missing"}, "opening --sync-committee-members-file"},
+		// An explicitly empty value is a request, not an absent flag, so it
+		// exits 2 instead of starting the normal service, with or without
+		// --dry-run.
+		{"empty pairs", []string{"--sync-committee-members="}, "no committee members to sync"},
+		{"empty pairs dry run", []string{"--sync-committee-members=", "--dry-run"}, "no committee members to sync"},
+		{"blank pairs", []string{"--sync-committee-members", " , "}, "no committee members to sync"},
+		{"empty file path", []string{"--sync-committee-members-file="}, "--sync-committee-members-file is empty"},
+		{"empty file path with pairs", []string{"--sync-committee-members", pair, "--sync-committee-members-file="}, "--sync-committee-members-file is empty"},
+		{"empty pairs with --sync-committee", []string{"--sync-committee-members=", "--sync-committee", syncMembersCommitteeUID}, "mutually exclusive"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -255,6 +264,108 @@ func (h *syncMembersHarness) seedV1Record(t *testing.T, record map[string]any) {
 	}
 	h.v1.data[v1CommitteeMemberObjectKeyPrefix+syncMembersRecordSFID] = raw
 	h.v1.rev[v1CommitteeMemberObjectKeyPrefix+syncMembersRecordSFID] = 1
+}
+
+// Legacy members' reverse mappings end in the v1 record UUID, not a contact
+// SFID; the contact is resolved from the v1 record
+// (resolveCommitteeMemberV1Target, lfx-self-serve-ops#2153). The record's
+// contact differs from syncMembersContactSFID so a PATCH shows which one
+// it used.
+const (
+	syncMembersLegacyRecordUID = "00000000-0000-4000-8000-0000000000f1"
+	syncMembersLegacyContact   = "003000000000002AAA"
+)
+
+// mapLegacyMember seeds a legacy reverse mapping and, unless record is nil,
+// its v1 record under the record UUID. The record is
+// syncMembersV1Record (with project_name__c and the legacy contact) after
+// edit is applied.
+func (h *syncMembersHarness) mapLegacyMember(t *testing.T, edit func(record map[string]any)) {
+	t.Helper()
+	h.seed(t, "committee_member.uid."+syncMembersMemberUID, syncMembersProjectSFID+":"+syncMembersCommitteeSFID+":"+syncMembersLegacyRecordUID)
+	if edit == nil {
+		return
+	}
+	record := syncMembersV1Record()
+	record["sfid"] = syncMembersLegacyRecordUID
+	record["project_name__c"] = syncMembersProjectSFID
+	record["contact_name__c"] = syncMembersLegacyContact
+	edit(record)
+	raw, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.v1.data[v1CommitteeMemberObjectKeyPrefix+syncMembersLegacyRecordUID] = raw
+	h.v1.rev[v1CommitteeMemberObjectKeyPrefix+syncMembersLegacyRecordUID] = 1
+}
+
+// legacyMemberCases are the legacy reverse mapping cases shared by the run
+// and dry-run tests. A nil edit leaves the record out of v1-objects.
+func legacyMemberCases() []struct {
+	name       string
+	edit       func(record map[string]any)
+	want       string // run outcome
+	wantDryRun string // dry-run outcome
+} {
+	return []struct {
+		name       string
+		edit       func(record map[string]any)
+		want       string
+		wantDryRun string
+	}{
+		{name: "record that differs is patched by the record's contact", edit: func(r map[string]any) { r["title"] = "Former Title" }, want: "updated", wantDryRun: "would_update"},
+		{name: "record that matches is a no-op", edit: func(map[string]any) {}, want: "noop", wantDryRun: "noop"},
+		{name: "deleted record is skipped", edit: func(r map[string]any) { r["_sdc_deleted_at"] = "2026-12-01T19:49:04Z" }, want: "skipped_" + skipV1RecordDeleted, wantDryRun: "skipped_" + skipV1RecordDeleted},
+		{name: "record missing from v1-objects fails", want: "failed", wantDryRun: "failed"},
+		{name: "record on another committee fails", edit: func(r map[string]any) { r["collaboration_name__c"] = "a0B000000000009AAA" }, want: "failed", wantDryRun: "failed"},
+	}
+}
+
+// TestSyncCommitteeMembersLegacyRecordMapping covers a mapped member whose
+// reverse mapping holds a record UUID instead of a contact SFID: the PATCH
+// uses the contact from the v1 record, a deleted record is skipped as
+// v1_record_deleted, and a missing or mismatched record fails as v1_target
+// without a PATCH. A dry run reaches the same outcome (as its would_ form)
+// with no mapping store write and no v1 request, because this branch runs
+// before the dry-run gate.
+func TestSyncCommitteeMembersLegacyRecordMapping(t *testing.T) {
+	for _, tt := range legacyMemberCases() {
+		for _, dryRun := range []bool{false, true} {
+			t.Run(tt.name+map[bool]string{false: "", true: "/dry run"}[dryRun], func(t *testing.T) {
+				h := setupSyncMembersTest(t)
+				logs := captureLogs(t)
+				h.mapLegacyMember(t, tt.edit)
+				before, beforeV1 := h.snapshot(), maps.Clone(h.v1.data)
+
+				result := syncMembersRun(t, dryRun)
+				want := tt.want
+				if dryRun {
+					want = tt.wantDryRun
+				}
+				if got := syncMembersOutcome(result); got != want {
+					t.Fatalf("outcome = %s (%+v); want %s\n%s", got, result, want, logs.String())
+				}
+				if want == "failed" && !strings.Contains(logs.String(), " reason=v1_target ") {
+					t.Errorf("logs missing reason v1_target:\n%s", logs.String())
+				}
+				requests := h.recordedRequests()
+				if want != "updated" {
+					if len(requests) != 0 {
+						t.Errorf("requests = %+v; want none", requests)
+					}
+				} else if len(requests) != 1 || requests[0].Method != http.MethodPatch || requests[0].Path != syncMembersMemberPath+"/"+syncMembersLegacyContact || requests[0].Body["Title"] != "Engineer" {
+					t.Errorf("requests = %+v; want one PATCH %s with Title Engineer", requests, syncMembersMemberPath+"/"+syncMembersLegacyContact)
+				}
+				wrote := !reflect.DeepEqual(before, h.snapshot())
+				if want != "updated" && wrote {
+					t.Errorf("mapping store changed without a PATCH:\nbefore %v\nafter  %v", before, h.snapshot())
+				}
+				if !reflect.DeepEqual(beforeV1, h.v1.data) {
+					t.Error("v1-objects changed")
+				}
+			})
+		}
+	}
 }
 
 func (h *syncMembersHarness) snapshot() map[string]MappingEntry {

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -166,6 +167,13 @@ func main() {
 		}
 	}
 
+	// A --sync-committee-members flag that was passed is a request even when
+	// its value is empty (an empty target-list variable in a script): it
+	// must reach the input check and exit 2, not fall through to the
+	// normal service.
+	syncMembersFlagsSet := setFlagsAmong([]string{"sync-committee-members", "sync-committee-members-file"})
+	syncMembersRequested := len(syncMembersFlagsSet) > 0
+
 	// Enforce mutual exclusion across all one-shot flags.
 	oneShotCount := 0
 	staffOpts := projectStaffReconcileOptions{
@@ -176,7 +184,7 @@ func main() {
 		dryRun:           *dryRun,
 		emitRate:         *emitRate,
 	}
-	for _, b := range []bool{*doBackfillACSProject, *doBackfillACSOrg, *doBackfillWorkspaces, *syncUser != "", *syncUsersFile != "", *migrateMeetingEmailFile != "", *syncCommittee != "", *syncCommitteeMembersFlag != "" || *syncCommitteeMembersFile != "", *doBackfillCommitteeMemberMappings, *doBackfillCommitteeMemberNames, *doReconcileCommitteeMemberVoting, *doRepairCommitteeMemberDeletes, *doBackfillV1MappingsToPG, *doBackfillProjects, *doBackfillFormationLeads, *doBackfillProjectClassifications, *doBackfillCommittees, *doBackfillCommitteeMembers, *doTombstoneV1Objects, staffOpts.requested()} {
+	for _, b := range []bool{*doBackfillACSProject, *doBackfillACSOrg, *doBackfillWorkspaces, *syncUser != "", *syncUsersFile != "", *migrateMeetingEmailFile != "", *syncCommittee != "", syncMembersRequested, *doBackfillCommitteeMemberMappings, *doBackfillCommitteeMemberNames, *doReconcileCommitteeMemberVoting, *doRepairCommitteeMemberDeletes, *doBackfillV1MappingsToPG, *doBackfillProjects, *doBackfillFormationLeads, *doBackfillProjectClassifications, *doBackfillCommittees, *doBackfillCommitteeMembers, *doTombstoneV1Objects, staffOpts.requested()} {
 		if b {
 			oneShotCount++
 		}
@@ -193,7 +201,11 @@ func main() {
 	// --sync-committee-members validates its input before any configuration
 	// or connection is loaded, so a malformed pair or UID touches nothing.
 	var memberTargets committeeMemberTargets
-	if *syncCommitteeMembersFlag != "" || *syncCommitteeMembersFile != "" {
+	if syncMembersRequested {
+		if slices.Contains(syncMembersFlagsSet, "--sync-committee-members-file") && *syncCommitteeMembersFile == "" {
+			fmt.Fprintln(os.Stderr, "error: --sync-committee-members-file is empty")
+			os.Exit(2)
+		}
 		var err error
 		memberTargets, err = readCommitteeMemberTargets(*syncCommitteeMembersFlag, *syncCommitteeMembersFile)
 		if err != nil {
