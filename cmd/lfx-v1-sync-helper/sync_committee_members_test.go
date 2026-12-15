@@ -9,6 +9,8 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"reflect"
@@ -16,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/linuxfoundation/lfx-v1-sync-helper/internal/sfid"
 	committeeservice "github.com/linuxfoundation/lfx-v2-committee-service/gen/committee_service"
 )
 
@@ -61,6 +64,13 @@ func TestParseCommitteeMemberTargets(t *testing.T) {
 		{name: "json missing key", file: `{"committee_uid":"` + syncMembersCommitteeUID + `"}`, wantErr: "string committee_uid and member_uid"},
 		{name: "json non-string", file: `{"committee_uid":"` + syncMembersCommitteeUID + `","member_uid":1}`, wantErr: "string committee_uid and member_uid"},
 		{name: "empty input", flag: " , ", file: "# nothing\n", wantErr: "no committee members to sync"},
+		{name: "empty member side", flag: syncMembersCommitteeUID + ":", wantErr: "entry 1: committee_uid and member_uid must both be set"},
+		{name: "empty committee side", file: " : " + syncMembersMemberUID, wantErr: "line 1: committee_uid and member_uid must both be set"},
+		{name: "json empty member", file: `{"committee_uid":"` + syncMembersCommitteeUID + `","member_uid":""}`, wantErr: "committee_uid and member_uid must both be set"},
+		{name: "utf-8 bom", file: "\ufeff" + pair + "\n",
+			want: []committeeMemberTarget{{syncMembersCommitteeUID, syncMembersMemberUID}}},
+		{name: "utf-8 bom before jsonl", file: "\ufeff" + `{"committee_uid":"` + syncMembersCommitteeUID + `","member_uid":"` + syncMembersMemberUID + `"}`,
+			want: []committeeMemberTarget{{syncMembersCommitteeUID, syncMembersMemberUID}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -290,6 +300,58 @@ func TestSyncCommitteeMembersOutcomes(t *testing.T) {
 				if req.Path != syncMembersMemberPath+"/"+syncMembersContactSFID || req.Body["Title"] != "Engineer" {
 					t.Errorf("PATCH = %+v", req)
 				}
+				if h.fetches != 1 {
+					t.Errorf("v2 member reads = %d; want 1 (the mapped path reuses the first read)", h.fetches)
+				}
+				if !h.hasKey(t, v1CommitteeMemberWriteKey(syncMembersMemberUID)) {
+					t.Error("PATCH was not recorded before it was sent")
+				}
+			},
+		},
+		{
+			name: "mapped member that differs only in its org is updated", want: "updated", wantMethod: http.MethodPatch,
+			setup: func(t *testing.T, h *syncMembersHarness) {
+				h.mapMember(t)
+				record := syncMembersV1Record()
+				record["account__c"] = "001000000000002AAA"
+				h.seedV1Record(t, record)
+			},
+			check: func(t *testing.T, h *syncMembersHarness) {
+				if req := h.recordedRequests()[0]; req.Body["OrganizationID"] != testMemberOrgSFID {
+					t.Errorf("PATCH = %+v", req)
+				}
+			},
+		},
+		{
+			name: "mapped member with a 15-char committee SFID in its reverse mapping", want: "noop",
+			setup: func(t *testing.T, h *syncMembersHarness) {
+				full, err := sfid.Normalize18(syncMembersCommitteeSFID[:15])
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.seed(t, "committee.uid."+syncMembersCommitteeUID, syncMembersProjectSFID+":"+full)
+				h.mapMember(t)
+				h.seed(t, "committee_member.uid."+syncMembersMemberUID, syncMembersProjectSFID+":"+syncMembersCommitteeSFID[:15]+":"+syncMembersContactSFID)
+				record := syncMembersV1Record()
+				record["collaboration_name__c"] = syncMembersCommitteeSFID[:15]
+				h.seedV1Record(t, record)
+			},
+		},
+		{
+			name: "mapped member with no project SFID in its reverse mapping is not project-checked", want: "noop",
+			setup: func(t *testing.T, h *syncMembersHarness) {
+				h.mapMember(t)
+				h.seed(t, "committee_member.uid."+syncMembersMemberUID, ":"+syncMembersCommitteeSFID+":"+syncMembersContactSFID)
+				h.seedV1Record(t, syncMembersV1Record())
+			},
+		},
+		{
+			name: "mapped member of a committee with no committee mapping", want: "noop",
+			target: committeeMemberTarget{syncMembersOtherCommUID, syncMembersMemberUID},
+			setup: func(t *testing.T, h *syncMembersHarness) {
+				h.members[syncMembersMemberUID] = syncMembersV2Member(syncMembersMemberUID, syncMembersOtherCommUID)
+				h.mapMember(t)
+				h.seedV1Record(t, syncMembersV1Record())
 			},
 		},
 		{
@@ -362,7 +424,7 @@ func TestSyncCommitteeMembersOutcomes(t *testing.T) {
 		},
 		{
 			name: "missing email", want: "skipped_" + skipMissingEmail,
-			setup: func(_ *testing.T, h *syncMembersHarness) { h.members[syncMembersMemberUID].Email = ptr(" ") },
+			setup: func(_ *testing.T, h *syncMembersHarness) { h.members[syncMembersMemberUID].Email = ptr("") },
 		},
 		{
 			name: "missing committee mapping", want: "skipped_" + skipCommitteeNotMapped,
@@ -496,6 +558,12 @@ func TestSyncCommitteeMembersOrgConflictSyncsWithoutOrg(t *testing.T) {
 			}
 			if stub.creates != 1 {
 				t.Errorf("org creates = %d; want 1 (resolved once per member)", stub.creates)
+			}
+			if result.WithoutOrg != 1 || result.exitCode() != 0 {
+				t.Errorf("without_org = %d, exit = %d; want 1, 0", result.WithoutOrg, result.exitCode())
+			}
+			if !strings.Contains(logs.String(), "without_org=true") {
+				t.Errorf("member line missing without_org=true:\n%s", logs.String())
 			}
 			if !strings.Contains(logs.String(), "syncing committee member to v1 without an organization") {
 				t.Errorf("fallback WARN missing:\n%s", logs.String())
@@ -659,6 +727,178 @@ func TestCurrentMemberDataMatchesIndexerShape(t *testing.T) {
 			}
 			if v2MemberVotingUnset(current) != v2MemberVotingUnset(indexer) {
 				t.Errorf("votingUnset differs: %v vs %v", v2MemberVotingUnset(current), v2MemberVotingUnset(indexer))
+			}
+		})
+	}
+}
+
+// TestSyncCommitteeMembersDryRunMakesNoV1Calls runs every dry-run outcome
+// against a v1 API that fails the test on any request, and checks that the
+// would_update line names the differing fields without their values.
+func TestSyncCommitteeMembersDryRunMakesNoV1Calls(t *testing.T) {
+	h := setupSyncMembersTest(t)
+	logs := captureLogs(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("dry run sent %s %s to v1", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+	gateway, err := url.Parse(srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.LFXAPIGateway, v1HTTPClient = gateway, srv.Client()
+	stub := stubOrgResolution(t, nil, nil, nil)
+
+	const missingMember = "00000000-0000-4000-8000-0000000000e3"
+	// syncMembersOtherMember is unmapped; syncMembersMemberUID is mapped and
+	// its v1 title differs; missingMember is mapped but gone from v2.
+	h.members[syncMembersOtherMember] = syncMembersV2Member(syncMembersOtherMember, syncMembersCommitteeUID)
+	h.mapMember(t)
+	record := syncMembersV1Record()
+	record["title"] = "Former Title"
+	h.seedV1Record(t, record)
+	h.seed(t, "committee_member.uid."+missingMember, syncMembersProjectSFID+":"+syncMembersCommitteeSFID+":"+syncMembersContactSFID)
+	before := h.snapshot()
+
+	result := syncMembersRun(t, true,
+		committeeMemberTarget{syncMembersCommitteeUID, syncMembersOtherMember},
+		committeeMemberTarget{syncMembersCommitteeUID, syncMembersMemberUID},
+		committeeMemberTarget{syncMembersCommitteeUID, missingMember})
+	if result.WouldCreate != 1 || result.WouldUpdate != 1 || result.Skipped[skipV2MemberNotFound] != 1 || result.Failed != 0 {
+		t.Fatalf("result = %+v", result)
+	}
+	if stub.creates != 0 || stub.domainSearches != 0 || stub.conflictFinds != 0 {
+		t.Fatalf("dry run resolved an org: %+v", stub)
+	}
+	if after := h.snapshot(); !reflect.DeepEqual(before, after) {
+		t.Fatalf("dry run wrote the mapping store:\nbefore %v\nafter  %v", before, after)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "result=would_update") || !strings.Contains(out, "differing_fields=[Title]") {
+		t.Errorf("would_update line missing differing_fields=[Title]:\n%s", out)
+	}
+	if strings.Contains(out, "Former Title") || strings.Contains(out, syncMembersEmail) {
+		t.Errorf("dry run logged a field value:\n%s", out)
+	}
+}
+
+// TestSyncCommitteeMembersOrgErrorFailsMember verifies that an org error
+// other than an unresolved create conflict fails the member with
+// org_resolution_failed, before any member write, instead of syncing it
+// without an organization.
+func TestSyncCommitteeMembersOrgErrorFailsMember(t *testing.T) {
+	for _, errCase := range []string{"create failure", "search error"} {
+		for _, mapped := range []bool{false, true} {
+			t.Run(errCase+map[bool]string{false: " on create", true: " on update"}[mapped], func(t *testing.T) {
+				h := setupSyncMembersTest(t)
+				logs := captureLogs(t)
+				stub := stubOrgResolution(t, createStatusErr(http.StatusBadRequest, `{"Code":"400","Message":"Something went wrong"}`), nil, nil)
+				if errCase == "search error" {
+					searchV1B2CAccountByDomainFn = func(context.Context, string) (string, error) {
+						return "", errors.New("synthetic database outage")
+					}
+				}
+				h.members[syncMembersMemberUID].Organization.ID = nil
+				h.members[syncMembersMemberUID].Organization.Name = ptr("Example Org")
+				h.members[syncMembersMemberUID].Organization.Website = ptr("https://example.com")
+				if mapped {
+					h.mapMember(t)
+				}
+				result := syncMembersRun(t, false)
+				if result.Failed != 1 || result.WithoutOrg != 0 || result.exitCode() != 1 {
+					t.Fatalf("result = %+v; want one failure", result)
+				}
+				if !strings.Contains(logs.String(), " reason=org_resolution_failed ") {
+					t.Errorf("logs missing reason org_resolution_failed:\n%s", logs.String())
+				}
+				if strings.Contains(logs.String(), "without an organization") {
+					t.Errorf("member took the no-org fallback:\n%s", logs.String())
+				}
+				if requests := h.recordedRequests(); len(requests) != 0 {
+					t.Errorf("requests = %+v; want none", requests)
+				}
+				if errCase == "create failure" && stub.creates != 1 {
+					t.Errorf("org creates = %d; want 1", stub.creates)
+				}
+				for _, key := range []string{memberCreateResultKey(syncMembersMemberUID), v1CommitteeMemberWriteKey(syncMembersMemberUID)} {
+					if h.hasKey(t, key) {
+						t.Errorf("%s written before the org was resolved", key)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestConflictOnlyOrgFallback verifies withConflictOnlyOrgFallback narrows
+// the final-delivery fallback to an unresolved create conflict, and that the
+// committee-events consumer's final delivery (no policy) still falls back on
+// every org error.
+func TestConflictOnlyOrgFallback(t *testing.T) {
+	tests := []struct {
+		name         string
+		createErr    error
+		policy       bool
+		wantErr      bool
+		wantFellBack bool
+	}{
+		{name: "conflict with policy falls back", createErr: createStatusErr(http.StatusConflict, conflictBodyName), policy: true, wantFellBack: true},
+		{name: "failed create with policy fails", createErr: createStatusErr(http.StatusBadRequest, "{}"), policy: true, wantErr: true},
+		{name: "failed create without policy falls back", createErr: createStatusErr(http.StatusBadRequest, "{}")},
+		{name: "conflict without policy falls back", createErr: createStatusErr(http.StatusConflict, conflictBodyName)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupSyncTest(t, http.StatusOK, "")
+			captureLogs(t)
+			stubOrgResolution(t, tt.createErr, nil, nil)
+			ctx := withFinalCommitteeEventDelivery(t.Context())
+			var policy *conflictOnlyOrgFallback
+			if tt.policy {
+				ctx, policy = withConflictOnlyOrgFallback(ctx)
+			}
+			got, err := resolveOrgIDOrFallback(ctx, map[string]any{}, "", "Example Org", "https://example.com")
+			if got != "" || (err != nil) != tt.wantErr {
+				t.Fatalf("resolveOrgIDOrFallback = %q, %v; want error %v", got, err, tt.wantErr)
+			}
+			if tt.wantErr && (!errors.Is(err, errOrgResolutionFailed) || !errors.Is(err, errV1OrgCreateFailed)) {
+				t.Errorf("err = %v; want errOrgResolutionFailed wrapping errV1OrgCreateFailed", err)
+			}
+			if policy != nil && policy.Used() != tt.wantFellBack {
+				t.Errorf("Used() = %v; want %v", policy.Used(), tt.wantFellBack)
+			}
+		})
+	}
+}
+
+// TestSyncCommitteeMembersSignalFinishesMemberInFlight verifies that a
+// signal during a member does not cancel its sync (its POST is still sent
+// and recorded), stops the run before the next member, and marks the run
+// interrupted, including when the member in flight is the last one.
+func TestSyncCommitteeMembersSignalFinishesMemberInFlight(t *testing.T) {
+	for _, last := range []bool{false, true} {
+		t.Run(map[bool]string{false: "before the next member", true: "during the last member"}[last], func(t *testing.T) {
+			h := setupSyncMembersTest(t)
+			h.members[syncMembersOtherMember] = syncMembersV2Member(syncMembersOtherMember, syncMembersCommitteeUID)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			fetch := fetchMemberForCreate
+			fetchMemberForCreate = func(fctx context.Context, committeeUID, memberUID string) (*committeeservice.CommitteeMemberFullWithReadonlyAttributes, string, error) {
+				cancel() // SIGTERM arrives while the member is in flight.
+				return fetch(fctx, committeeUID, memberUID)
+			}
+			targets := []committeeMemberTarget{{syncMembersCommitteeUID, syncMembersMemberUID}}
+			if !last {
+				targets = append(targets, committeeMemberTarget{syncMembersCommitteeUID, syncMembersOtherMember})
+			}
+			result := syncCommitteeMembers(ctx, committeeMemberTargets{Targets: targets}, false)
+			if result.Created != 1 || result.Processed != 1 || !result.Interrupted || result.exitCode() != 1 {
+				t.Fatalf("result = %+v; want the member in flight created, then interrupted", result)
+			}
+			h.assertMapping(t, "committee_member.uid."+syncMembersMemberUID, syncMembersProjectSFID+":"+syncMembersCommitteeSFID+":"+syncMembersContactSFID)
+			if h.hasKey(t, "committee_member.uid."+syncMembersOtherMember) {
+				t.Error("the run continued after the signal")
 			}
 		})
 	}

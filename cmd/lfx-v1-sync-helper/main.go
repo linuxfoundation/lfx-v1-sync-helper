@@ -314,7 +314,8 @@ func main() {
 				os.Exit(1)
 			}
 		}
-		if !*doReconcileCommitteeMemberVoting && !*doRepairCommitteeMemberDeletes && staffInput == nil && !*doBackfillFormationLeads && !*doBackfillProjectClassifications && !*doBackfillCommitteeMembers {
+		// --sync-committee-members never reaches the Auth0 user handlers.
+		if !*doReconcileCommitteeMemberVoting && !*doRepairCommitteeMemberDeletes && staffInput == nil && !*doBackfillFormationLeads && !*doBackfillProjectClassifications && !*doBackfillCommitteeMembers && len(memberTargets.Targets) == 0 {
 			if err := initAuth0MgmtClient(cfg); err != nil {
 				logger.With(errKey, err).Error("error initializing Auth0 Management API client")
 				os.Exit(1)

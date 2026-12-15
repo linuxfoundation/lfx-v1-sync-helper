@@ -28,8 +28,10 @@ import (
 // indexer event was dropped, e.g. when an org-create 409 used up MaxDeliver
 // before the org-resolution fix. An unmapped member goes through the live
 // "created" path (syncCommitteeMemberCreateToV1), a mapped member through the
-// live "updated" path (syncCommitteeMemberUpdateToV1), both with current v2
-// data and the final-delivery org fallback.
+// checks of the live "updated" path followed by its PATCH, both with current
+// v2 data. Only an unresolved org create conflict takes the final-delivery
+// org fallback (withConflictOnlyOrgFallback); any other org error fails the
+// member so it can be re-run.
 
 // maxSyncCommitteeMembersFileSize bounds the input file read into memory.
 const maxSyncCommitteeMembersFileSize = 4 << 20
@@ -56,6 +58,9 @@ func parseCommitteeMemberTargets(flagValue string, file io.Reader) (committeeMem
 	var out committeeMemberTargets
 	seen := map[committeeMemberTarget]bool{}
 	add := func(target committeeMemberTarget, where string) error {
+		if target.CommitteeUID == "" || target.MemberUID == "" {
+			return fmt.Errorf("%s: committee_uid and member_uid must both be set", where)
+		}
 		if !isLowerUUID(target.CommitteeUID) || !isLowerUUID(target.MemberUID) {
 			return fmt.Errorf("%s: committee_uid and member_uid must be canonical lowercase UUIDs", where)
 		}
@@ -90,6 +95,8 @@ func parseCommitteeMemberTargets(flagValue string, file io.Reader) (committeeMem
 		if len(data) > maxSyncCommitteeMembersFileSize {
 			return committeeMemberTargets{}, fmt.Errorf("--sync-committee-members-file exceeds %d bytes", maxSyncCommitteeMembersFileSize)
 		}
+		// A file saved by a Windows editor can start with a UTF-8 BOM.
+		data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
 		scanner := bufio.NewScanner(bytes.NewReader(data))
 		scanner.Buffer(make([]byte, 0, 64*1024), maxSyncCommitteeMembersFileSize)
 		for line := 1; scanner.Scan(); line++ {
@@ -211,6 +218,9 @@ type committeeMemberSyncResult struct {
 	WouldUpdate int
 	Skipped     map[string]int
 	Failed      int
+	// WithoutOrg counts members created or updated without their
+	// organization after an unresolved org create conflict.
+	WithoutOrg  int
 	Interrupted bool
 }
 
@@ -225,7 +235,7 @@ func (r committeeMemberSyncResult) logFields() []any {
 		"dry_run", r.DryRun, "requested", r.Requested, "duplicates", r.Duplicates, "processed", r.Processed,
 		"created", r.Created, "replayed", r.Replayed, "updated", r.Updated, "noop", r.Noop,
 		"would_create", r.WouldCreate, "would_replay", r.WouldReplay, "would_update", r.WouldUpdate,
-		"skipped", skipped, "failed", r.Failed, "interrupted", r.Interrupted,
+		"skipped", skipped, "failed", r.Failed, "without_org", r.WithoutOrg, "interrupted", r.Interrupted,
 	}
 	for _, reason := range slices.Sorted(maps.Keys(r.Skipped)) {
 		fields = append(fields, "skipped_"+reason, r.Skipped[reason])
@@ -246,6 +256,14 @@ type memberSyncOutcome struct {
 	Outcome string
 	Reason  string
 	Err     error
+	// WithoutOrg is set when the member was synced (or found already in
+	// sync) without its organization after an unresolved org create
+	// conflict; set the account in v1 by hand.
+	WithoutOrg bool
+	// DifferingFields names (never values) the fields a dry run's
+	// would_update found different from the v1 record, when it could
+	// compare them.
+	DifferingFields []string
 }
 
 func memberSkip(reason string) memberSyncOutcome {
@@ -279,11 +297,14 @@ func (readOnlyMappingStore) Delete(context.Context, string) error { return errDr
 
 // syncCommitteeMembers processes targets sequentially and returns the
 // summary. Each member runs as the final delivery of its indexer event
-// (withFinalCommitteeEventDelivery): a one-shot run has no redelivery, so an
-// org that cannot be resolved syncs the member without an organization and
-// logs the existing fallback WARN, exactly as the last JetStream delivery
-// does. A dry run swaps in readOnlyMappingStore, never calls the v1 API and
-// never resolves organizations (resolution can create an org in v1).
+// (withFinalCommitteeEventDelivery) narrowed by withConflictOnlyOrgFallback:
+// an unresolved org create conflict syncs the member without an organization
+// and logs the existing fallback WARN (counted as without_org), and any other
+// org error fails the member. Each member runs to completion on a context
+// that a signal does not cancel, so a SIGTERM never leaves a create attempt
+// between its record and its POST; ctx is checked only between members. A
+// dry run swaps in readOnlyMappingStore, never calls the v1 API and never
+// resolves organizations (resolution can create an org in v1).
 func syncCommitteeMembers(ctx context.Context, input committeeMemberTargets, dryRun bool) committeeMemberSyncResult {
 	result := committeeMemberSyncResult{
 		DryRun:     dryRun,
@@ -301,9 +322,16 @@ func syncCommitteeMembers(ctx context.Context, input committeeMemberTargets, dry
 			result.Interrupted = true
 			break
 		}
-		memberCtx, cancel := context.WithTimeout(ctx, committeeEventsProcessingTimeout)
-		outcome := syncOneCommitteeMember(withFinalCommitteeEventDelivery(memberCtx), target, dryRun)
+		memberCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), committeeEventsProcessingTimeout)
+		memberCtx, orgFallback := withConflictOnlyOrgFallback(withFinalCommitteeEventDelivery(memberCtx))
+		outcome := syncOneCommitteeMember(memberCtx, target, dryRun)
 		cancel()
+		if orgFallback.Used() && outcome.Outcome != memberSyncFailed && outcome.Outcome != memberSyncSkipped {
+			outcome.WithoutOrg = true
+		}
+		if outcome.WithoutOrg {
+			result.WithoutOrg++
+		}
 		result.Processed++
 		switch outcome.Outcome {
 		case memberSyncCreated:
@@ -330,6 +358,12 @@ func syncCommitteeMembers(ctx context.Context, input committeeMemberTargets, dry
 		if outcome.Reason != "" {
 			log = log.With("reason", outcome.Reason)
 		}
+		if outcome.WithoutOrg {
+			log = log.With("without_org", true)
+		}
+		if len(outcome.DifferingFields) > 0 {
+			log = log.With("differing_fields", outcome.DifferingFields)
+		}
 		switch {
 		case outcome.Err != nil:
 			log.With(errKey, outcome.Err).ErrorContext(ctx, "committee member sync failed")
@@ -339,14 +373,31 @@ func syncCommitteeMembers(ctx context.Context, input committeeMemberTargets, dry
 			log.InfoContext(ctx, "committee member sync done")
 		}
 	}
+	// A signal during the last member still marks the run interrupted.
+	if ctx.Err() != nil {
+		result.Interrupted = true
+	}
 	return result
 }
 
-// syncOneCommitteeMember resolves and syncs one member. The committee
-// mapping is resolved as the "created" event branch does; the member's
-// reverse mapping picks the create or the update path.
+// syncOneCommitteeMember resolves and syncs one member. The member's reverse
+// mapping is read first and picks the path, as the live event branches do:
+// an unmapped member resolves its committee mapping as the "created" branch
+// does; a mapped member uses the reverse mapping, as the "updated" branch
+// does, and the committee mapping only for a scope check when it exists.
 func syncOneCommitteeMember(ctx context.Context, target committeeMemberTarget, dryRun bool) memberSyncOutcome {
 	committeeUID, memberUID := target.CommitteeUID, target.MemberUID
+
+	reverse, reverseErr := getMappingEntryWithRetry(ctx, "committee_member.uid."+memberUID)
+	if reverseErr != nil && !errors.Is(reverseErr, ErrKeyNotFound) {
+		return memberFail("member_mapping_read", reverseErr)
+	}
+	if reverseErr == nil {
+		if isTombstonedMapping(reverse.Value) {
+			return memberSkip(skipMemberMappingTombstoned)
+		}
+		return syncMappedCommitteeMember(ctx, committeeUID, memberUID, string(reverse.Value), dryRun)
+	}
 
 	committeeEntry, err := getMappingEntryWithRetry(ctx, "committee.uid."+committeeUID)
 	if err != nil {
@@ -372,35 +423,40 @@ func syncOneCommitteeMember(ctx context.Context, target committeeMemberTarget, d
 		return memberSkip(skipCommitteeMappingInvalid)
 	}
 
-	reverseKey := "committee_member.uid." + memberUID
-	reverse, reverseErr := getMappingEntryWithRetry(ctx, reverseKey)
-	if reverseErr != nil && !errors.Is(reverseErr, ErrKeyNotFound) {
-		return memberFail("member_mapping_read", reverseErr)
+	member, outcome := fetchTargetMember(ctx, committeeUID, memberUID)
+	if member == nil {
+		return outcome
 	}
-	if reverseErr == nil && isTombstonedMapping(reverse.Value) {
-		return memberSkip(skipMemberMappingTombstoned)
-	}
+	return syncUnmappedCommitteeMember(ctx, member, committeeUID, memberUID, projectSFID, committeeSFID, dryRun)
+}
 
-	// Read the current v2 member before any path that would write. The
-	// create path records a permanent create_deleted fence when the member
-	// read 404s; an operator-supplied pair must not be able to do that, so a
-	// missing member or a member of another committee stops here.
+// fetchTargetMember reads the current v2 member before any path that would
+// write. The create path records a permanent create_deleted fence when its
+// member read 404s; an operator-supplied pair must not be able to do that, so
+// a missing member or a member of another committee stops here. It returns a
+// nil member with the outcome to report.
+func fetchTargetMember(ctx context.Context, committeeUID, memberUID string) (*committeeservice.CommitteeMemberFullWithReadonlyAttributes, memberSyncOutcome) {
 	member, _, err := fetchMemberForCreate(ctx, committeeUID, memberUID)
 	if err != nil {
 		var missing *committeeservice.NotFoundError
 		if errors.As(err, &missing) {
-			return memberSkip(skipV2MemberNotFound)
+			return nil, memberSkip(skipV2MemberNotFound)
 		}
-		return memberFail("v2_member_read", err)
+		return nil, memberFail("v2_member_read", err)
 	}
 	if member == nil || member.UID == nil || *member.UID != memberUID || member.CommitteeUID == nil || *member.CommitteeUID != committeeUID {
-		return memberFail("committee_mismatch", errors.New("v2 member does not belong to the listed committee"))
+		return nil, memberFail("committee_mismatch", errors.New("v2 member does not belong to the listed committee"))
 	}
+	return member, memberSyncOutcome{}
+}
 
-	if reverseErr == nil {
-		return syncMappedCommitteeMember(ctx, committeeUID, memberUID, projectSFID, committeeSFID, string(reverse.Value), dryRun)
+// memberOrgFailure reports an org resolution error as org_resolution_failed,
+// so the operator re-runs the member, and any other error under reason.
+func memberOrgFailure(reason string, err error) memberSyncOutcome {
+	if errors.Is(err, errOrgResolutionFailed) {
+		return memberFail("org_resolution_failed", err)
 	}
-	return syncUnmappedCommitteeMember(ctx, member, committeeUID, memberUID, projectSFID, committeeSFID, dryRun)
+	return memberFail(reason, err)
 }
 
 // syncUnmappedCommitteeMember runs the read-only guards of
@@ -441,12 +497,13 @@ func syncUnmappedCommitteeMember(ctx context.Context, member *committeeservice.C
 			return memberSyncOutcome{Outcome: memberSyncWouldReplay}
 		}
 		if err := syncCommitteeMemberCreateToV1(ctx, memberUID, committeeUID, projectSFID, committeeSFID, nil); err != nil {
-			return memberFail("create", err)
+			return memberOrgFailure("create", err)
 		}
 		return memberCreateOutcome(ctx, memberUID, memberSyncReplayed)
 	}
 
-	email := strings.TrimSpace(stringPtrToString(member.Email))
+	// Untrimmed, as the create path reads it.
+	email := stringPtrToString(member.Email)
 	if email == "" {
 		return memberSkip(skipMissingEmail)
 	}
@@ -462,7 +519,7 @@ func syncUnmappedCommitteeMember(ctx context.Context, member *committeeservice.C
 		return memberSyncOutcome{Outcome: memberSyncWouldCreate}
 	}
 	if err := syncCommitteeMemberCreateToV1(ctx, memberUID, committeeUID, projectSFID, committeeSFID, nil); err != nil {
-		return memberFail("create", err)
+		return memberOrgFailure("create", err)
 	}
 	return memberCreateOutcome(ctx, memberUID, memberSyncCreated)
 }
@@ -482,16 +539,39 @@ func memberCreateOutcome(ctx context.Context, memberUID, success string) memberS
 	}
 }
 
-// syncMappedCommitteeMember mirrors the "updated" event branch with the
-// current v2 member as the event data.
-func syncMappedCommitteeMember(ctx context.Context, committeeUID, memberUID, projectSFID, committeeSFID, reverseValue string, dryRun bool) memberSyncOutcome {
-	mappedProject, mappedCommittee, recordSFID, contactSFID, ok := parseCommitteeMemberReverseMapping(reverseValue)
+// syncMappedCommitteeMember runs the "updated" event branch's checks with the
+// current v2 member as the event data, then sends the PATCH itself. It does
+// not call syncCommitteeMemberUpdateToV1, which consumes a fresh v1→v2 marker
+// and returns nil for a no-op, so its caller cannot tell "updated" from
+// "nothing sent". The organization is resolved (which can create an org in
+// v1) only when every other field already matches v1, so the PATCH depends on
+// it, or when a PATCH is certain.
+func syncMappedCommitteeMember(ctx context.Context, committeeUID, memberUID, reverseValue string, dryRun bool) memberSyncOutcome {
+	projectSFID, committeeSFID, recordSFID, contactSFID, ok := parseCommitteeMemberReverseMapping(reverseValue)
 	if !ok {
 		return memberSkip(skipMemberMappingInvalid)
 	}
-	if mappedProject != projectSFID || mappedCommittee != committeeSFID {
-		return memberFail("committee_mismatch", errors.New("member reverse mapping names another v1 committee"))
+	// The live "updated" branch does not read the committee mapping. Use it
+	// only to check that the listed committee is the member's v1 committee,
+	// and only when it exists. An empty project SFID in the reverse mapping
+	// is not checked; the committee SFID always is.
+	committeeEntry, err := mappingStore.Get(ctx, "committee.uid."+committeeUID)
+	switch {
+	case err == nil && !isTombstonedMapping(committeeEntry.Value):
+		mappedProject, mappedCommittee, ok := splitTwoParts(string(committeeEntry.Value))
+		if ok && mappedCommittee != "" &&
+			(!sfidsEqual(committeeSFID, mappedCommittee) || (projectSFID != "" && mappedProject != "" && !sfidsEqual(projectSFID, mappedProject))) {
+			return memberFail("committee_mismatch", errors.New("member reverse mapping names another v1 committee"))
+		}
+	case err != nil && !errors.Is(err, ErrKeyNotFound):
+		return memberFail("committee_mapping_read", err)
 	}
+
+	member, outcome := fetchTargetMember(ctx, committeeUID, memberUID)
+	if member == nil {
+		return outcome
+	}
+
 	// The live path consumes a fresh v1→v2 marker as the echo of a v1 edit.
 	// Only read it here: consuming it would hide that echo from the
 	// deployment.
@@ -515,47 +595,60 @@ func syncMappedCommitteeMember(ctx context.Context, committeeUID, memberUID, pro
 		memberSFID = target.ContactSFID
 	}
 
-	data, err := readMemberCreateData(ctx, committeeUID, memberUID)
+	data := memberCreateDataFromMember(committeeUID, memberUID, member)
+	votingUnset := v2MemberVotingUnset(data)
+	_, hasOrg := data["organization"]
+	withoutOrg := maps.Clone(data)
+	delete(withoutOrg, "organization")
+	payload, err := mapV2MemberUpdatePayload(ctx, withoutOrg)
 	if err != nil {
-		return memberFail("v2_member_read", err)
+		return memberFail("update_payload", err)
 	}
-	if data == nil {
-		return memberSkip(skipV2MemberNotFound)
-	}
-
 	log := logger.With("member_uid", memberUID, "project_sfid", projectSFID, "committee_sfid", committeeSFID, "member_sfid", memberSFID)
+	noop, diffs := v1CommitteeMemberPatchCheck(ctx, log, memberUID, committeeSFID, memberSFID, recordSFID, payload, votingUnset)
+
 	if dryRun {
-		// Organization resolution can create an org in v1, so a dry run
-		// compares every other field and reports that the org was not.
-		_, hasOrg := data["organization"]
-		withoutOrg := maps.Clone(data)
-		delete(withoutOrg, "organization")
-		payload, err := mapV2MemberUpdatePayload(ctx, withoutOrg)
-		if err != nil {
-			return memberFail("update_payload", err)
-		}
+		// A dry run never resolves the organization, so it compares every
+		// other field and reports that the org was not.
 		reason := ""
 		if hasOrg {
 			reason = "organization_not_compared"
 		}
-		if v1CommitteeMemberPatchIsNoop(ctx, log, memberUID, committeeSFID, memberSFID, recordSFID, payload, v2MemberVotingUnset(data)) {
+		if noop {
 			return memberSyncOutcome{Outcome: memberSyncNoop, Reason: reason}
 		}
-		return memberSyncOutcome{Outcome: memberSyncWouldUpdate, Reason: reason}
+		return memberSyncOutcome{Outcome: memberSyncWouldUpdate, Reason: reason, DifferingFields: diffs}
 	}
-
-	// Resolve the org once for the no-op check and the update itself, so an
-	// org created by the first resolution is not looked up again on a
-	// lagging replica and created twice.
-	ctx = withOrgResolutionMemo(ctx)
-	payload, err := mapV2MemberUpdatePayload(ctx, data)
-	if err != nil {
-		return memberFail("update_payload", err)
-	}
-	if v1CommitteeMemberPatchIsNoop(ctx, log, memberUID, committeeSFID, memberSFID, recordSFID, payload, v2MemberVotingUnset(data)) {
+	if noop && !hasOrg {
 		return memberSyncOutcome{Outcome: memberSyncNoop}
 	}
-	if err := syncCommitteeMemberUpdateToV1(ctx, memberUID, projectSFID, committeeSFID, memberSFID, recordSFID, data); err != nil {
+
+	orgID, err := resolveOrgIDFromEventData(ctx, data)
+	if err != nil {
+		return memberOrgFailure("update_payload", err)
+	}
+	payload.OrganizationID = orgID
+	// With every other field equal, the PATCH depends on the org alone. An
+	// unresolved org ("", including the conflict fallback) is omitted from
+	// the PATCH and leaves the v1 account untouched, so there is nothing to
+	// send.
+	if noop && (orgID == "" || v1CommitteeMemberPatchIsNoop(ctx, log, memberUID, committeeSFID, memberSFID, recordSFID, payload, votingUnset)) {
+		return memberSyncOutcome{Outcome: memberSyncNoop}
+	}
+	// Org resolution can take most of orgResolutionTimeout; a v1 edit that
+	// arrived meanwhile wins, as on the live path.
+	if pending, err := hasFreshPendingMarker(ctx, markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, memberUID); err != nil {
+		return memberFail("pending_marker_read", err)
+	} else if pending {
+		return memberSkip(skipPendingV1ToV2Update)
+	}
+	// The PATCH half of syncCommitteeMemberUpdateToV1: the write is recorded
+	// first so the no-op check of the next event cannot compare against a
+	// replica that has not seen it.
+	if err := recordV1CommitteeMemberWrite(ctx, memberUID); err != nil {
+		return memberFail("record_write", err)
+	}
+	if err := updateV1CommitteeMember(ctx, projectSFID, committeeSFID, memberSFID, payload); err != nil {
 		return memberFail("update", err)
 	}
 	return memberSyncOutcome{Outcome: memberSyncUpdated}
