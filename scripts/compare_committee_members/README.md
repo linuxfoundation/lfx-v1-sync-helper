@@ -42,7 +42,7 @@ Each committee line has one of these statuses:
 | `match` | No findings. |
 | `known_gaps_only` | The rosters still differ, but every finding is tagged `known-gap:*`: a difference the sync helper makes by design or by a known defect, such as a v1 member with a blank email that is never synced. It is not a match; `summary` counts it with `match` only as "no real findings", and reports `match` alone as identical rosters. |
 | `mismatch` | At least one `real` finding. |
-| `unpaired_v2` | No v1 committee was found for this v2 committee: no v1 project for its slug, its project's slugs resolve to different v1 projects, or no single committee with its name. The row's `reason` says which. |
+| `unpaired_v2` | No v1 committee was found for this v2 committee: no v1 project for its project's slug, its committees' indexed slugs resolve to different v1 projects (only when the v2 project record is missing), or no single committee with its name. The row's `reason` says which. |
 | `missing_v2` | A committee that `--committee` or `--recheck` asked for is no longer in the v2 committee list (deleted, or not visible to the token). The row keeps the previous run's name and project, and the next `--recheck` asks for it again. |
 | `v1_only_committee` | A v1 committee with no v2 counterpart: either under a paired project with no v2 committee of the same name, or under a v1 project that has no v2 committee at all. Full runs only. |
 | `error` | An API call failed after retries. |
@@ -51,10 +51,12 @@ Each committee line has one of these statuses:
 
 Committees are paired in two steps:
 
-1. v2 committees are grouped by `project_uid`, and every slug seen on that project's committees is resolved against `project-service/v1/projects?slug=`. A committee's indexed `project_slug` is set only when the committee is written, so it can be stale after a project slug rename, and a stale slug can now belong to another v1 project. Neither the v2 committee nor the v2 project record carries the v1 project ID, so when the slugs resolve to more than one v1 project the project's committees are all reported `unpaired_v2` rather than guessed, and none is cached. Those v1 projects are left out of the v1-only sweep by slug, like any v2 project that did not resolve.
+1. v2 committees are grouped by `project_uid`, and the v2 project's current slug, from its record in `/query/resources?type=project` (one paged list per run), is resolved against `project-service/v1/projects?slug=`. A committee's indexed `project_slug` is the slug its project had when the committee was last written, so it goes stale when the project is renamed (CDM's committees are still indexed as `isda-cdm`), and a stale slug can now belong to another v1 project; it is not used while the v2 project record has a slug. A row's `project_slug` is the current slug, and `indexed_project_slug` records a different indexed one.
+
+   Only when the committees' `project_uid` has no v2 project record, or the record has no slug, does the tool fall back to every slug indexed on that project's committees. Neither the v2 committee nor the v2 project record carries the v1 project ID, so when those slugs resolve to more than one v1 project the project's committees are all reported `unpaired_v2` rather than guessed, and none is cached. Those v1 projects are left out of the v1-only sweep by slug, like any v2 project that did not resolve.
 2. The v1 committee tree is flattened, and committees are matched by name: every exact match in the project first, then a trimmed, case-insensitive match among the committees left, so a loose match never takes a v1 committee that another v2 committee matches exactly. A name that several v1 committees share is left unpaired rather than guessed, and so is a loose name that several of the v1 committees left, or several of the v2 committees left, share (v1 `Board` with v2 `board` and `BOARD`). Only made pairs are cached, so an ambiguous one never is.
 
-Confirmed pairs are cached, so `--committee` and `--recheck` runs skip the project and tree calls. A full run rebuilds the cache, and a scoped run drops the pair of any committee it finds unpaired. The cache is kept per pair of API bases, and `--recheck` and `diff` refuse runs made against different bases.
+Confirmed pairs are cached, so `--committee` and `--recheck` runs skip the project and tree calls, and skip the v2 project list when every committee they check is cached; their rows then show the committees' indexed `project_slug`. A full run rebuilds the cache, and a scoped run drops the pair of any committee it finds unpaired. The cache is kept per pair of API bases, and `--recheck` and `diff` refuse runs made against different bases.
 
 Members are paired by email, trimmed and lowercased, within a committee pair. A member left on one side is then cross-checked by username (case-insensitive) against the other side's roster; see `known-gap:alternate-email`.
 
@@ -63,7 +65,7 @@ Members are paired by email, trimmed and lowercased, within a committee pair. A 
 A full run checks every v1 committee:
 
 - For each v1 project that some v2 committee points at, the v1 committee tree is read, and every v1 committee left unpaired is reported as `v1_only_committee`.
-- Every other v1 project is then read from `project-service/v1/projects` (one paged list), and its committee tree is read too. Each committee found is reported as `v1_only_committee` with the reason `no v2 committee in this project` and the v1 project's `v1_project_status`. A v1 project is left out of this sweep by the v1 project ID a v2 project resolved to, so a stale indexed slug cannot hide another v1 project that now owns it; only the slugs of v2 projects that resolved to no v1 project, or failed with an error, are left out by slug. Most of these projects have no committees, so this adds about one small GET per project, roughly 1,500 on production.
+- Every other v1 project is then read from `project-service/v1/projects` (one paged list), and its committee tree is read too. Each committee found is reported as `v1_only_committee` with the reason `no v2 committee in this project` and the v1 project's `v1_project_status`. A v1 project is left out of this sweep by the v1 project ID a v2 project resolved to, through its current slug or the fallback, so a renamed project's v1 committees are not reported v1-only, and a stale indexed slug cannot hide another v1 project that now owns it; only the slugs (current and indexed) of v2 projects that resolved to no v1 project, or failed with an error, are left out by slug. Most of these projects have no committees, so this adds about one small GET per project, roughly 1,500 on production.
 
 `--committee` and `--recheck` runs check only the v2 committees they name.
 
@@ -116,11 +118,11 @@ Typical loop:
 
 ## Expected time
 
-Measured on production on 2026-12-14 with 24 workers, before full runs also swept v1 projects with no v2 committee:
+Measured on production with 24 workers (full run on 2026-12-15, the rest on 2026-12-14):
 
 | Run | Time |
 |---|---|
-| Full run: 3,129 v2 committees, about 75k members per side, about 7.6k GETs | About 2 minutes. |
+| Full run: 3,129 v2 committees and 2,137 v2 projects, about 75k members per side, about 9.1k GETs, including the sweep of v1 projects with no v2 committee | About 3 minutes. |
 | `--recheck` of 1,730 committees, using the pairing cache | About 1 minute. |
 | `summary`, `diff` | Seconds. |
 

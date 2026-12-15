@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 import urllib.response
 from typing import ClassVar
@@ -649,6 +650,9 @@ class World:
                 "project_slug": "proj-a",
             },
         ]
+        # v2 project records by uid: the current slug, which committees'
+        # indexed project_slug may not have caught up with
+        self.v2_projects = {"v2p": {"uid": "v2p", "slug": "proj-a", "name": "A"}}
         self.v2_members = {
             "u1": [v2_member(1)],
             "u2": [v2_member(2, job_title="Director")],
@@ -669,10 +673,16 @@ class FakeApi(ccm.Http):
     def get(self, side, path, params=None, retries=5):
         w, path = self.world, path.lstrip("/")
         params = dict(params or {})
+        if "?" in path:
+            params.update(urllib.parse.parse_qsl(path.split("?", 1)[1]))
         self.paths.append((side, path.split("?")[0], params))
         self.calls[side] += 1
         if side == "v2" and path.startswith("query/resources"):
-            return 200, {"resources": [{"data": c} for c in w.v2_committees]}
+            rows = {
+                "committee": w.v2_committees,
+                "project": list(w.v2_projects.values()),
+            }[params["type"]]
+            return 200, {"resources": [{"data": r} for r in rows]}
         m = re.fullmatch(r"committees/([^/]+)/members", path)
         if side == "v2" and m:
             rows = w.v2_members.get(m[1])
@@ -758,18 +768,72 @@ class CmdRun(unittest.TestCase):
         self.assertEqual(rows["v1:c9"]["status"], "v1_only_committee")
         self.assertEqual(rows["v1:c9"]["reason"], "no v2 committee in this project")
 
-    def test_slugs_of_different_v1_projects_are_unpaired_in_any_order(self):
-        # u2 still carries proj-b, an old slug now owned by v1 project p2: the
-        # result must not depend on which committee the v2 index lists first
+    def test_renamed_project_pairs_by_its_current_slug(self):
+        # both committees are indexed under proj-old, the project's slug before
+        # a rename; no v1 project has it, and the v2 project is now proj-a
+        for c in FakeApi.world.v2_committees:
+            c["project_slug"] = "proj-old"
+        _, rows = self.run_tool()
+        self.assertEqual(rows["v2:u1"]["status"], "match")
+        self.assertEqual(rows["v2:u2"]["status"], "mismatch")
+        for k in ("v2:u1", "v2:u2"):
+            self.assertEqual(rows[k]["v1_project_id"], "p1")
+            self.assertEqual(rows[k]["project_slug"], "proj-a")
+            self.assertEqual(rows[k]["indexed_project_slug"], "proj-old")
+        # p1 is covered by the v2 project, so the sweep does not call its
+        # paired committees v1-only; only its unpaired c3 and p2's c9 are
+        self.assertNotIn("v1:c1", rows)
+        self.assertNotIn("v1:c2", rows)
+        self.assertEqual(rows["v1:c3"]["status"], "v1_only_committee")
+        self.assertEqual(rows["v1:c3"]["v1_project_id"], "p1")
+        self.assertEqual(rows["v1:c9"]["status"], "v1_only_committee")
+        self.assertEqual(set(self.cache()), {"u1", "u2"})
+        slugs = [q["slug"] for _s, _p, q in FakeApi.instances[-1].paths if "slug" in q]
+        self.assertEqual(slugs, ["proj-a"])
+
+    def test_current_slug_wins_over_a_stale_slug_another_project_owns(self):
+        # u2 still carries proj-b, an old slug now owned by v1 project p2; the
+        # v2 project record says proj-a, so both pair in p1 and p2 is swept
         FakeApi.world.v2_committees[1]["project_slug"] = "proj-b"
-        reason = "project slugs 'proj-a' and 'proj-b' resolve to different v1 projects"
+        _, rows = self.run_tool()
+        self.assertEqual(rows["v2:u2"]["v1_project_id"], "p1")
+        self.assertEqual(rows["v2:u2"]["indexed_project_slug"], "proj-b")
+        self.assertEqual(rows["v1:c9"]["status"], "v1_only_committee")
+        self.assertEqual(rows["v1:c9"]["reason"], "no v2 committee in this project")
+
+    def test_missing_v2_project_record_falls_back_to_indexed_slugs(self):
+        FakeApi.world.v2_projects.clear()
+        _, rows = self.run_tool()
+        self.assertEqual(rows["v2:u1"]["status"], "match")
+        self.assertEqual(rows["v2:u2"]["v1_project_id"], "p1")
+        self.assertEqual(rows["v2:u2"]["project_slug"], "proj-a")
+        self.assertNotIn("indexed_project_slug", rows["v2:u2"])
+        self.assertEqual(set(self.cache()), {"u1", "u2"})
+
+    def test_v2_project_record_without_slug_falls_back(self):
+        FakeApi.world.v2_projects["v2p"]["slug"] = ""
+        FakeApi.world.v2_committees[1]["project_slug"] = "proj-old"
+        _, rows = self.run_tool()
+        self.assertEqual(rows["v2:u2"]["v1_project_id"], "p1")
+        self.assertEqual(rows["v2:u2"]["project_slug"], "proj-old")
+
+    def test_fallback_slugs_of_different_v1_projects_are_unpaired(self):
+        # no v2 project record, and u2 still carries proj-b, an old slug now
+        # owned by v1 project p2: never guess, in whatever order v2 lists them
+        FakeApi.world.v2_projects.clear()
+        FakeApi.world.v2_committees[1]["project_slug"] = "proj-b"
+        reason = (
+            "project slugs 'proj-a' and 'proj-b' resolve to different v1 projects"
+            " (p1, p2) (no v2 project slug for its project_uid; used the"
+            " committees' indexed slugs)"
+        )
         for order in (1, -1):
             FakeApi.world.v2_committees.reverse()
             _, rows = self.run_tool()
             with self.subTest(order=order):
                 for k in ("v2:u1", "v2:u2"):
                     self.assertEqual(rows[k]["status"], "unpaired_v2")
-                    self.assertEqual(rows[k]["reason"], f"{reason} (p1, p2)")
+                    self.assertEqual(rows[k]["reason"], reason)
                     self.assertEqual(rows[k]["v1_project_id"], "")
                 self.assertNotIn("v1:c9", rows)
                 self.assertEqual(self.cache(), {})
@@ -835,6 +899,9 @@ class CmdRun(unittest.TestCase):
         self.assertEqual(rows["v2:u2"]["status"], "mismatch")
         paths = [p for _s, p, _q in FakeApi.instances[-1].paths]
         self.assertNotIn("project-service/v1/projects", paths)
+        # every pair is cached, so the v2 projects are not listed either
+        types = [q.get("type") for _s, _p, q in FakeApi.instances[-1].paths]
+        self.assertNotIn("project", types)
         self.assertFalse(any(p.endswith("/committees") for p in paths))
 
     def test_refresh_map_drops_a_pair_that_became_unpaired(self):

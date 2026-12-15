@@ -25,6 +25,7 @@ Subcommands:
 
 Endpoints (all GET):
   v2  /query/resources?v=1&type=committee        list every committee (paginated)
+  v2  /query/resources?v=1&type=project          every project's current slug
   v2  /committees/{uid}/members?v=1              full roster, unpaginated
   v1  project-service/v1/projects?slug=<slug>    v1 project for a v2 project slug
   v1  project-service/v1/projects                all v1 projects (full runs only)
@@ -32,8 +33,10 @@ Endpoints (all GET):
   v1  project-service/v2/projects/{p}/committees/{c}/members?pageSize=&offset=
 
 Pairing:
-  Committees: v2 project slug -> v1 project; then committee name, exact first,
-  then trimmed and case-insensitive. Confirmed pairs are cached in
+  Committees: the v2 project's current slug (looked up by project_uid; the
+  committees' indexed project_slug only when there is no v2 project record)
+  -> v1 project; then committee name, exact first, then trimmed and
+  case-insensitive. Confirmed pairs are cached in
   <data dir>/cache/committee-map.json. A full run also reads the committee tree
   of every v1 project that no v2 committee points at, and reports each of its
   committees as v1_only_committee.
@@ -861,6 +864,20 @@ def cmd_run(args):
     committees = [c for c in v2_all if full or c.get("uid") in scope]
     missing = sorted(scope - {c.get("uid") for c in committees}) if scope else []
 
+    # A committee's indexed project_slug is the slug its project had when the
+    # committee was last written, so it goes stale when the project is renamed.
+    # The current slug comes from the v2 project record, by project_uid. It is
+    # read only when some committee has to be paired again.
+    v2_projects = {}
+    if full or any(c.get("uid") not in cache for c in committees):
+        log("listing v2 projects ...")
+        v2_projects = {s(p["uid"]): p for p in http.v2_query([("type", "project")])}
+        log(f"  {len(v2_projects)} v2 projects")
+
+    def current_project(c):
+        """The v2 project record of a committee's project_uid, or {}."""
+        return v2_projects.get(s(c.get("project_uid"))) or {}
+
     # Group by project UID: a committee's indexed project_slug is only set when
     # the committee is written, so it can be stale after a slug rename.
     def project_key(c):
@@ -890,20 +907,24 @@ def cmd_run(args):
                 log(f"  {n} committees written ({dict(counters)})")
 
     def base_line(c=None, v1c=None, v1p=""):
+        proj = current_project(c or {})
+        indexed = s((c or {}).get("project_slug"))
         line = {
             "key": committee_key(
                 c.get("uid") if c else None, v1c.get("ID") if v1c else None
             ),
             "committee_uid": s(c.get("uid")) if c else "",
             "name": s((c or {}).get("name") or (v1c or {}).get("Name")),
-            "project_slug": s((c or {}).get("project_slug")),
+            "project_slug": s(proj.get("slug")) or indexed,
             "project_uid": s((c or {}).get("project_uid")),
-            "project_name": s((c or {}).get("project_name")),
+            "project_name": s(proj.get("name") or (c or {}).get("project_name")),
             "category": s((c or {}).get("category")),
             "v1_project_id": v1p,
             "v1_committee_id": s((v1c or {}).get("ID")),
             "findings": [],
         }
+        if s(proj.get("slug")) and indexed and indexed != s(proj.get("slug")):
+            line["indexed_project_slug"] = indexed
         return line
 
     def v1_projects(slugs):
@@ -939,23 +960,34 @@ def cmd_run(args):
                 for c, v in cached
             ]
         all_v2 = v2_by_project[pkey]
-        slugs = [
-            x
-            for x, _n in collections.Counter(
-                s(c.get("project_slug")) for c in all_v2
-            ).most_common()
-            if x
-        ]
+        current = s(current_project(all_v2[0]).get("slug"))
+        if current:
+            # The project's current slug is the only key: the indexed slugs
+            # may be stale, and a stale one can now belong to another project.
+            slugs, via = [current], "project_uid"
+        else:
+            # No v2 project record (or no slug on it): fall back to every
+            # slug indexed on the project's committees.
+            slugs, via = (
+                sorted({s(c.get("project_slug")) for c in all_v2} - {""}),
+                "indexed_slug",
+            )
         found = v1_projects(slugs)
         if len(found) != 1:
-            # A stale indexed slug can now belong to another v1 project, and
-            # v2 records carry no v1 project ID to choose between them.
-            quoted = list(map(repr, sorted(slugs)))
+            # Only the fallback can find several v1 projects: a stale indexed
+            # slug can now belong to another v1 project, and v2 records carry
+            # no v1 project ID to choose between them, so never guess.
+            quoted = list(map(repr, slugs))
             reason = (
                 f"no v1 project with slug {' or '.join(quoted)}"
                 if not found
                 else f"project slugs {' and '.join(quoted)} resolve to different"
                 f" v1 projects ({', '.join(sorted(found))})"
+            ) + (
+                " (no v2 project slug for its project_uid; used the committees'"
+                " indexed slugs)"
+                if via == "indexed_slug"
+                else ""
             )
             with cache_lock:
                 for c in all_v2:
@@ -1017,7 +1049,10 @@ def cmd_run(args):
                 line.update(
                     project_slug=slug,
                     project_uid=s(comms[0].get("project_uid")),
-                    project_name=s(comms[0].get("project_name")),
+                    project_name=s(
+                        current_project(comms[0]).get("name")
+                        or comms[0].get("project_name")
+                    ),
                     status="v1_only_committee",
                     v1_total_members=v1c.get("TotalMembers"),
                 )
@@ -1029,14 +1064,17 @@ def cmd_run(args):
         points at. Projects with a v2 committee are covered by resolve_project;
         this reads the v1 project list once and the committee tree of each
         other project, and writes every committee found as v1_only_committee.
-        A project is skipped by the v1 project ID it resolved to; only the
-        slugs of v2 projects that did not resolve (no v1 match, or an error)
-        are skipped by slug, so a stale indexed slug of a resolved project
-        cannot hide another v1 project that now owns that slug."""
+        A project is skipped by the v1 project ID a v2 project resolved to,
+        through its current slug or the fallback. Only the slugs of v2
+        projects that did not resolve (no v1 match, or an error), current and
+        indexed, are skipped by slug, so a stale indexed slug of a resolved
+        project cannot hide another v1 project that now owns that slug."""
         v2_slugs = {
-            s(c.get("project_slug")).lower()
+            x.lower()
             for c in v2_all
             if project_key(c) not in resolved_pkeys
+            for x in (s(c.get("project_slug")), s(current_project(c).get("slug")))
+            if x
         }
         try:
             projects = http.v1_paged("project-service/v1/projects")
@@ -1155,7 +1193,7 @@ def cmd_run(args):
                     line = base_line(c)
                     line.update(
                         status="error",
-                        error=f"project {s(comms[0].get('project_slug'))}: {e}",
+                        error=f"project {line['project_slug']}: {e}",
                     )
                     emit(line)
     if full:
