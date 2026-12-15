@@ -258,6 +258,15 @@ Locally (with NATS port-forwarded):
 lfx-v1-sync-helper --backfill-committee-member-mappings [--dry-run]
 ```
 
+**Committee-member v2 → v1 re-sync (`--sync-committee-members`):**
+
+One-shot repair that re-runs the v2 → v1 sync for listed committee members whose indexer event was lost (lfx-self-serve-ops#386). An unmapped member is created in v1 through the live create path; a mapped member is updated through the live update path, skipping a PATCH that would change nothing. Each member is treated as its event's final delivery, so an organization that cannot be resolved syncs the member without one and logs a WARN. Members are processed one at a time; the run exits 1 if any member failed. Safe to re-run: synced members are skipped or reported as no-ops. Run `--dry-run` first; it writes nothing and reports the planned action per member. See `AGENTS.md` for the guards, skip reasons and summary fields.
+
+```sh
+lfx-v1-sync-helper --sync-committee-members <committee_uid>:<member_uid>[,...] [--dry-run]
+lfx-v1-sync-helper --sync-committee-members-file targets.jsonl [--dry-run]   # one pair or {"committee_uid","member_uid"} per line
+```
+
 **Unmapped-project backfill (`--backfill-projects`):**
 
 Re-emits v1 projects that have no v2 mapping (LFXV2-3220 removed the project allowlist, so projects created before 17 Aug 2026 and never modified since were never synced) by re-PUTting the existing `v1-objects` value and letting the running deployment's KV consumer create them. Because that consumer unconditionally ACKs project messages and hard-errors when a parent's mapping is missing, this backfill re-emits parent-before-child, level by level, rather than in one flat pass. Requires only NATS (`NATS_URL`, `AUTH0_CLIENT_ID`) — it makes no v2 API calls itself.
