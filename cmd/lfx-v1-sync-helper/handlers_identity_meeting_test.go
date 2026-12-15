@@ -20,7 +20,7 @@ func installMeetingStubs(t *testing.T, v1 *fakeIdentityV1) {
 		listV1EmailPreferences, createV1EmailPreference, patchV1EmailPreference, deleteV1EmailPreference = origList, origCreate, origPatch, origDelete
 	})
 	readV2UserAccount = func(context.Context, string) (v2Account, error) {
-		t.Fatal("the meeting handler must not read v2 (D-10)")
+		t.Fatal("the meeting handler must not read v2")
 		return v2Account{}, nil
 	}
 	listV1EmailPreferences = func(context.Context, string) ([]v1EmailPreference, error) {
@@ -140,7 +140,8 @@ func TestMeetingEmailChangedResetDeletesAll(t *testing.T) {
 
 func TestMeetingEmailChangedCleansUpDuplicates(t *testing.T) {
 	v1 := &fakeIdentityV1{emails: meetingTestEmails(), preferences: []v1EmailPreference{
-		{ID: "pNewest", EmailID: "a2g3", Type: "Meeting"}, {ID: "pOlder", EmailID: "a2g2", Type: "Meeting"},
+		{ID: "pNewest", EmailID: "a2g3", Type: "Meeting", CreatedDate: "2026-01-02T00:00:00Z"},
+		{ID: "pOlder", EmailID: "a2g2", Type: "Meeting", CreatedDate: "2026-01-01T00:00:00Z"},
 	}}
 	installMeetingStubs(t, v1)
 	if err := processMeetingEmailChanged(context.Background(), identityTestEvent(t, identityEmailChangeData{NewEmail: "meet@example.test"})); err != nil {
@@ -162,10 +163,10 @@ func TestMeetingEmailChangedSelectsNewestLocally(t *testing.T) {
 		{"unordered", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "pB"},
 		{"timezone", "2026-01-02T01:00:00+02:00", "2026-01-02T00:00:00Z", "pB"},
 		{"fractional", "2026-01-02T00:00:00.1Z", "2026-01-02T00:00:00.2Z", "pB"},
-		{"equal_dates", "2026-01-02T00:00:00Z", "2026-01-02T01:00:00+01:00", "pA"},
+		{"equal_dates", "2026-01-02T00:00:00Z", "2026-01-02T01:00:00+01:00", "pB"},
 		{"missing_date", "", "2026-01-02T00:00:00Z", "pB"},
 		{"invalid_date", "not-a-date", "2026-01-02T00:00:00Z", "pB"},
-		{"unavailable_dates", "", "not-a-date", "pA"},
+		{"unavailable_dates", "", "not-a-date", "pB"},
 	} {
 		for _, reverse := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/reverse=%t", tc.name, reverse), func(t *testing.T) {

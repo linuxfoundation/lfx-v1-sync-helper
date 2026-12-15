@@ -87,7 +87,7 @@ func processMeetingEmailChanged(ctx context.Context, evt identityEvent) error {
 
 	// Select locally: API ordering (including across pages) is not required.
 	// Valid RFC3339 creation dates sort newest first; ties and unavailable dates
-	// use ascending ID so retries retain the same row regardless of list order.
+	// use descending ID, matching the v1 meeting-preference lookup's tie-break.
 	sort.Slice(meeting, func(i, j int) bool {
 		iDate, iErr := time.Parse(time.RFC3339, meeting[i].CreatedDate)
 		jDate, jErr := time.Parse(time.RFC3339, meeting[j].CreatedDate)
@@ -97,7 +97,7 @@ func processMeetingEmailChanged(ctx context.Context, evt identityEvent) error {
 		if iErr == nil && !iDate.Equal(jDate) {
 			return iDate.After(jDate)
 		}
-		return meeting[i].ID < meeting[j].ID
+		return meeting[i].ID > meeting[j].ID
 	})
 	if len(meeting) == 1 && meeting[0].EmailID == row.ID && !boolPtrToBool(meeting[0].IsDefault) {
 		log.DebugContext(ctx, "v1 meeting preference already matches, nothing to write")
