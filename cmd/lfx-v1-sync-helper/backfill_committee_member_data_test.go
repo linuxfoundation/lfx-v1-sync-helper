@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -262,7 +263,12 @@ func (mt *mdTest) setV1Row(recordSFID string, row map[string]any) {
 }
 
 func (mt *mdTest) opts(targets ...committeeMemberTarget) backfillMemberDataOpts {
-	fields, err := parseMemberDataFields("voting_start_date")
+	return mt.optsFields("voting_start_date", targets...)
+}
+
+// optsFields is opts with the --fields value given.
+func (mt *mdTest) optsFields(fieldList string, targets ...committeeMemberTarget) backfillMemberDataOpts {
+	fields, err := parseMemberDataFields(fieldList)
 	if err != nil {
 		mt.t.Fatal(err)
 	}
@@ -295,6 +301,9 @@ func TestParseMemberDataFields(t *testing.T) {
 	}{
 		{in: "voting_start_date", want: []string{"voting_start_date"}},
 		{in: " voting_start_date , voting_start_date,", want: []string{"voting_start_date"}},
+		{in: "job_title", want: []string{"job_title"}},
+		{in: "voting_start_date,job_title", want: []string{"job_title", "voting_start_date"}},
+		{in: "Job_Title", wantErr: "unknown field"},
 		{in: "", wantErr: "at least one field"},
 		{in: " , ", wantErr: "at least one field"},
 		{in: "voting_start_date,organization", wantErr: `unknown field "organization"`},
@@ -1112,4 +1121,188 @@ func TestMemberPayloadDiffs_EmailCaseInsensitive(t *testing.T) {
 	if diffs := memberPayloadDiffs(m, p); len(diffs) != 0 {
 		t.Errorf("diffs = %v, want none for an email that differs only in case and spaces", diffs)
 	}
+}
+
+func TestComputeMemberDataChanges_JobTitle(t *testing.T) {
+	fields, err := parseMemberDataFields("job_title")
+	if err != nil {
+		t.Fatal(err)
+	}
+	at200 := strings.Repeat("é", 199) + "x"
+	over200 := strings.Repeat("a", 201)
+	tests := []struct {
+		name       string
+		v2         *string
+		v1         any // nil: no title column
+		overwrite  bool
+		wantChange string // value written, "" for none
+		wantSkip   string
+	}{
+		{name: "v1 dash never copied", v2: nil, v1: "-", wantSkip: "v1_empty"},
+		{name: "v1 dash never copied, overwrite", v2: strp("Title A"), v1: "-", overwrite: true, wantSkip: "v1_empty"},
+		{name: "v1 padded dash", v2: strp(""), v1: "  -  ", wantSkip: "v1_empty"},
+		{name: "v1 empty", v2: nil, v1: "", wantSkip: "v1_empty"},
+		{name: "v1 whitespace only", v2: nil, v1: "   ", wantSkip: "v1_empty"},
+		{name: "v1 absent", v2: nil, v1: nil, wantSkip: "v1_empty"},
+		{name: "v1 not a string", v2: nil, v1: 42, wantSkip: "v1_empty"},
+		{name: "v2 nil filled", v2: nil, v1: "Title A", wantChange: "Title A"},
+		{name: "v2 empty filled", v2: strp(""), v1: "Title A", wantChange: "Title A"},
+		{name: "v2 dash filled without overwrite", v2: strp("-"), v1: "Title A", wantChange: "Title A"},
+		{name: "v2 padded dash filled without overwrite", v2: strp(" - "), v1: "Title A", wantChange: "Title A"},
+		{name: "both set and different", v2: strp("Title B"), v1: "Title A", wantSkip: "v2_set"},
+		{name: "both set and different, overwrite", v2: strp("Title B"), v1: "Title A", overwrite: true, wantChange: "Title A"},
+		{name: "case only", v2: strp("title a"), v1: "Title A", wantSkip: "v2_set"},
+		{name: "case only, overwrite", v2: strp("title a"), v1: "Title A", overwrite: true, wantChange: "Title A"},
+		{name: "equal after trim is noop", v2: strp("Title A"), v1: " Title A ", overwrite: true},
+		{name: "padded v2 equal is noop", v2: strp(" Title A\t"), v1: "Title A"},
+		{name: "padded v1 written trimmed", v2: nil, v1: "\tTitle A  ", wantChange: "Title A"},
+		{name: "200 characters written", v2: nil, v1: at200, wantChange: at200},
+		{name: "over 200 characters skipped", v2: nil, v1: over200, wantSkip: "v1_too_long"},
+		{name: "over 200 characters skipped, overwrite", v2: strp("Title B"), v1: over200, overwrite: true, wantSkip: "v1_too_long"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := mdFullMember(1)
+			m.JobTitle = tc.v2
+			row := map[string]any{}
+			if tc.v1 != nil {
+				row["title"] = tc.v1
+			}
+			changes, skips := computeMemberDataChanges(fields, m, row, tc.overwrite)
+			switch {
+			case tc.wantChange == "" && len(changes) != 0:
+				t.Errorf("changes = %+v, want none", changes)
+			case tc.wantChange != "" && (len(changes) != 1 || changes[0].value != tc.wantChange):
+				t.Errorf("changes = %+v, want one with %q", changes, tc.wantChange)
+			}
+			if got := skips["job_title"]; got != tc.wantSkip {
+				t.Errorf("skip = %q, want %q", got, tc.wantSkip)
+			}
+		})
+	}
+}
+
+func TestMemberDataValidErrors(t *testing.T) {
+	ok, err := memberDataFields["job_title"].valid(strings.Repeat("a", 201))
+	if ok || !errors.Is(err, errMemberDataV1TooLong) {
+		t.Fatalf("valid = %v, %v; want false, errMemberDataV1TooLong", ok, err)
+	}
+	if strings.Contains(err.Error(), "aaa") {
+		t.Errorf("error echoes the value: %v", err)
+	}
+	if ok, err := memberDataFields["job_title"].valid("Title A"); !ok || err != nil {
+		t.Errorf("valid = %v, %v; want true, nil", ok, err)
+	}
+	ok, err = memberDataFields["voting_start_date"].valid("None")
+	if ok || !errors.Is(err, errMemberDataV1Invalid) {
+		t.Errorf("valid = %v, %v; want false, errMemberDataV1Invalid", ok, err)
+	}
+}
+
+func TestBackfillMemberData_JobTitle(t *testing.T) {
+	tests := []struct {
+		name      string
+		v2        *string
+		v1        string
+		overwrite bool
+		dryRun    bool
+		want      string // stored v2 title afterwards
+		wantRes   func(r *backfillMemberDataResult) bool
+	}{
+		{name: "v2 dash filled", v2: strp("-"), v1: "Title A", want: "Title A",
+			wantRes: func(r *backfillMemberDataResult) bool { return r.updated == 1 }},
+		{name: "v1 dash leaves v2", v2: strp(""), v1: "-", want: "",
+			wantRes: func(r *backfillMemberDataResult) bool { return r.noop == 1 }},
+		{name: "different, no overwrite", v2: strp("Title B"), v1: "Title A", want: "Title B",
+			wantRes: func(r *backfillMemberDataResult) bool { return r.noop == 1 }},
+		{name: "different, overwrite", v2: strp("Title B"), v1: "Title A", overwrite: true, want: "Title A",
+			wantRes: func(r *backfillMemberDataResult) bool { return r.updated == 1 }},
+		{name: "case only, overwrite", v2: strp("TITLE A"), v1: "Title A", overwrite: true, want: "Title A",
+			wantRes: func(r *backfillMemberDataResult) bool { return r.updated == 1 }},
+		{name: "too long", v2: nil, v1: strings.Repeat("a", 201), want: "",
+			wantRes: func(r *backfillMemberDataResult) bool { return r.noop == 1 }},
+		{name: "dry run", v2: strp("-"), v1: "Title A", dryRun: true, want: "-",
+			wantRes: func(r *backfillMemberDataResult) bool { return r.wouldUpdate == 1 }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mt := setupMemberDataTest(t)
+			m := mdFullMember(1)
+			m.JobTitle = tc.v2
+			before := cloneMember(t, m)
+			mt.addMember(1, m, map[string]any{"title": tc.v1})
+			opts := mt.optsFields("job_title", mdTarget(1))
+			opts.overwrite, opts.dryRun = tc.overwrite, tc.dryRun
+			if tc.dryRun {
+				mt.failOnWrite = true
+			}
+			res := mt.run(opts)
+			if !tc.wantRes(res) || res.failures() != 0 {
+				t.Fatalf("result = %+v", res)
+			}
+			if got := stringPtrToString(mt.members[mdMemberUID(1)].JobTitle); got != tc.want {
+				t.Errorf("stored title = %q, want %q", got, tc.want)
+			}
+			if res.updated == 1 {
+				if diffs := memberPayloadDiffs(before, mt.updates[0]); !slices.Equal(diffs, []string{"job_title"}) {
+					t.Errorf("payload differs from the current member in %v, want only job_title", diffs)
+				}
+			}
+		})
+	}
+}
+
+func TestBackfillMemberData_JobTitleKeepsEchoMarker(t *testing.T) {
+	markerKey := pendingMarkerKey(markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, mdMemberUID(1))
+	mt := setupMemberDataTest(t)
+	m := mdFullMember(1)
+	m.JobTitle = nil
+	mt.addMember(1, m, map[string]any{"title": "Title A"})
+	mt.onUpdate = func(*committeeservice.UpdateCommitteeMemberPayload) {
+		if _, err := mt.store.Get(t.Context(), markerKey); err != nil {
+			t.Errorf("marker not written before the update: %v", err)
+		}
+	}
+	res := mt.run(mt.optsFields("job_title", mdTarget(1)))
+	if res.updated != 1 {
+		t.Fatalf("result = %+v", res)
+	}
+	if _, err := mt.store.Get(t.Context(), markerKey); err != nil {
+		t.Errorf("marker removed after a successful update: %v", err)
+	}
+}
+
+func TestBackfillMemberData_JobTitleAndVotingStartDate(t *testing.T) {
+	t.Run("both written in one update", func(t *testing.T) {
+		mt := setupMemberDataTest(t)
+		m := mdFullMember(1)
+		m.JobTitle = strp("-")
+		before := cloneMember(t, m)
+		mt.addMember(1, m, map[string]any{"title": "Title A"})
+		res := mt.run(mt.optsFields("job_title,voting_start_date", mdTarget(1)))
+		if res.updated != 1 || len(mt.updates) != 1 {
+			t.Fatalf("result = %+v, updates = %d; want one update", res, len(mt.updates))
+		}
+		if diffs := memberPayloadDiffs(before, mt.updates[0]); !slices.Equal(diffs, []string{"job_title", "voting.start_date"}) {
+			t.Errorf("payload differs in %v, want job_title and voting.start_date", diffs)
+		}
+		stored := mt.members[mdMemberUID(1)]
+		if stringPtrToString(stored.JobTitle) != "Title A" || stringPtrToString(stored.Voting.StartDate) != "2020-05-01" {
+			t.Errorf("stored title/date = %q/%q", stringPtrToString(stored.JobTitle), stringPtrToString(stored.Voting.StartDate))
+		}
+	})
+	t.Run("v1 dash title skipped, date still written", func(t *testing.T) {
+		mt := setupMemberDataTest(t)
+		m := mdFullMember(1)
+		m.JobTitle = strp("Title B")
+		mt.addMember(1, m, map[string]any{"title": "-"})
+		res := mt.run(mt.optsFields("job_title,voting_start_date", mdTarget(1)))
+		if res.updated != 1 {
+			t.Fatalf("result = %+v, want one update", res)
+		}
+		stored := mt.members[mdMemberUID(1)]
+		if stringPtrToString(stored.JobTitle) != "Title B" || stringPtrToString(stored.Voting.StartDate) != "2020-05-01" {
+			t.Errorf("stored title/date = %q/%q", stringPtrToString(stored.JobTitle), stringPtrToString(stored.Voting.StartDate))
+		}
+	})
 }

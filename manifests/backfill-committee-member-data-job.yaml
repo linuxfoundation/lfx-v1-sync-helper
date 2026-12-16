@@ -5,6 +5,11 @@
 # are already mapped in v2 (--backfill-committee-member-data). The first field
 # is voting_start_date: members synced before #256 have an empty v2
 # voting.start_date while v1 holds a date in votind_start_date__c.
+# job_title (v1 wins) copies the v1 row's title. "-" counts as empty on both
+# sides: a v1 "-" is never copied, and a v2 "-" is filled without --overwrite.
+# A case-only difference is replaced only with --overwrite, and a title over
+# 200 characters is skipped (v1_too_long), never truncated. Set --fields below
+# to the field(s) of this run.
 #
 # Per member: read the v2 member and its ETag, read its v1
 # platform-community__c row through the record-sfid mapping, and, when a

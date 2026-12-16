@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	committeeservice "github.com/linuxfoundation/lfx-v2-committee-service/gen/committee_service"
 	"golang.org/x/time/rate"
@@ -50,9 +51,11 @@ type memberDataField struct {
 	v1 func(row map[string]any) string
 	// v2 returns the normalized current v2 value; "" means v2 has none.
 	v2 func(m *committeeservice.CommitteeMemberFullWithReadonlyAttributes) string
-	// valid reports whether a non-empty normalized v1 value may be written;
-	// nil accepts any value.
-	valid func(value string) bool
+	// valid reports whether a non-empty normalized v1 value may be written.
+	// A rejected value returns false and an error saying why:
+	// errMemberDataV1TooLong is skipped as v1_too_long, any other error as
+	// v1_invalid. The error never carries the value. nil accepts any value.
+	valid func(value string) (bool, error)
 	// set writes value into an update payload built from the current member.
 	set func(p *committeeservice.UpdateCommitteeMemberPayload, value string)
 	// precheck returns a skip reason when the field must not be written for
@@ -60,8 +63,28 @@ type memberDataField struct {
 	precheck func(m *committeeservice.CommitteeMemberFullWithReadonlyAttributes) string
 }
 
+// Errors a memberDataField.valid returns for a v1 value it does not accept.
+var (
+	errMemberDataV1Invalid = errors.New("v1 value is not valid for the field")
+	errMemberDataV1TooLong = errors.New("v1 value is longer than the field allows")
+)
+
+// memberJobTitleMaxLen is the v2 committee member job_title limit
+// (committee-service design/type.go MaxLength(200)); Goa counts runes.
+const memberJobTitleMaxLen = 200
+
+// normalizeMemberJobTitle trims a job title and treats the "-" placeholder,
+// which v1 rows and some v2 members hold for "no title", as empty.
+func normalizeMemberJobTitle(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "-" {
+		return ""
+	}
+	return s
+}
+
 // memberDataFields is the --fields allowlist. To add a field (for example
-// voting_end_date, role_start_date, role_end_date or job_title), add one entry
+// voting_end_date, role_start_date or role_end_date), add one entry
 // with its v1 source (reuse the v1→v2 mapper's helper so both paths read the
 // same column), its v2 path, and any guard the live v1→v2 path applies.
 //
@@ -83,9 +106,11 @@ var memberDataFields = map[string]memberDataField{
 		},
 		// Only a real calendar date is written, never a placeholder such as
 		// "None" or "null" that the column might hold.
-		valid: func(value string) bool {
-			_, err := time.Parse(time.DateOnly, value)
-			return err == nil
+		valid: func(value string) (bool, error) {
+			if _, err := time.Parse(time.DateOnly, value); err != nil {
+				return false, errMemberDataV1Invalid
+			}
+			return true, nil
 		},
 		set: func(p *committeeservice.UpdateCommitteeMemberPayload, value string) {
 			if p.Voting == nil {
@@ -103,6 +128,32 @@ var memberDataFields = map[string]memberDataField{
 				return "voting_status_unset"
 			}
 			return ""
+		},
+	},
+	// v1 wins for titles. The source is the row's title column, the key the
+	// v1→v2 member mappers read. "-" is empty on both sides: a v1 "-" is never
+	// copied (v1_empty), and a v2 "-" is filled without --overwrite. Values
+	// compare exactly after trimming, so a case-only difference is v2_set
+	// unless --overwrite is passed. A title over the v2 limit is skipped as
+	// v1_too_long, never truncated.
+	"job_title": {
+		name: "job_title",
+		v1: func(row map[string]any) string {
+			title, _ := row["title"].(string)
+			return normalizeMemberJobTitle(title)
+		},
+		v2: func(m *committeeservice.CommitteeMemberFullWithReadonlyAttributes) string {
+			return normalizeMemberJobTitle(stringPtrToString(m.JobTitle))
+		},
+		valid: func(value string) (bool, error) {
+			if n := utf8.RuneCountInString(value); n > memberJobTitleMaxLen {
+				return false, fmt.Errorf("%w: %d characters, limit %d", errMemberDataV1TooLong, n, memberJobTitleMaxLen)
+			}
+			return true, nil
+		},
+		set: func(p *committeeservice.UpdateCommitteeMemberPayload, value string) {
+			v := value
+			p.JobTitle = &v
 		},
 	},
 }
@@ -155,7 +206,8 @@ type memberDataChange struct {
 // into v2. An empty v1 value is never written, so the command never clears a
 // v2 value. Without overwrite a field is written only when v2 is empty; with
 // overwrite, whenever the normalized values differ. A v1 value the field
-// does not accept is skipped as v1_invalid. skips maps each field
+// does not accept is skipped as v1_too_long when it is over the field's
+// length limit and as v1_invalid otherwise. skips maps each field
 // that is not written for a reason other than already matching to that
 // reason.
 func computeMemberDataChanges(fields []memberDataField, member *committeeservice.CommitteeMemberFullWithReadonlyAttributes, row map[string]any, overwrite bool) (changes []memberDataChange, skips map[string]string) {
@@ -172,9 +224,11 @@ func computeMemberDataChanges(fields []memberDataField, member *committeeservice
 			skips[f.name] = "v1_empty"
 			continue
 		}
-		if f.valid != nil && !f.valid(v1Value) {
-			skips[f.name] = "v1_invalid"
-			continue
+		if f.valid != nil {
+			if ok, err := f.valid(v1Value); !ok {
+				skips[f.name] = memberDataInvalidReason(err)
+				continue
+			}
 		}
 		v2Value := f.v2(member)
 		switch {
@@ -187,6 +241,15 @@ func computeMemberDataChanges(fields []memberDataField, member *committeeservice
 		}
 	}
 	return changes, skips
+}
+
+// memberDataInvalidReason is the skip reason for a v1 value a field's valid
+// rejected with err.
+func memberDataInvalidReason(err error) string {
+	if errors.Is(err, errMemberDataV1TooLong) {
+		return "v1_too_long"
+	}
+	return "v1_invalid"
 }
 
 // memberPayloadDiffs lists the fields where member differs from payload,
