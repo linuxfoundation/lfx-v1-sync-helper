@@ -73,6 +73,18 @@ spec:
     spec:
       restartPolicy: Never
       serviceAccountName: v1-sync-helper-sa
+      # The job needs no Kubernetes API access.
+      automountServiceAccountToken: false
+      # The pod holds the Heimdall signing key and the mapping-store database
+      # credentials, so run it non-root with the runtime's seccomp profile.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: backfill
           # XXX: Replace with the image SHA for a release that contains
@@ -168,8 +180,13 @@ spec:
             limits:
               memory: "256Mi"
               cpu: "200m"
+          # The command writes no files (it only reads the /input ConfigMap),
+          # so the root filesystem is read-only and needs no emptyDir.
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
       volumes:
         - name: input
           configMap:
