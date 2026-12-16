@@ -8,17 +8,19 @@ package main
 // Salesforce schema). This replaces the NATS KV secondary indexes
 // (v1-user.username.*, v1-user.email.*, v1-merged-user.alternate-emails.*,
 // v1-user.primary-email.*) that previously required event-driven maintenance
-// and periodic full rebuilds, and the cached v1 Organization Service lookup by
-// account SFID. Queries here are read-only; the tables are owned by the v1
-// platform replication pipeline, not this service.
+// and periodic full rebuilds, and the v1 Organization Service lookup by
+// account SFID and search by website. Queries here are read-only; the tables
+// are owned by the v1 platform replication pipeline, not this service.
 
 import (
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -463,6 +465,200 @@ func dbLookupB2CAccountBySFID(ctx context.Context, sfid string) (*accountRow, er
 		return nil, fmt.Errorf("failed to query b2c account by sfid: %w", err)
 	}
 	return row, nil
+}
+
+// accountDomainCandidateLimit caps domain candidate queries. Website and
+// primary-domain matches are ordered first so the cap can only drop
+// alias-only candidates.
+const accountDomainCandidateLimit = 100
+
+// whitespaceTrimSet is every rune strings.TrimSpace strips (unicode.IsSpace,
+// which is the Unicode White_Space property), in code point order. It is
+// built from unicode.White_Space so SQL trimming cannot drift from Go's.
+var whitespaceTrimSet = func() string {
+	var b strings.Builder
+	for _, r := range unicode.White_Space.R16 {
+		for c := rune(r.Lo); c <= rune(r.Hi); c += rune(r.Stride) {
+			b.WriteRune(c)
+		}
+	}
+	for _, r := range unicode.White_Space.R32 {
+		for c := rune(r.Lo); c <= rune(r.Hi); c += rune(r.Stride) {
+			b.WriteRune(c)
+		}
+	}
+	return b.String()
+}()
+
+// whitespaceTrimSetSQL is whitespaceTrimSet as a Postgres escape string
+// literal (E'...') for btrim's character set. ASCII whitespace keeps its
+// short escape; Postgres escape strings have no \v escape (it is a literal
+// "v"), so the vertical tab is written \x0b. Other runes are written \uXXXX,
+// which Postgres accepts in a UTF8 database. The literal contains no "?" or
+// "'", so bun leaves it alone and it needs no quoting.
+var whitespaceTrimSetSQL = func() string {
+	var b strings.Builder
+	b.WriteString("E'")
+	for _, c := range whitespaceTrimSet {
+		switch c {
+		case ' ':
+			b.WriteByte(' ')
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\v':
+			b.WriteString(`\x0b`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if c > 0xFFFF {
+				fmt.Fprintf(&b, `\U%08X`, c)
+			} else {
+				fmt.Fprintf(&b, `\u%04X`, c)
+			}
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}()
+
+// normalizedWebsiteSQL returns a SQL expression that normalizes a website
+// column the same way normalizeDomain does in Go: trim whitespace (the same
+// set strings.TrimSpace strips, whitespaceTrimSetSQL), lowercase, strip an
+// https:// then an http:// prefix and a www. prefix, and drop any path
+// component. It must match at least every value normalizeDomain matches: a
+// row the SQL filter misses is never confirmed in Go, and the caller then
+// creates a duplicate org. The expression must not contain "?": bun binds
+// every "?" in a query fragment as a placeholder, so the regex uses {0,1}
+// instead.
+func normalizedWebsiteSQL(column string) string {
+	return fmt.Sprintf(`split_part(regexp_replace(lower(btrim(%s, %s)), '^(https://){0,1}(http://){0,1}(www\.){0,1}', ''), '/', 1)`, column, whitespaceTrimSetSQL)
+}
+
+// domainAliasTokenPattern returns a case-insensitive Postgres regex that
+// matches a domain_alias__c value containing a token that parseDomainAliases
+// normalizes to domain: separated by whitespace or commas, with optional
+// https://, http:// and www. prefixes and an optional path. It is bound as a
+// query argument because it contains "?".
+func domainAliasTokenPattern(domain string) string {
+	return `(^|[[:space:],])(https://)?(http://)?(www\.)?` + regexp.QuoteMeta(domain) + `(/[^[:space:],]*)?($|[[:space:],])`
+}
+
+// dbFindB2CAccountCandidatesByDomain returns live salesforce.account rows,
+// excluding excludeSFIDs, whose normalized website or primary domain
+// matches domain (which must already be normalized with normalizeDomain)
+// case-insensitively, or whose domain aliases contain domain as a whole
+// alias token (see domainAliasTokenPattern). Callers still confirm each
+// candidate in Go.
+func dbFindB2CAccountCandidatesByDomain(ctx context.Context, domain string, excludeSFIDs []string) ([]accountRow, error) {
+	if domain == "" {
+		return nil, nil
+	}
+	var rows []accountRow
+	qCtx, cancel := withQueryTimeout(ctx)
+	defer cancel()
+	q := b2cAccountSelect(&rows).
+		Where("a.isdeleted IS NOT TRUE").
+		WhereGroup(" AND ", func(q *bun.SelectQuery) *bun.SelectQuery {
+			return q.
+				Where(normalizedWebsiteSQL("a.website")+" = ?", domain).
+				WhereOr(normalizedWebsiteSQL("a.account_domain__c")+" = ?", domain).
+				WhereOr("(strpos(lower(a.domain_alias__c), ?) > 0 AND a.domain_alias__c ~* ?)", domain, domainAliasTokenPattern(domain))
+		})
+	if len(excludeSFIDs) > 0 {
+		q = q.Where("a.sfid NOT IN (?)", bun.List(excludeSFIDs))
+	}
+	err := q.
+		OrderExpr("("+normalizedWebsiteSQL("a.website")+" = ? OR "+normalizedWebsiteSQL("a.account_domain__c")+" = ?) DESC NULLS LAST", domain, domain).
+		OrderExpr("a.createddate ASC NULLS LAST").
+		OrderExpr("a.sfid ASC").
+		Limit(accountDomainCandidateLimit).
+		Scan(qCtx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query b2c account candidates by domain: %w", err)
+	}
+	return rows, nil
+}
+
+// v1OrgServiceTrimmedWebsiteSQL is the Organization Service's
+// trimmedWebsiteField expression applied to column: the website its create
+// compares against TrimWebsiteValue of the new org's website. Unlike
+// normalizedWebsiteSQL it deliberately trims no whitespace: the service
+// compares the stored value with no whitespace trimming at all, so a stored
+// website padded with whitespace never conflicts there, and trimming it here
+// would let the conflict re-search pick a row the service did not match.
+// normalizedWebsiteSQL, the domain search run before the create, is what
+// matches padded websites.
+func v1OrgServiceTrimmedWebsiteSQL(column string) string {
+	return fmt.Sprintf(`RTRIM(REPLACE(REPLACE(REPLACE(%s, 'https://', ''), 'http://', ''), 'www.', ''), '/')`, column)
+}
+
+// accountOrgCreateConflictLimit caps the create conflict account query.
+const accountOrgCreateConflictLimit = 100
+
+// dbFindAccountsForOrgCreateConflict returns the salesforce.account rows an
+// Organization Service org create conflicts with, using its uniqueness
+// checks, slightly widened: isdeleted false, any record type, and website
+// (the service's check) or account_domain__c (not checked by the service;
+// the primary domain the domain search also matches) equal (as
+// v1OrgServiceTrimmedWebsiteSQL) to trimmedWebsite, or name equal
+// case-insensitively to one of names (the service compares the Clearbit
+// legal name exactly). excludeSFIDs are left out. Website
+// matches come first, then oldest first; see orgCreateConflictQuery.
+func dbFindAccountsForOrgCreateConflict(ctx context.Context, trimmedWebsite string, names, excludeSFIDs []string) ([]accountRow, error) {
+	lowerNames := make([]string, 0, len(names))
+	for _, name := range names {
+		if name = strings.TrimSpace(name); name != "" {
+			lowerNames = append(lowerNames, strings.ToLower(name))
+		}
+	}
+	if trimmedWebsite == "" && len(lowerNames) == 0 {
+		return nil, nil
+	}
+	var rows []accountRow
+	qCtx, cancel := withQueryTimeout(ctx)
+	defer cancel()
+	err := orgCreateConflictQuery(b2cAccountSelect(&rows), trimmedWebsite, lowerNames, excludeSFIDs).Scan(qCtx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query b2c accounts for org create conflict: %w", err)
+	}
+	return rows, nil
+}
+
+// orgCreateConflictQuery adds dbFindAccountsForOrgCreateConflict's filter,
+// order and limit to q, a select over salesforce.account AS a. lowerNames
+// must already be trimmed and lowercased. Website matches are ordered first,
+// before the limit, so name-only matches cannot crowd out the website match
+// findV1OrgAfterCreateConflict ranks first; within each group rows are
+// oldest first, then by sfid.
+func orgCreateConflictQuery(q *bun.SelectQuery, trimmedWebsite string, lowerNames, excludeSFIDs []string) *bun.SelectQuery {
+	q = q.
+		Where("a.isdeleted = false").
+		WhereGroup(" AND ", func(q *bun.SelectQuery) *bun.SelectQuery {
+			if trimmedWebsite != "" {
+				q = q.
+					WhereOr(v1OrgServiceTrimmedWebsiteSQL("a.website")+" = ?", trimmedWebsite).
+					WhereOr(v1OrgServiceTrimmedWebsiteSQL("a.account_domain__c")+" = ?", trimmedWebsite)
+			}
+			if len(lowerNames) > 0 {
+				q = q.WhereOr("lower(a.name) IN (?)", bun.List(lowerNames))
+			}
+			return q
+		})
+	if len(excludeSFIDs) > 0 {
+		q = q.Where("a.sfid NOT IN (?)", bun.List(excludeSFIDs))
+	}
+	if trimmedWebsite != "" {
+		q = q.OrderExpr("("+v1OrgServiceTrimmedWebsiteSQL("a.website")+" = ? OR "+
+			v1OrgServiceTrimmedWebsiteSQL("a.account_domain__c")+" = ?) DESC NULLS LAST", trimmedWebsite, trimmedWebsite)
+	}
+	return q.
+		OrderExpr("a.createddate ASC NULLS LAST").
+		OrderExpr("a.sfid ASC").
+		Limit(accountOrgCreateConflictLimit)
 }
 
 // emailRowIsActive reports whether an alternate email row is usable: active
