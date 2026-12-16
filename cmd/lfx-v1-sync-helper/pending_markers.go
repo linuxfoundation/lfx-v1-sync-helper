@@ -148,6 +148,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -228,15 +229,44 @@ func pendingMarkerKey(dir markerDirection, op markerOp, res markerResource, iden
 // consumer takes the pre-fix behaviour (one redundant PATCH or a
 // bounded DELETE retry loop, per linuxfoundation/lfx-self-serve#2007).
 func writePendingMarker(ctx context.Context, dir markerDirection, op markerOp, res markerResource, identifier string) {
+	if err := putPendingMarker(ctx, dir, op, res, identifier); err != nil {
+		logger.With(errKey, err, "marker_key", pendingMarkerKey(dir, op, res, identifier)).
+			WarnContext(ctx, "failed to write pending operation marker; round-trip echo will not be suppressed")
+	}
+}
+
+// putPendingMarker is writePendingMarker for callers that must not write
+// without a marker: it returns the store error instead of logging it.
+func putPendingMarker(ctx context.Context, dir markerDirection, op markerOp, res markerResource, identifier string) error {
 	if identifier == "" {
-		return
+		return nil
 	}
 	key := pendingMarkerKey(dir, op, res, identifier)
 	value := strconv.FormatInt(time.Now().Unix(), 10)
-	if _, err := mappingStore.Put(ctx, key, []byte(value)); err != nil {
-		logger.With(errKey, err, "marker_key", key).
-			WarnContext(ctx, "failed to write pending operation marker; round-trip echo will not be suppressed")
+	_, err := mappingStore.Put(ctx, key, []byte(value))
+	return err
+}
+
+// pendingMarkerFresh reports, without consuming it, whether a
+// (dir, op, res, identifier) marker exists and is within
+// pendingMarkerFreshness. A missing, unparseable or stale marker is not
+// fresh. A store read error is returned.
+func pendingMarkerFresh(ctx context.Context, dir markerDirection, op markerOp, res markerResource, identifier string) (bool, error) {
+	if identifier == "" {
+		return false, nil
 	}
+	entry, err := mappingStore.Get(ctx, pendingMarkerKey(dir, op, res, identifier))
+	if errors.Is(err, ErrKeyNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	ts, err := strconv.ParseInt(strings.TrimSpace(string(entry.Value)), 10, 64)
+	if err != nil {
+		return false, nil
+	}
+	return time.Since(time.Unix(ts, 0)) <= pendingMarkerFreshness, nil
 }
 
 // deletePendingMarker explicitly removes a previously-written

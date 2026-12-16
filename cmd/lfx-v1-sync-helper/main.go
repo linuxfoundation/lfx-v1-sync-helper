@@ -89,6 +89,11 @@ func main() {
 	var doBackfillWorkspaces = flag.Bool("backfill-workspaces", false, "backfill legacy workspaces into v2 member-service, then exit")
 	var doBackfillCommitteeMemberMappings = flag.Bool("backfill-committee-member-mappings", false, "repair committee-member reverse mappings that store the record sfid instead of the contact SFID, then exit")
 	var doBackfillCommitteeMemberNames = flag.Bool("backfill-committee-member-names", false, "populate first_name/last_name on V2 committee members that have no name (members without an LFX account at sync time), then exit")
+	var doBackfillCommitteeMemberData = flag.Bool("backfill-committee-member-data", false, "copy the --fields values from v1 onto already-mapped v2 committee members (--committee-members, --committee-members-file and/or --committee scope the run), then exit")
+	var memberDataFieldsFlag = flag.String("fields", "", "comma-separated fields to copy from v1 (applicable with --backfill-committee-member-data; known: "+strings.Join(knownMemberDataFields(), ", ")+")")
+	var memberDataOverwrite = flag.Bool("overwrite", false, "also replace a v2 value that differs from v1; by default only an empty v2 value is filled (applicable with --backfill-committee-member-data)")
+	var committeeMembersFlag = flag.String("committee-members", "", "comma-separated committee_uid:member_uid pairs (applicable with --backfill-committee-member-data)")
+	var committeeMembersFile = flag.String("committee-members-file", "", "file of committee_uid:member_uid pairs or JSONL objects with committee_uid and member_uid, one per line; blank and # lines ignored (applicable with --backfill-committee-member-data)")
 	var doReconcileCommitteeMemberVoting = flag.Bool("reconcile-committee-member-voting", false, "reconcile V2 committee member voting status into v1 (v2 wins) and backfill missing record-sfid member mappings, then exit")
 	var doRepairCommitteeMemberDeletes = flag.Bool("repair-committee-member-deletes", false, "list live v1 committee members whose forward mapping is tombstoned (v2 delete lost, lfx-self-serve-ops#2153) and, on a live run, delete the --records listed in v1, then exit")
 	var repairRecords = flag.String("records", "", "comma-separated platform-community__c record SFIDs to delete in v1 (required on a live --repair-committee-member-deletes run)")
@@ -99,7 +104,7 @@ func main() {
 	var doBackfillCommittees = flag.Bool("backfill-committees", false, "re-emit v1 committees that have no v2 mapping so the running deployment creates them, then exit")
 	var doBackfillCommitteeMembers = flag.Bool("backfill-committee-members", false, "re-emit v1 committee members that have no v2 mapping on mapped committees so the running deployment creates them, then exit (lfx-self-serve-ops#2100)")
 	var relaxCommitteeSettings = flag.Bool("relax-committee-settings", false, "turn off enable_voting/business_email_required on a committee while its blocked members are re-emitted, then restore them (applicable with --backfill-committee-members)")
-	var committeeFilter = flag.String("committee", "", "comma-separated committee SFIDs (15 or 18 chars) or v2 UIDs to process exclusively (applicable with --backfill-committee-members)")
+	var committeeFilter = flag.String("committee", "", "comma-separated committee SFIDs (15 or 18 chars) or v2 UIDs to process exclusively (applicable with --backfill-committee-members; v2 UIDs only with --backfill-committee-member-data)")
 	var excludeProject = flag.String("exclude-project", "", "comma-separated project SFIDs (15 or 18 chars) whose committees are skipped, by the committee's own v1 project (applicable with --backfill-committee-members)")
 	var abandonHold = flag.String("abandon-hold", "", "comma-separated committee v2 UIDs whose unrestored settings hold is marked restored without writing v2, after an operator has fixed the committee's settings by hand; refuses while v2 is unreadable or differs from the recorded originals unless --force; does nothing else and takes no other member-backfill flag (applicable with --backfill-committee-members; --dry-run only reports)")
 	var settleTimeout = flag.Duration("settle-timeout", defaultMemberSettleTimeout, "how long to wait for each committee's re-emitted members to get a mapping (applicable with --backfill-committee-members)")
@@ -109,7 +114,7 @@ func main() {
 	var projectStaffReportPath = flag.String("project-staff-report", "", "new file (must not exist, created 0600) for the identity-redacted project staff report; required for a report-only run (applicable with --reconcile-project-staff-file)")
 	var applyProjectStaff = flag.Bool("apply-project-staff", false, "PATCH v1 for the roles approved in --project-staff-approved-plan (applicable with --reconcile-project-staff-file)")
 	var projectStaffApprovedPlan = flag.String("project-staff-approved-plan", "", "reviewed project staff report with per-role approvals; required with --apply-project-staff")
-	var emitRate = flag.Float64("emit-rate", 2.0, "maximum record re-emits (or v1 PATCHes) per second (applicable with --backfill-projects, --backfill-committees, --backfill-committee-members, --reconcile-committee-member-voting, --repair-committee-member-deletes, --tombstone-v1-objects, and --apply-project-staff)")
+	var emitRate = flag.Float64("emit-rate", 2.0, "maximum record re-emits (or v1 PATCHes) per second (applicable with --backfill-projects, --backfill-committees, --backfill-committee-members, --reconcile-committee-member-voting, --repair-committee-member-deletes, --tombstone-v1-objects, and --apply-project-staff; v2 member updates for --backfill-committee-member-data, where it defaults to 1 unless passed)")
 	var allowFormation = flag.Bool("allow-formation", false, "allow formation-staged projects in the same run as non-formation projects (applicable with --backfill-projects)")
 	var checkSlugs = flag.Bool("check-slugs", false, "skip candidates whose slug already resolves to a v2 project (applicable with --backfill-projects)")
 	var checkCommitteeNames = flag.Bool("check-committee-names", false, "skip candidates whose project UID + name already resolves to a v2 committee via lfx.committee-api.name_to_uid (applicable with --backfill-committees)")
@@ -147,9 +152,13 @@ func main() {
 	// that every unmapped v1 project is created in one run, so only treat
 	// --limit as project-scoped when the operator explicitly passed it.
 	limitExplicitlySet := false
+	emitRateExplicitlySet := false
 	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "limit" {
+		switch f.Name {
+		case "limit":
 			limitExplicitlySet = true
+		case "emit-rate":
+			emitRateExplicitlySet = true
 		}
 	})
 
@@ -184,7 +193,7 @@ func main() {
 		dryRun:           *dryRun,
 		emitRate:         *emitRate,
 	}
-	for _, b := range []bool{*doBackfillACSProject, *doBackfillACSOrg, *doBackfillWorkspaces, *syncUser != "", *syncUsersFile != "", *migrateMeetingEmailFile != "", *syncCommittee != "", syncMembersRequested, *doBackfillCommitteeMemberMappings, *doBackfillCommitteeMemberNames, *doReconcileCommitteeMemberVoting, *doRepairCommitteeMemberDeletes, *doBackfillV1MappingsToPG, *doBackfillProjects, *doBackfillFormationLeads, *doBackfillProjectClassifications, *doBackfillCommittees, *doBackfillCommitteeMembers, *doTombstoneV1Objects, staffOpts.requested()} {
+	for _, b := range []bool{*doBackfillACSProject, *doBackfillACSOrg, *doBackfillWorkspaces, *syncUser != "", *syncUsersFile != "", *migrateMeetingEmailFile != "", *syncCommittee != "", syncMembersRequested, *doBackfillCommitteeMemberMappings, *doBackfillCommitteeMemberNames, *doBackfillCommitteeMemberData, *doReconcileCommitteeMemberVoting, *doRepairCommitteeMemberDeletes, *doBackfillV1MappingsToPG, *doBackfillProjects, *doBackfillFormationLeads, *doBackfillProjectClassifications, *doBackfillCommittees, *doBackfillCommitteeMembers, *doTombstoneV1Objects, staffOpts.requested()} {
 		if b {
 			oneShotCount++
 		}
@@ -198,6 +207,38 @@ func main() {
 		os.Exit(2)
 	}
 
+	// --backfill-committee-member-data validates its fields and scope before
+	// any configuration or connection is loaded.
+	var memberDataOpts backfillMemberDataOpts
+	if *doBackfillCommitteeMemberData {
+		// Other commands' scoping and behaviour flags would be silently
+		// ignored (e.g. --exclude-project would not exclude anything).
+		if stray := setFlagsAmong(memberDataRejectedFlags); len(stray) > 0 {
+			fmt.Fprintf(os.Stderr, "error: %s not valid with --backfill-committee-member-data\n", strings.Join(stray, ", "))
+			os.Exit(2)
+		}
+		var err error
+		memberDataOpts, err = prepareBackfillMemberData(prepareMemberDataInput{
+			fields:            *memberDataFieldsFlag,
+			overwrite:         *memberDataOverwrite,
+			committeeMembers:  *committeeMembersFlag,
+			committeeMembersF: *committeeMembersFile,
+			committees:        *committeeFilter,
+			dryRun:            *dryRun,
+			limit:             *backfillLimit,
+			limitSet:          limitExplicitlySet,
+			emitRate:          *emitRate,
+			emitRateSet:       emitRateExplicitlySet,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(2)
+		}
+	} else if stray := setFlagsAmong([]string{"fields", "overwrite", "committee-members", "committee-members-file"}); len(stray) > 0 {
+		fmt.Fprintf(os.Stderr, "error: %s only valid with --backfill-committee-member-data\n", strings.Join(stray, ", "))
+		os.Exit(2)
+	}
+
 	// --sync-committee-members validates its input before any configuration
 	// or connection is loaded, so a malformed pair or UID touches nothing.
 	var memberTargets committeeMemberTargets
@@ -207,7 +248,7 @@ func main() {
 			os.Exit(2)
 		}
 		var err error
-		memberTargets, err = readCommitteeMemberTargets(*syncCommitteeMembersFlag, *syncCommitteeMembersFile)
+		memberTargets, err = readSyncCommitteeMemberTargets(*syncCommitteeMembersFlag, *syncCommitteeMembersFile)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(2)
@@ -270,8 +311,8 @@ func main() {
 	// Every other mode, including --backfill-acs-project, --backfill-acs-org,
 	// --backfill-committee-member-names and --reconcile-committee-member-voting,
 	// needs full config and the JWT, Goa and v1 API clients.
-	// --reconcile-committee-member-voting and --repair-committee-member-deletes
-	// never read the v1 platform database or call the Auth0 Management API, so
+	// --reconcile-committee-member-voting, --repair-committee-member-deletes
+	// and --backfill-committee-member-data never read the v1 platform database or call the Auth0 Management API, so
 	// they skip those two clients and the Job pod does not need their
 	// credentials.
 	// --backfill-committee-members reads v2 committee settings and v1
@@ -306,7 +347,7 @@ func main() {
 				os.Exit(2)
 			}
 		}
-		if !*doReconcileCommitteeMemberVoting && !*doRepairCommitteeMemberDeletes && !*doBackfillFormationLeads && !*doBackfillProjectClassifications {
+		if !*doReconcileCommitteeMemberVoting && !*doRepairCommitteeMemberDeletes && !*doBackfillFormationLeads && !*doBackfillProjectClassifications && !*doBackfillCommitteeMemberData {
 			if err := initV1DB(context.Background(), cfg); err != nil {
 				logger.With(errKey, err).Error("error initializing v1 platform database connection")
 				os.Exit(1)
@@ -320,14 +361,14 @@ func main() {
 			logger.With(errKey, err).Error("error initializing Goa clients")
 			os.Exit(1)
 		}
-		if !*doBackfillFormationLeads && !*doBackfillProjectClassifications && !*doBackfillCommitteeMembers {
+		if !*doBackfillFormationLeads && !*doBackfillProjectClassifications && !*doBackfillCommitteeMembers && !*doBackfillCommitteeMemberData {
 			if err := initV1Client(cfg); err != nil {
 				logger.With(errKey, err).Error("error initializing v1 client")
 				os.Exit(1)
 			}
 		}
 		// --sync-committee-members never reaches the Auth0 user handlers.
-		if !*doReconcileCommitteeMemberVoting && !*doRepairCommitteeMemberDeletes && staffInput == nil && !*doBackfillFormationLeads && !*doBackfillProjectClassifications && !*doBackfillCommitteeMembers && len(memberTargets.Targets) == 0 {
+		if !*doReconcileCommitteeMemberVoting && !*doRepairCommitteeMemberDeletes && staffInput == nil && !*doBackfillFormationLeads && !*doBackfillProjectClassifications && !*doBackfillCommitteeMembers && len(memberTargets.Targets) == 0 && !*doBackfillCommitteeMemberData {
 			if err := initAuth0MgmtClient(cfg); err != nil {
 				logger.With(errKey, err).Error("error initializing Auth0 Management API client")
 				os.Exit(1)
@@ -789,6 +830,28 @@ func main() {
 			"dry_run", res.dryRun,
 			"errored", res.errored,
 		).Info("committee-member name backfill completed successfully")
+		exitOneShot(0)
+	}
+
+	// Handle --backfill-committee-member-data: copy selected v1 field values
+	// onto already-mapped v2 committee members, then exit.
+	if *doBackfillCommitteeMemberData {
+		logger.With(
+			"dry_run", memberDataOpts.dryRun, "overwrite", memberDataOpts.overwrite,
+			"limit", memberDataOpts.limit, "emit_rate", memberDataOpts.emitRate,
+			"targets", len(memberDataOpts.targets), "committees", len(memberDataOpts.committees),
+		).Info("starting committee-member data backfill")
+		res, err := backfillCommitteeMemberData(ctx, memberDataOpts)
+		if err != nil {
+			logger.With(errKey, err).Error("error during committee-member data backfill")
+			exitOneShot(1)
+		}
+		summary := logger.With(res.logFields()...)
+		if res.failures() > 0 || res.interrupted {
+			summary.Error("committee-member data backfill finished with failures")
+			exitOneShot(1)
+		}
+		summary.Info("committee-member data backfill completed successfully")
 		exitOneShot(0)
 	}
 

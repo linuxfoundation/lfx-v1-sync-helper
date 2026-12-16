@@ -36,7 +36,7 @@ const (
 
 var syncMembersMemberPath = "/project-service/v2/projects/" + syncMembersProjectSFID + "/committees/" + syncMembersCommitteeSFID + "/members"
 
-func TestParseCommitteeMemberTargets(t *testing.T) {
+func TestParseSyncCommitteeMemberTargets(t *testing.T) {
 	pair := syncMembersCommitteeUID + ":" + syncMembersMemberUID
 	other := syncMembersCommitteeUID + ":" + syncMembersOtherMember
 	tests := []struct {
@@ -81,9 +81,9 @@ func TestParseCommitteeMemberTargets(t *testing.T) {
 			var got committeeMemberTargets
 			var err error
 			if file != nil {
-				got, err = parseCommitteeMemberTargets(tt.flag, file)
+				got, err = parseSyncCommitteeMemberTargets(tt.flag, file)
 			} else {
-				got, err = parseCommitteeMemberTargets(tt.flag, nil)
+				got, err = parseSyncCommitteeMemberTargets(tt.flag, nil)
 			}
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
@@ -101,16 +101,16 @@ func TestParseCommitteeMemberTargets(t *testing.T) {
 	}
 }
 
-func TestReadCommitteeMemberTargetsFile(t *testing.T) {
+func TestReadSyncCommitteeMemberTargetsFile(t *testing.T) {
 	path := t.TempDir() + "/targets.jsonl"
 	if err := os.WriteFile(path, []byte(syncMembersCommitteeUID+":"+syncMembersMemberUID+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got, err := readCommitteeMemberTargets("", path)
+	got, err := readSyncCommitteeMemberTargets("", path)
 	if err != nil || len(got.Targets) != 1 {
 		t.Fatalf("got %+v, %v", got, err)
 	}
-	if _, err := readCommitteeMemberTargets("", path+".missing"); err == nil {
+	if _, err := readSyncCommitteeMemberTargets("", path+".missing"); err == nil {
 		t.Fatal("missing file accepted")
 	}
 }

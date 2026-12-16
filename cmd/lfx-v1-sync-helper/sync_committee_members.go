@@ -5,16 +5,11 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"maps"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,143 +28,28 @@ import (
 // org fallback (withConflictOnlyOrgFallback); any other org error fails the
 // member so it can be re-run.
 
-// maxSyncCommitteeMembersFileSize bounds the input file read into memory.
-const maxSyncCommitteeMembersFileSize = 4 << 20
-
-// committeeMemberTarget is one member to sync, identified by its v2 UIDs.
-type committeeMemberTarget struct {
-	CommitteeUID string `json:"committee_uid"`
-	MemberUID    string `json:"member_uid"`
+// parseSyncCommitteeMemberTargets parses the --sync-committee-members flag
+// value and, when file is non-nil, the --sync-committee-members-file contents
+// (see parseCommitteeMemberTargets). Unlike the other callers, this command
+// has no other scope, so an empty result is an error.
+func parseSyncCommitteeMemberTargets(flagValue string, file io.Reader) (committeeMemberTargets, error) {
+	return requireSyncCommitteeMemberTargets(parseCommitteeMemberTargets("sync-committee-members", flagValue, "sync-committee-members-file", file))
 }
 
-// committeeMemberTargets is the parsed, de-duplicated input.
-type committeeMemberTargets struct {
-	Targets    []committeeMemberTarget
-	Duplicates int
+// readSyncCommitteeMemberTargets is parseSyncCommitteeMemberTargets reading
+// the file at path when it is set.
+func readSyncCommitteeMemberTargets(flagValue, path string) (committeeMemberTargets, error) {
+	return requireSyncCommitteeMemberTargets(readCommitteeMemberTargets("sync-committee-members", flagValue, "sync-committee-members-file", path))
 }
 
-// parseCommitteeMemberTargets reads the --sync-committee-members flag value
-// (comma-separated committee_uid:member_uid pairs) and the
-// --sync-committee-members-file contents (one pair or one JSON object with
-// committee_uid and member_uid per line; blank and # lines ignored), and
-// returns the de-duplicated targets in input order. Any malformed entry or
-// non-canonical UID rejects the whole input.
-func parseCommitteeMemberTargets(flagValue string, file io.Reader) (committeeMemberTargets, error) {
-	var out committeeMemberTargets
-	seen := map[committeeMemberTarget]bool{}
-	add := func(target committeeMemberTarget, where string) error {
-		if target.CommitteeUID == "" || target.MemberUID == "" {
-			return fmt.Errorf("%s: committee_uid and member_uid must both be set", where)
-		}
-		if !isLowerUUID(target.CommitteeUID) || !isLowerUUID(target.MemberUID) {
-			return fmt.Errorf("%s: committee_uid and member_uid must be canonical lowercase UUIDs", where)
-		}
-		if seen[target] {
-			out.Duplicates++
-			return nil
-		}
-		seen[target] = true
-		out.Targets = append(out.Targets, target)
-		return nil
+func requireSyncCommitteeMemberTargets(targets committeeMemberTargets, err error) (committeeMemberTargets, error) {
+	if err != nil {
+		return committeeMemberTargets{}, err
 	}
-
-	for i, pair := range strings.Split(flagValue, ",") {
-		pair = strings.TrimSpace(pair)
-		if pair == "" {
-			continue
-		}
-		target, err := parseCommitteeMemberPair(pair)
-		if err != nil {
-			return committeeMemberTargets{}, fmt.Errorf("--sync-committee-members entry %d: %w", i+1, err)
-		}
-		if err := add(target, fmt.Sprintf("--sync-committee-members entry %d", i+1)); err != nil {
-			return committeeMemberTargets{}, err
-		}
-	}
-
-	if file != nil {
-		data, err := io.ReadAll(io.LimitReader(file, maxSyncCommitteeMembersFileSize+1))
-		if err != nil {
-			return committeeMemberTargets{}, fmt.Errorf("reading --sync-committee-members-file: %w", err)
-		}
-		if len(data) > maxSyncCommitteeMembersFileSize {
-			return committeeMemberTargets{}, fmt.Errorf("--sync-committee-members-file exceeds %d bytes", maxSyncCommitteeMembersFileSize)
-		}
-		// A file saved by a Windows editor can start with a UTF-8 BOM.
-		data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
-		scanner := bufio.NewScanner(bytes.NewReader(data))
-		scanner.Buffer(make([]byte, 0, 64*1024), maxSyncCommitteeMembersFileSize)
-		for line := 1; scanner.Scan(); line++ {
-			text := strings.TrimSpace(scanner.Text())
-			if text == "" || strings.HasPrefix(text, "#") {
-				continue
-			}
-			where := fmt.Sprintf("--sync-committee-members-file line %d", line)
-			var target committeeMemberTarget
-			if strings.HasPrefix(text, "{") {
-				target, err = parseCommitteeMemberJSONLine(text)
-			} else {
-				target, err = parseCommitteeMemberPair(text)
-			}
-			if err != nil {
-				return committeeMemberTargets{}, fmt.Errorf("%s: %w", where, err)
-			}
-			if err := add(target, where); err != nil {
-				return committeeMemberTargets{}, err
-			}
-		}
-		if err := scanner.Err(); err != nil {
-			return committeeMemberTargets{}, fmt.Errorf("reading --sync-committee-members-file: %w", err)
-		}
-	}
-
-	if len(out.Targets) == 0 {
+	if len(targets.Targets) == 0 {
 		return committeeMemberTargets{}, errors.New("no committee members to sync")
 	}
-	return out, nil
-}
-
-// isLowerUUID reports a canonical UUID in lowercase, the form v2 UIDs and
-// their mapping keys use.
-func isLowerUUID(s string) bool { return isUUID(s) && s == strings.ToLower(s) }
-
-// parseCommitteeMemberPair parses "committee_uid:member_uid".
-func parseCommitteeMemberPair(pair string) (committeeMemberTarget, error) {
-	committeeUID, memberUID, ok := strings.Cut(pair, ":")
-	if !ok || strings.Contains(memberUID, ":") {
-		return committeeMemberTarget{}, errors.New("want committee_uid:member_uid")
-	}
-	return committeeMemberTarget{CommitteeUID: strings.TrimSpace(committeeUID), MemberUID: strings.TrimSpace(memberUID)}, nil
-}
-
-// parseCommitteeMemberJSONLine parses a JSONL line. Other keys (such as the
-// action, name or email a research file carries) are ignored and never
-// logged; the operator filters the file before the run.
-func parseCommitteeMemberJSONLine(text string) (committeeMemberTarget, error) {
-	var raw map[string]any
-	if err := json.Unmarshal([]byte(text), &raw); err != nil {
-		return committeeMemberTarget{}, errors.New("invalid JSON object")
-	}
-	committeeUID, ok1 := raw["committee_uid"].(string)
-	memberUID, ok2 := raw["member_uid"].(string)
-	if !ok1 || !ok2 {
-		return committeeMemberTarget{}, errors.New("JSON line needs string committee_uid and member_uid")
-	}
-	return committeeMemberTarget{CommitteeUID: committeeUID, MemberUID: memberUID}, nil
-}
-
-// readCommitteeMemberTargets parses the flag value and, when path is set, the
-// file at path.
-func readCommitteeMemberTargets(flagValue, path string) (committeeMemberTargets, error) {
-	if path == "" {
-		return parseCommitteeMemberTargets(flagValue, nil)
-	}
-	f, err := os.Open(path) //nolint:gosec // operator-supplied input file for a one-shot job
-	if err != nil {
-		return committeeMemberTargets{}, fmt.Errorf("opening --sync-committee-members-file: %w", err)
-	}
-	defer f.Close() //nolint:errcheck
-	return parseCommitteeMemberTargets(flagValue, f)
+	return targets, nil
 }
 
 // Per-member outcomes.

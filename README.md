@@ -258,6 +258,27 @@ Locally (with NATS port-forwarded):
 lfx-v1-sync-helper --backfill-committee-member-mappings [--dry-run]
 ```
 
+**Mapped committee member data backfill (`--backfill-committee-member-data`):**
+
+Copies selected v1 field values (`--fields`, currently only `voting_start_date`) onto committee members that are already mapped in v2. A v1→v2 mapper fix only reaches a member when its v1 row changes, so members whose rows were last edited before #256 still have no v2 voting start date. By default only an empty v2 value is filled. `--overwrite` also replaces a v2 value that differs from v1, so use it only after reviewing those members. A v1 value that is empty never clears v2. Each write sends the member's current v2 record with only the selected fields changed, conditional on its ETag, made by the helper's own service client (not the v1 row's last editor). committee-service audits every write: expect one audit event, a new ETag and `updated_at`, and a member-updated event per updated member. See `AGENTS.md` for the guards and log fields.
+
+```sh
+lfx-v1-sync-helper --backfill-committee-member-data --fields voting_start_date \
+  --committee-members-file targets.jsonl [--overwrite] [--limit N] [--emit-rate 1] [--dry-run]
+lfx-v1-sync-helper --backfill-committee-member-data --fields voting_start_date --committee <v2 committee uid> --dry-run
+```
+
+Rollout runbook for `voting_start_date` (each step is the operator's call; the input is the research `targets.jsonl`, which has no emails; never load `members.jsonl` or any file with emails into a ConfigMap):
+
+1. **Dry run** of every `category == "target"` row. Check that `would_update` is close to the target count and review each `skipped_*` reason.
+2. **Pilot: 1 member.** Run live with a single pair. Check the member in v2 (voting start date set; enrichment may re-resolve the username or fill an empty first or last name; no other field changed; the avatar is still present, since a failed profile lookup during enrichment leaves it empty), the committee-service audit event (actor is the helper client), and that the helper logged no v1 PATCH for the member.
+3. **One small committee** (5 members or fewer), using `--committee <uid>` or its pairs.
+4. **Batches.** Do the non-UEPF committees first, then the UEPF committees one at a time, smallest first. Between batches, watch the helper's "failed to sync" logs, committee-service 4xx/5xx, and audit outbox dispatch lag.
+5. **The 18 `hold_conflicting_fields` members last,** one at a time, after confirming echo suppression on the earlier batches. Leave out the `skip_no_v2_voting_status` (4) and `already_filled` (1) rows; the one future-dated (2027) value needs confirmation first.
+6. **Recheck** with `compare_committee_members` (`run --recheck latest`, then `diff`). The `voting-start-not-backfilled` known gap should be gone for the updated members.
+
+If the pending marker does not suppress an echo, the v2→v1 path PATCHes v1 with v2's values for every field that differs, which is why members with other v1/v2 differences go last. A member that fails (`failed_*`, for example an `etag_conflict` from a concurrent edit) can be re-run: the command is idempotent, and members that already have the value are reported as `noop`.
+
 **Committee-member v2 → v1 re-sync (`--sync-committee-members`):**
 
 One-shot repair that re-runs the v2 → v1 sync for listed committee members whose indexer event was lost (lfx-self-serve-ops#386). An unmapped member is created in v1 through the live create path; a mapped member is updated through the live update path, skipping a PATCH that would change nothing. An organization whose create conflicts with an account the search cannot find syncs the member without one, logs a WARN and is counted as `without_org`; any other organization error fails the member so it can be re-run. Members are processed one at a time, and SIGTERM stops the run after the member in flight; the run exits 1 if any member failed or it was interrupted. Safe to re-run: synced members are skipped or reported as no-ops. A live run pushes the current v2 state and can revert a v1 edit that has not synced yet, so run `--dry-run` first and review it; it writes nothing, makes no v1 call and reports the planned action per member. See `AGENTS.md` for the guards, skip reasons and summary fields.
