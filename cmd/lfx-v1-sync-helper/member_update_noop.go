@@ -48,42 +48,51 @@ const v1MemberWriteFreshness = v1StaffWriteFreshness
 // v1NoVotingStatus the payload carries may equal a v1 "" or "None". An
 // explicit v2 "Observer" must still be written over a v1 "" or "None".
 func v1CommitteeMemberPatchIsNoop(ctx context.Context, log *slog.Logger, memberUID, committeeSFID, memberSFID, recordSFID string, payload projectServiceCommitteeMemberUpdate, votingUnset bool) bool {
+	noop, _ := v1CommitteeMemberPatchCheck(ctx, log, memberUID, committeeSFID, memberSFID, recordSFID, payload, votingUnset)
+	return noop
+}
+
+// v1CommitteeMemberPatchCheck is v1CommitteeMemberPatchIsNoop that also
+// returns the names (never the values) of the fields that differ from the v1
+// record. diffs is empty when noop is true or when the record could not be
+// compared.
+func v1CommitteeMemberPatchCheck(ctx context.Context, log *slog.Logger, memberUID, committeeSFID, memberSFID, recordSFID string, payload projectServiceCommitteeMemberUpdate, votingUnset bool) (noop bool, diffs []string) {
 	if recentV1CommitteeMemberWrite(ctx, log, memberUID) {
-		return false
+		return false, nil
 	}
 	if recordSFID == "" {
 		recordSFID = lookupCommitteeMemberRecordSFID(ctx, log, memberUID)
 	}
 	if recordSFID == "" {
 		log.DebugContext(ctx, "no v1 record SFID for committee member, sending PATCH without no-op check")
-		return false
+		return false, nil
 	}
 	log = log.With("record_sfid", recordSFID)
 
 	if v1KV == nil {
 		log.DebugContext(ctx, "v1-objects KV unavailable, sending PATCH without no-op check")
-		return false
+		return false, nil
 	}
 	record, found, err := getV1ObjectData(ctx, v1CommitteeMemberObjectKeyPrefix+recordSFID)
 	if err != nil {
 		log.With(errKey, err).WarnContext(ctx, "failed to read v1 committee member record, sending PATCH without no-op check")
-		return false
+		return false, nil
 	}
 	if !found {
 		log.DebugContext(ctx, "v1 committee member record not found, sending PATCH without no-op check")
-		return false
+		return false, nil
 	}
 	if !v1MemberRecordMatches(record, committeeSFID, memberSFID) {
 		log.WarnContext(ctx, "v1 committee member record does not match the mapped committee/member, sending PATCH without no-op check")
-		return false
+		return false, nil
 	}
 
-	diffs := committeeMemberPatchDiffs(payload, record, votingUnset)
+	diffs = committeeMemberPatchDiffs(payload, record, votingUnset)
 	if len(diffs) > 0 {
 		log.With("differing_fields", diffs).DebugContext(ctx, "v1 committee member differs from the PATCH payload")
-		return false
+		return false, diffs
 	}
-	return true
+	return true, nil
 }
 
 // v1CommitteeMemberWriteKey is the v1-mappings key recording when this
