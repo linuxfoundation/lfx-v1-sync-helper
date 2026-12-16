@@ -428,7 +428,27 @@ type accountRow struct {
 	CreatedDate  sql.NullTime   `bun:"createddate"`
 	IsDeleted    sql.NullBool   `bun:"isdeleted"`
 	RecordTypeID sql.NullString `bun:"recordtypeid"`
+	// SFIDB2B is salesforce.account.sfid_b2b, the salesforce_b2b."Account"
+	// Id the B2B sync trigger writes onto the row it creates or updates
+	// (where it equals sfid). Organization Service creates (POST /v1/orgs,
+	// "lf..." ids) never set it. See accountIsB2BBacked.
+	SFIDB2B sql.NullString `bun:"sfid_b2b"`
 }
+
+// accountIsB2BBacked reports whether row is backed by a Salesforce B2B
+// account (sfid_b2b set). The Organization Service exposes the same column as
+// SalesforceB2BAccountID. Sparse Prospect duplicates created through the
+// Organization Service ("lf..." ids) have none. accountB2BBackedSQL is the
+// SQL twin.
+func accountIsB2BBacked(row *accountRow) bool {
+	return row != nil && row.SFIDB2B.Valid && strings.TrimSpace(row.SFIDB2B.String) != ""
+}
+
+// accountB2BBackedSQL is accountIsB2BBacked as a boolean SQL expression over
+// salesforce.account AS a. btrim trims only spaces, which is enough: the
+// column holds Salesforce ids, and a whitespace-padded value is still
+// B2B-backed in Go unless it is blank.
+const accountB2BBackedSQL = `(a.sfid_b2b IS NOT NULL AND btrim(a.sfid_b2b) <> '')`
 
 // b2cAccountSelect returns a select over salesforce.account rows, including
 // soft-deleted rows (callers filter on isdeleted as needed).
@@ -442,7 +462,8 @@ func b2cAccountSelect(rows any) *bun.SelectQuery {
 		ColumnExpr(`a.domain_alias__c AS domain_alias`).
 		ColumnExpr(`a.createddate AS createddate`).
 		ColumnExpr(`a.isdeleted AS isdeleted`).
-		ColumnExpr(`a.recordtypeid AS recordtypeid`)
+		ColumnExpr(`a.recordtypeid AS recordtypeid`).
+		ColumnExpr(`a.sfid_b2b AS sfid_b2b`)
 }
 
 // dbLookupB2CAccountBySFID fetches a salesforce.account row by sfid,
@@ -467,9 +488,9 @@ func dbLookupB2CAccountBySFID(ctx context.Context, sfid string) (*accountRow, er
 	return row, nil
 }
 
-// accountDomainCandidateLimit caps domain candidate queries. Website and
-// primary-domain matches are ordered first so the cap can only drop
-// alias-only candidates.
+// accountDomainCandidateLimit caps domain candidate queries. B2B-backed
+// accounts, then website and primary-domain matches, are ordered first (see
+// domainCandidateQuery), so the cap can only drop lower-ranked candidates.
 const accountDomainCandidateLimit = 100
 
 // whitespaceTrimSet is every rune strings.TrimSpace strips (unicode.IsSpace,
@@ -560,7 +581,20 @@ func dbFindB2CAccountCandidatesByDomain(ctx context.Context, domain string, excl
 	var rows []accountRow
 	qCtx, cancel := withQueryTimeout(ctx)
 	defer cancel()
-	q := b2cAccountSelect(&rows).
+	err := domainCandidateQuery(b2cAccountSelect(&rows), domain, excludeSFIDs).Scan(qCtx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query b2c account candidates by domain: %w", err)
+	}
+	return rows, nil
+}
+
+// domainCandidateQuery adds dbFindB2CAccountCandidatesByDomain's filter,
+// order and limit to q, a select over salesforce.account AS a. The order
+// follows compareAccountsForDomainMatch's leading keys, B2B-backed accounts
+// first and then website or primary-domain matches, so the limit can only
+// drop rows that rank below every row it keeps.
+func domainCandidateQuery(q *bun.SelectQuery, domain string, excludeSFIDs []string) *bun.SelectQuery {
+	q = q.
 		Where("a.isdeleted IS NOT TRUE").
 		WhereGroup(" AND ", func(q *bun.SelectQuery) *bun.SelectQuery {
 			return q.
@@ -571,16 +605,12 @@ func dbFindB2CAccountCandidatesByDomain(ctx context.Context, domain string, excl
 	if len(excludeSFIDs) > 0 {
 		q = q.Where("a.sfid NOT IN (?)", bun.List(excludeSFIDs))
 	}
-	err := q.
+	return q.
+		OrderExpr(accountB2BBackedSQL+" DESC").
 		OrderExpr("("+normalizedWebsiteSQL("a.website")+" = ? OR "+normalizedWebsiteSQL("a.account_domain__c")+" = ?) DESC NULLS LAST", domain, domain).
 		OrderExpr("a.createddate ASC NULLS LAST").
 		OrderExpr("a.sfid ASC").
-		Limit(accountDomainCandidateLimit).
-		Scan(qCtx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query b2c account candidates by domain: %w", err)
-	}
-	return rows, nil
+		Limit(accountDomainCandidateLimit)
 }
 
 // v1OrgServiceTrimmedWebsiteSQL is the Organization Service's
@@ -607,7 +637,8 @@ const accountOrgCreateConflictLimit = 100
 // v1OrgServiceTrimmedWebsiteSQL) to trimmedWebsite, or name equal
 // case-insensitively to one of names (the service compares the Clearbit
 // legal name exactly). excludeSFIDs are left out. Website
-// matches come first, then oldest first; see orgCreateConflictQuery.
+// matches come first, then B2B-backed accounts, then oldest first; see
+// orgCreateConflictQuery.
 func dbFindAccountsForOrgCreateConflict(ctx context.Context, trimmedWebsite string, names, excludeSFIDs []string) ([]accountRow, error) {
 	lowerNames := make([]string, 0, len(names))
 	for _, name := range names {
@@ -632,8 +663,10 @@ func dbFindAccountsForOrgCreateConflict(ctx context.Context, trimmedWebsite stri
 // order and limit to q, a select over salesforce.account AS a. lowerNames
 // must already be trimmed and lowercased. Website matches are ordered first,
 // before the limit, so name-only matches cannot crowd out the website match
-// findV1OrgAfterCreateConflict ranks first; within each group rows are
-// oldest first, then by sfid.
+// findV1OrgAfterCreateConflict ranks first; within each group B2B-backed
+// accounts come first, then the oldest, then by sfid. Only the order differs
+// from the Organization Service's uniqueness checks: the filter must keep
+// matching exactly the rows those checks consider.
 func orgCreateConflictQuery(q *bun.SelectQuery, trimmedWebsite string, lowerNames, excludeSFIDs []string) *bun.SelectQuery {
 	q = q.
 		Where("a.isdeleted = false").
@@ -656,6 +689,7 @@ func orgCreateConflictQuery(q *bun.SelectQuery, trimmedWebsite string, lowerName
 			v1OrgServiceTrimmedWebsiteSQL("a.account_domain__c")+" = ?) DESC NULLS LAST", trimmedWebsite, trimmedWebsite)
 	}
 	return q.
+		OrderExpr(accountB2BBackedSQL + " DESC").
 		OrderExpr("a.createddate ASC NULLS LAST").
 		OrderExpr("a.sfid ASC").
 		Limit(accountOrgCreateConflictLimit)

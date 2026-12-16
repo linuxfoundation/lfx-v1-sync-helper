@@ -1470,6 +1470,37 @@ func withOrgResolutionMemo(ctx context.Context) context.Context {
 	return context.WithValue(ctx, orgResolutionMemoKey{}, &orgResolutionMemo{ids: map[orgResolutionKey]string{}})
 }
 
+// preferB2BBackedAccount returns account's sfid, unless account is not
+// B2B-backed (typically a sparse Organization Service "lf..." Prospect
+// duplicate) and a B2B-backed account matches the v2 website's domain, or
+// with no v2 website, account's own domain (findB2BBackedAccountByDomain):
+// that account's sfid is returned instead. A database error in the search
+// wraps errV1OrgSearchFailed.
+func preferB2BBackedAccount(ctx context.Context, account *liveV1Account, orgName, orgWebsite string) (string, error) {
+	if account.B2BBacked {
+		return account.SFID, nil
+	}
+	domain := normalizeDomain(orgWebsite)
+	if domain == "" {
+		domain = account.Domain
+	}
+	if domain == "" {
+		return account.SFID, nil
+	}
+	b2bSFID, err := findB2BBackedAccountByDomainFn(ctx, domain)
+	if err != nil {
+		return "", fmt.Errorf("%w: failed to search B2B-backed v1 account for domain %s: %w", errV1OrgSearchFailed, domain, err)
+	}
+	log := logger.With("organization_id", account.SFID, "organization_name", orgName, "organization_website", orgWebsite, "domain", domain)
+	if b2bSFID == "" {
+		log.DebugContext(ctx, "v1 account has no B2B account and none matches its domain; keeping it")
+		return account.SFID, nil
+	}
+	log.With("replacement_account_sfid", b2bSFID).
+		InfoContext(ctx, "v1 account has no B2B account; using the B2B-backed account with the same domain")
+	return b2bSFID, nil
+}
+
 func resolveOrgID(ctx context.Context, orgID, orgName, orgWebsite string) (string, error) {
 	orgID = strings.TrimSpace(orgID)
 	if orgID != "" && !sfid.IsValid(orgID) {
@@ -1478,12 +1509,12 @@ func resolveOrgID(ctx context.Context, orgID, orgName, orgWebsite string) (strin
 		orgID = ""
 	}
 	if orgID != "" {
-		accountSFID, err := lookupLiveV1B2CAccountSFIDFn(ctx, orgID)
+		account, err := lookupLiveV1B2CAccountSFIDFn(ctx, orgID)
 		if err != nil {
 			return "", fmt.Errorf("%w: failed to look up v1 account %s: %w", errV1OrgSearchFailed, orgID, err)
 		}
-		if accountSFID != "" {
-			return accountSFID, nil
+		if account != nil {
+			return preferB2BBackedAccount(ctx, account, orgName, orgWebsite)
 		}
 		logger.With("organization_id", orgID, "organization_name", orgName, "organization_website", orgWebsite).
 			InfoContext(ctx, "organization id is not a live v1 account, resolving from name/website")

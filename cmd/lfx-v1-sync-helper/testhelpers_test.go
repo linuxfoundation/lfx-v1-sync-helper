@@ -75,7 +75,9 @@ func setupSyncTest(t *testing.T, status int, response string) *syncTestHarness {
 	origFetchMember, origMemberData := fetchMemberForCreate, readMemberCreateData
 	origMemberCleanup := readMemberCleanupState
 	origLookupAccount := lookupLiveV1B2CAccountSFIDFn
-	lookupLiveV1B2CAccountSFIDFn = func(_ context.Context, accountSFID string) (string, error) { return accountSFID, nil }
+	lookupLiveV1B2CAccountSFIDFn = func(_ context.Context, accountSFID string) (*liveV1Account, error) {
+		return &liveV1Account{SFID: accountSFID, B2BBacked: true}, nil
+	}
 	readCommitteeCreateState = func(_ context.Context, _, name string) (committeeCreateState, error) {
 		return committeeCreateState{Now: time.Now(), Primary: true, NormalizedName: strings.ToLower(name)}, nil
 	}

@@ -548,7 +548,9 @@ func v1OrgServiceTrimmedWebsite(value string) string {
 // compares exactly); not soft-deleted,
 // of any record type, excluding the individual placeholder accounts. A
 // website match ranks above a name-only match, then
-// compareAccountsForDomainMatch against the v2 website's domain; several
+// compareAccountsForDomainMatch (B2B-backed accounts first) against the v2
+// website's domain, so a B2B-backed account matching only by name never
+// beats a website match; several
 // matches are logged at WARN. Returns "" when none match.
 func findV1OrgAfterCreateConflict(ctx context.Context, name, website, clearbitName string) (string, error) {
 	trimmedWebsite := trimV1OrgServiceWebsite(website)
@@ -585,7 +587,7 @@ func findV1OrgAfterCreateConflict(ctx context.Context, name, website, clearbitNa
 	log = log.With("account_sfid", matches[0].ID, "website_match", websiteMatch(&matches[0]))
 	if len(matches) > 1 {
 		log.With("candidate_ids", accountRowIDs(matches)).
-			WarnContext(ctx, "v1 org create conflicted; several accounts match the website or name, selecting by website match, match rank, alias count, and age")
+			WarnContext(ctx, "v1 org create conflicted; several accounts match the website or name, selecting by website match, B2B account, match rank, alias count, and age")
 	} else {
 		log.InfoContext(ctx, "v1 org create conflicted; found the existing account")
 	}
@@ -622,6 +624,12 @@ func lookupV1Org(ctx context.Context, sfid string) (*V1Organization, error) {
 	if err != nil {
 		return nil, err
 	}
+	return v1OrgFromAccountRow(ctx, sfid, row)
+}
+
+// v1OrgFromAccountRow applies lookupV1Org's rules to row, the
+// salesforce.account row read for sfid (nil when there is none).
+func v1OrgFromAccountRow(ctx context.Context, sfid string, row *accountRow) (*V1Organization, error) {
 	if row == nil || !row.IsDeleted.Valid || row.IsDeleted.Bool ||
 		!slices.Contains(v1OrgServiceRecordTypeIDs, row.RecordTypeID.String) {
 		return nil, fmt.Errorf("%w: %s not found", errV1OrgUnresolved, sfid)
@@ -637,6 +645,63 @@ func lookupV1Org(ctx context.Context, sfid string) (*V1Organization, error) {
 		Name:   row.Name.String,
 		Domain: row.Domain.String,
 	}, nil
+}
+
+// lookupV1MemberOrg resolves a v1 committee member's account__c to the
+// organization the v2 member carries. A B2B-backed account (or a missing,
+// soft-deleted or unnamed one) resolves exactly as lookupV1Org.
+//
+// A sparse account (no sfid_b2b, typically an Organization Service "lf..."
+// Prospect duplicate) never resolves to a v2 b2b_org, and committee-service
+// clears its id, so it would leave a member of a committee that requires an
+// organization with none. Such an account is replaced by the B2B-backed
+// account matching its domain (account_domain__c, else website; see
+// findB2BBackedAccountByDomain), and with none, resolves to its own id, name
+// and that domain (normalized, like V1Organization.Domain a bare domain)
+// whatever its record type, so the name and website still satisfy the
+// committee's requirement. Database
+// errors, including those of the domain search, are returned unwrapped so
+// callers retry them.
+func lookupV1MemberOrg(ctx context.Context, sfid string) (*V1Organization, error) {
+	if sfid == "" {
+		return nil, fmt.Errorf("organization SFID cannot be empty")
+	}
+	row, err := lookupB2CAccountBySFIDFn(ctx, sfid)
+	if err != nil {
+		return nil, err
+	}
+	if row == nil || !row.IsDeleted.Valid || row.IsDeleted.Bool || accountIsB2BBacked(row) {
+		return v1OrgFromAccountRow(ctx, sfid, row)
+	}
+
+	domain := domainForAccountRow(row)
+	log := logger.With("account_sfid", sfid, "domain", domain)
+	if domain != "" {
+		b2bSFID, err := findB2BBackedAccountByDomainFn(ctx, domain)
+		if err != nil {
+			return nil, fmt.Errorf("failed to search v1 B2B account for domain %s: %w", domain, err)
+		}
+		if b2bSFID != "" {
+			org, err := lookupV1Org(ctx, b2bSFID)
+			switch {
+			case err == nil:
+				log.With("replacement_account_sfid", b2bSFID).
+					InfoContext(ctx, "v1 account has no B2B account; using the B2B-backed account with the same domain")
+				return org, nil
+			case !errors.Is(err, errV1OrgUnresolved):
+				return nil, err
+			}
+			log.With(errKey, err, "replacement_account_sfid", b2bSFID).
+				InfoContext(ctx, "B2B-backed account with the same domain is unresolved; keeping the v1 account")
+		}
+	}
+
+	if row.Name.String == "" {
+		log.WarnContext(ctx, "v1 organization has empty name")
+		return nil, fmt.Errorf("%w: %s has invalid data (empty name)", errV1OrgUnresolved, sfid)
+	}
+	log.InfoContext(ctx, "v1 account has no B2B account and none matches its domain; using its name and domain")
+	return &V1Organization{ID: row.ID, Name: row.Name.String, Domain: domain}, nil
 }
 
 // v1IndividualPlaceholderAccountSFIDs are v1 placeholder accounts used for
@@ -676,22 +741,42 @@ func normalizeAccountSFID(accountSFID string) string {
 // Tests may replace it to stub database lookups.
 var lookupLiveV1B2CAccountSFIDFn = lookupLiveV1B2CAccountSFID
 
-// lookupLiveV1B2CAccountSFID returns the 18-char sfid of the live,
-// non-placeholder salesforce.account row for accountSFID, or "" when there
-// is none. Errors are returned only for database failures.
-func lookupLiveV1B2CAccountSFID(ctx context.Context, accountSFID string) (string, error) {
+// liveV1Account is a live, non-placeholder salesforce.account row found by
+// lookupLiveV1B2CAccountSFID.
+type liveV1Account struct {
+	// SFID is the row's 18-char sfid.
+	SFID string
+	// B2BBacked reports accountIsB2BBacked for the row.
+	B2BBacked bool
+	// Domain is domainForAccountRow of the row.
+	Domain string
+}
+
+// lookupLiveV1B2CAccountSFID returns the live, non-placeholder
+// salesforce.account row for accountSFID, or nil when there is none. Errors
+// are returned only for database failures.
+func lookupLiveV1B2CAccountSFID(ctx context.Context, accountSFID string) (*liveV1Account, error) {
 	id := normalizeAccountSFID(accountSFID)
 	if id == "" || isIndividualPlaceholderAccount(id) {
-		return "", nil
+		return nil, nil
 	}
 	row, err := lookupB2CAccountBySFIDFn(ctx, id)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if row == nil || row.IsDeleted.Bool {
-		return "", nil
+		return nil, nil
 	}
-	return row.ID, nil
+	return &liveV1Account{SFID: row.ID, B2BBacked: accountIsB2BBacked(row), Domain: domainForAccountRow(row)}, nil
+}
+
+// domainForAccountRow returns the normalized domain of row: its primary
+// domain (account_domain__c), or its website when that is empty.
+func domainForAccountRow(row *accountRow) string {
+	if domain := normalizeDomain(row.Domain.String); domain != "" {
+		return domain
+	}
+	return normalizeDomain(row.Website.String)
 }
 
 // domainAliasSeparator splits salesforce.account domain_alias__c values,
@@ -737,12 +822,45 @@ var searchV1B2CAccountByDomainFn = searchV1B2CAccountByDomain
 // several accounts match, see compareAccountsForDomainMatch for which one
 // wins. Returns "" when none match.
 func searchV1B2CAccountByDomain(ctx context.Context, domain string) (string, error) {
-	if domain == "" {
-		return "", nil
-	}
-	candidates, err := dbFindB2CAccountCandidatesByDomain(ctx, domain, v1IndividualPlaceholderAccountSFIDs)
-	if err != nil {
+	row, err := findV1B2CAccountByDomain(ctx, domain)
+	if err != nil || row == nil {
 		return "", err
+	}
+	return row.ID, nil
+}
+
+// findB2BBackedAccountByDomainFn is findB2BBackedAccountByDomain. Tests may
+// replace it to stub database lookups.
+var findB2BBackedAccountByDomainFn = findB2BBackedAccountByDomain
+
+// findB2BBackedAccountByDomain returns the sfid of the B2B-backed
+// (accountIsB2BBacked) salesforce.account that searchV1B2CAccountByDomain
+// would select for domain, or "" when no B2B-backed account matches.
+// compareAccountsForDomainMatch ranks B2B-backed accounts first, so the
+// top-ranked match is B2B-backed whenever any match is.
+func findB2BBackedAccountByDomain(ctx context.Context, domain string) (string, error) {
+	row, err := findV1B2CAccountByDomain(ctx, domain)
+	if err != nil || row == nil || !accountIsB2BBacked(row) {
+		return "", err
+	}
+	return row.ID, nil
+}
+
+// findB2CAccountCandidatesByDomainFn is the domain candidate query behind
+// findV1B2CAccountByDomain. Tests may replace it to stub the database.
+var findB2CAccountCandidatesByDomainFn = dbFindB2CAccountCandidatesByDomain
+
+// findV1B2CAccountByDomain returns the live, non-placeholder
+// salesforce.account row whose website, primary domain, or domain aliases
+// match domain (already normalized with normalizeDomain) that
+// compareAccountsForDomainMatch ranks first, or nil when none match.
+func findV1B2CAccountByDomain(ctx context.Context, domain string) (*accountRow, error) {
+	if domain == "" {
+		return nil, nil
+	}
+	candidates, err := findB2CAccountCandidatesByDomainFn(ctx, domain, v1IndividualPlaceholderAccountSFIDs)
+	if err != nil {
+		return nil, err
 	}
 	if len(candidates) == accountDomainCandidateLimit {
 		logger.With("domain", domain, "limit", accountDomainCandidateLimit).
@@ -755,7 +873,7 @@ func searchV1B2CAccountByDomain(ctx context.Context, domain string) (string, err
 		}
 	}
 	if len(matches) == 0 {
-		return "", nil
+		return nil, nil
 	}
 	slices.SortStableFunc(matches, func(a, b accountRow) int {
 		return compareAccountsForDomainMatch(a, b, domain)
@@ -765,9 +883,10 @@ func searchV1B2CAccountByDomain(ctx context.Context, domain string) (string, err
 			"domain", domain,
 			"candidate_ids", accountRowIDs(matches),
 			"selected_account_sfid", matches[0].ID,
-		).WarnContext(ctx, "multiple v1 accounts match domain, selecting by match rank, alias count, and age")
+			"selected_b2b_backed", accountIsB2BBacked(&matches[0]),
+		).WarnContext(ctx, "multiple v1 accounts match domain, selecting by B2B account, match rank, alias count, and age")
 	}
-	return matches[0].ID, nil
+	return &matches[0], nil
 }
 
 // accountRowIDs returns the IDs of rows, in order.
@@ -780,11 +899,20 @@ func accountRowIDs(rows []accountRow) []string {
 }
 
 // compareAccountsForDomainMatch orders accounts matching domain so that
-// website or primary domain matches come before alias-only matches (alias
-// lists roll up subsidiary domains onto parent accounts), then by descending
-// domain alias count, then ascending createddate (missing dates last), then
-// ascending sfid.
+// B2B-backed accounts (accountIsB2BBacked) come first: the Organization
+// Service creates sparse Prospect duplicates ("lf..." ids, no B2B account)
+// that often share the website of a company's real account, and are often
+// older. Then website or primary domain matches come before alias-only
+// matches (alias lists roll up subsidiary domains onto parent accounts), then
+// by descending domain alias count, then ascending createddate (missing dates
+// last), then ascending sfid.
 func compareAccountsForDomainMatch(a, b accountRow, domain string) int {
+	if aB2B, bB2B := accountIsB2BBacked(&a), accountIsB2BBacked(&b); aB2B != bB2B {
+		if aB2B {
+			return -1
+		}
+		return 1
+	}
 	aPrimary, bPrimary := accountMatchesPrimaryDomain(&a, domain), accountMatchesPrimaryDomain(&b, domain)
 	if aPrimary != bPrimary {
 		if aPrimary {

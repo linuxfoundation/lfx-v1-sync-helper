@@ -307,6 +307,29 @@ func TestWhitespaceTrimSetMatchesTrimSpace(t *testing.T) {
 	}
 }
 
+// TestDomainCandidateQueryOrdersB2BFirst pins the domain candidate query:
+// B2B-backed accounts are ordered first, then website or primary-domain
+// matches, before the limit, matching the leading keys of
+// compareAccountsForDomainMatch, and the filter is unchanged.
+func TestDomainCandidateQueryOrdersB2BFirst(t *testing.T) {
+	db := testBunDB(t)
+	base := db.NewSelect().ColumnExpr("a.sfid").TableExpr("salesforce.account AS a")
+	got := domainCandidateQuery(base, "example.com", []string{"001000000000001AAA"}).String()
+	website := strings.ReplaceAll(normalizedWebsiteSQL("a.website"), "?", "")
+	primary := strings.ReplaceAll(normalizedWebsiteSQL("a.account_domain__c"), "?", "")
+	pattern := domainAliasTokenPattern("example.com")
+	want := `SELECT a.sfid FROM salesforce.account AS a WHERE (a.isdeleted IS NOT TRUE) AND ((` +
+		website + ` = 'example.com') OR (` + primary + ` = 'example.com') OR ` +
+		`((strpos(lower(a.domain_alias__c), 'example.com') > 0 AND a.domain_alias__c ~* '` + pattern + `'))) ` +
+		`AND (a.sfid NOT IN ('001000000000001AAA')) ` +
+		`ORDER BY (a.sfid_b2b IS NOT NULL AND btrim(a.sfid_b2b) <> '') DESC, ` +
+		`(` + website + ` = 'example.com' OR ` + primary + ` = 'example.com') DESC NULLS LAST, ` +
+		`a.createddate ASC NULLS LAST, a.sfid ASC LIMIT 100`
+	if got != want {
+		t.Errorf("query =\n%s\nwant\n%s", got, want)
+	}
+}
+
 // testBunDB returns a bun handle that formats queries without connecting.
 func testBunDB(t *testing.T) *bun.DB {
 	t.Helper()
