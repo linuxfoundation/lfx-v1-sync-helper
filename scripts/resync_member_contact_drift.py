@@ -12,15 +12,20 @@ dropped by shouldSkipSync as an echo.
 Inputs:
   --drift     member_drift.csv from detect_member_contact_drift.py; only
               contact_drift_merge rows are used.
-  --siblings  record_sfid,conflicting_siblings from the runbook query. A row
-              with conflicting_siblings > 0 is skipped: v1 copies the PATCHed
-              row's account__c and title to every row in the project with the
-              same email (UpdateCommitteeMemberMetadata), so a sibling with a
-              different org or title would be overwritten.
+  --siblings  record_sfid,conflicting_siblings,account_sfid,title_sha256 from
+              the runbook query. A row with conflicting_siblings > 0 is
+              skipped: v1 copies the PATCHed row's account__c and title to
+              every row in the project with the same email
+              (UpdateCommitteeMemberMetadata), so a sibling with a different
+              org or title would be overwritten. account_sfid and title_sha256
+              are the row's own values when the count was taken.
 
 For each row the member is re-read live by its current contact. It is skipped
 unless exactly one row for that contact is on the committee and its ID is the
-record SFID (a PATCH matches on contact). The PATCH is
+record SFID (a PATCH matches on contact), and unless its live org and title
+still match the sibling export (otherwise the count no longer applies). The
+sibling rows themselves cannot be re-read here, so keep v1 member edits frozen
+from the sibling export until the run ends. The PATCH is
   PATCH project-service/v2/projects/{project}/committees/{committee}/members/{contact}
 with the four role/voting dates copied back unchanged (the server nulls any it
 does not receive). With no dates, the first non-empty Title, OrganizationID,
@@ -33,6 +38,7 @@ Results go to --output as CSV; progress logs (IDs only) go to stderr.
 
 import argparse
 import csv
+import hashlib
 import json
 import random
 import re
@@ -43,6 +49,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+from detect_member_contact_drift import normalize_sfid
 
 BASE = "https://api-gw.platform.linuxfoundation.org"
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -211,6 +219,24 @@ def read_member(client, item):
     return None, mine[0], ""
 
 
+def title_sha256(value) -> str:
+    """Hex sha256 of a trimmed title, "" for none (the runbook export's form)."""
+    title = value.strip() if isinstance(value, str) else ""
+    return hashlib.sha256(title.encode("utf-8")).hexdigest() if title else ""
+
+
+def source_changed(member, item):
+    """Detail when the live org or title differs from the sibling export, else ""."""
+    org = member.get("OrganizationID")
+    live_org = normalize_sfid(org) if isinstance(org, str) else ""
+    changed = []
+    if live_org != item["export_account_sfid"]:
+        changed.append("organization")
+    if title_sha256(member.get("Title")) != item["export_title_sha256"]:
+        changed.append("title")
+    return ",".join(changed)
+
+
 def build_body(member):
     """Same-value PATCH body, or raises ValueError when none can be built."""
     body = {}
@@ -234,6 +260,9 @@ def resync_one(client, item, apply):
     st, member, detail = read_member(client, item)
     if st:
         return st, detail
+    changed = source_changed(member, item)
+    if changed:
+        return "skipped_source_changed", f"{changed} changed since sibling export"
     try:
         body = build_body(member)
     except ValueError as e:
@@ -276,9 +305,12 @@ def load_work(drift_path: Path, siblings_path: Path, records=None):
             "v1_contact_sfid",
         ),
     )
-    conflicts = {
-        row["record_sfid"]: parse_count(row["conflicting_siblings"])
-        for row in read_csv(siblings_path, ("record_sfid", "conflicting_siblings"))
+    siblings = {
+        row["record_sfid"]: row
+        for row in read_csv(
+            siblings_path,
+            ("record_sfid", "conflicting_siblings", "account_sfid", "title_sha256"),
+        )
     }
     work, seen = [], set()
     for row in rows:
@@ -289,6 +321,7 @@ def load_work(drift_path: Path, siblings_path: Path, records=None):
         if row["record_sfid"] in seen:
             continue
         seen.add(row["record_sfid"])
+        sibling = siblings.get(row["record_sfid"], {})
         work.append(
             {
                 "member_uid": row["member_uid"],
@@ -296,7 +329,11 @@ def load_work(drift_path: Path, siblings_path: Path, records=None):
                 "project_sfid": row["project_sfid"],
                 "committee_sfid": row["committee_sfid"],
                 "contact_sfid": row["v1_contact_sfid"],
-                "conflicting_siblings": conflicts.get(row["record_sfid"]),
+                "conflicting_siblings": parse_count(
+                    sibling.get("conflicting_siblings")
+                ),
+                "export_account_sfid": normalize_sfid(sibling.get("account_sfid", "")),
+                "export_title_sha256": sibling.get("title_sha256", "").lower(),
             }
         )
     return work

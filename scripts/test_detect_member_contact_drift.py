@@ -130,6 +130,28 @@ class DetectMemberContactDriftTests(unittest.TestCase):
         self.assertEqual(rows[uid(1)]["record_source"], "committee_contact")
         self.assertEqual(rows[uid(1)]["committee_uid"], committee_uid)
 
+    def test_record_owned_by_another_member_is_not_actionable(self):
+        committee_uid = uid(999)
+        v1_rows = dict([v1(rec(1), NEW), v1(rec(2), NEW)])
+        merges = {OLD: (NEW, "2024-01-01")}
+        mappings = {
+            # Stale companion: rec(1) is owned by uid(2)'s forward mapping.
+            REVERSE + uid(1): f"{PROJECT}:{COMMITTEE}:{OLD}",
+            COMPANION + uid(1): rec(1),
+            REVERSE + uid(2): f"{PROJECT}:{COMMITTEE}:{OLD}",
+            FORWARD + rec(1): f"{committee_uid}:{uid(2)}",
+            # Legacy bare member UID owning its own record is not a conflict.
+            REVERSE + uid(3): f"{PROJECT}:{COMMITTEE}:{OLD}",
+            COMPANION + uid(3): rec(2),
+            FORWARD + rec(2): uid(3),
+        }
+        rows = {r["member_uid"]: r for r in compare(v1_rows, merges, mappings)}
+        self.assertEqual(rows[uid(1)]["status"], "record_owner_conflict")
+        self.assertEqual(rows[uid(1)]["record_sfid"], rec(1))
+        self.assertEqual(rows[uid(1)]["merge_target_sfid"], NEW)
+        self.assertEqual(rows[uid(2)]["status"], "contact_drift_merge")
+        self.assertEqual(rows[uid(3)]["status"], "contact_drift_merge")
+
     def test_username_check(self):
         v1_rows = dict([v1(rec(1), NEW), v1(rec(2), NEW), v1(rec(3), NEW)])
         mappings = {}

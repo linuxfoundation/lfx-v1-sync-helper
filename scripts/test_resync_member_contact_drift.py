@@ -14,10 +14,13 @@ from resync_member_contact_drift import (
     load_work,
     result_exit_code,
     run,
+    title_sha256,
 )
 
 RECORD = "11111111-1111-4111-8111-111111111111"
 CONTACT = "0035000000XyZabAAF"
+ACCOUNT = "001500000AcmeCoAQI"
+CHAIR = title_sha256("Chair")
 
 
 def item(**overrides):
@@ -28,6 +31,8 @@ def item(**overrides):
         "committee_sfid": "33333333-3333-4333-8333-333333333333",
         "contact_sfid": CONTACT,
         "conflicting_siblings": 0,
+        "export_account_sfid": "",
+        "export_title_sha256": "",
     }
     base.update(overrides)
     return base
@@ -75,7 +80,9 @@ class ResyncTests(unittest.TestCase):
             "Title": "Chair",
         }
         t = FakeTransport([member])
-        results = list(run(client(t, True), [item()], apply=True))
+        results = list(
+            run(client(t, True), [item(export_title_sha256=CHAIR)], apply=True)
+        )
         self.assertEqual(results[0]["status"], "patched")
         method, url, body = t.calls[-1]
         self.assertEqual(method, "PATCH")
@@ -107,8 +114,8 @@ class ResyncTests(unittest.TestCase):
         work = [
             item(conflicting_siblings=2),
             item(conflicting_siblings=None),
-            item(),
-            item(),
+            item(export_title_sha256=CHAIR),
+            item(export_title_sha256=CHAIR),
         ]
         statuses = [r["status"] for r in run(client(t, True), work, True, limit=1)]
         self.assertEqual(
@@ -125,9 +132,8 @@ class ResyncTests(unittest.TestCase):
         t = FakeTransport(
             [{"ID": RECORD, "MemberID": CONTACT, "Title": "Chair"}], patch_status=503
         )
-        statuses = [
-            r["status"] for r in run(client(t, True), [item(), item()], True, 1)
-        ]
+        work = [item(export_title_sha256=CHAIR), item(export_title_sha256=CHAIR)]
+        statuses = [r["status"] for r in run(client(t, True), work, True, 1)]
         self.assertEqual(statuses, ["failed_http_503", "skipped_limit"])
         self.assertEqual([c[0] for c in t.calls].count("PATCH"), 1)
 
@@ -137,6 +143,43 @@ class ResyncTests(unittest.TestCase):
             r["status"] for r in run(client(t, True), [item(), item()], True, 1)
         ]
         self.assertEqual(statuses, ["skipped_member_gone", "skipped_member_gone"])
+
+    def test_source_changed_since_sibling_export(self):
+        member = {
+            "ID": RECORD,
+            "MemberID": CONTACT,
+            "OrganizationID": ACCOUNT,
+            "Title": " Chair ",
+        }
+        exported = {"export_account_sfid": ACCOUNT, "export_title_sha256": CHAIR}
+        cases = [
+            (exported, "would_patch"),
+            ({**exported, "export_title_sha256": title_sha256("Engineer")}, "title"),
+            ({**exported, "export_account_sfid": ""}, "organization"),
+            (
+                {
+                    "export_account_sfid": "001500000OtherAAQQ",
+                    "export_title_sha256": "",
+                },
+                "organization,title",
+            ),
+        ]
+        for overrides, expected in cases:
+            t = FakeTransport([member])
+            result = next(run(client(t, False), [item(**overrides)], apply=False))
+            if expected == "would_patch":
+                self.assertEqual(result["status"], "would_patch")
+                continue
+            self.assertEqual(result["status"], "skipped_source_changed")
+            self.assertEqual(
+                result["detail"], f"{expected} changed since sibling export"
+            )
+
+    def test_skipped_source_change_does_not_count_toward_limit(self):
+        t = FakeTransport([{"ID": RECORD, "MemberID": CONTACT, "Title": "Chair"}])
+        work = [item(), item(export_title_sha256=CHAIR)]
+        statuses = [r["status"] for r in run(client(t, True), work, True, 1)]
+        self.assertEqual(statuses, ["skipped_source_changed", "patched"])
 
     def test_load_work_blank_sibling_count_is_unchecked(self):
         other = "44444444-4444-4444-8444-444444444444"
@@ -154,13 +197,32 @@ class ResyncTests(unittest.TestCase):
             )
             drift.write_text(header + rows, encoding="utf-8")
             siblings.write_text(
-                f"record_sfid,conflicting_siblings\n{RECORD},\n{other},0\n{bad},x\n",
+                "record_sfid,conflicting_siblings,account_sfid,title_sha256\n"
+                f"{RECORD},,,\n{other},0,001500000AcmeCo,{CHAIR.upper()}\n"
+                f"{bad},x,,\n",
                 encoding="utf-8",
             )
             work = {w["record_sfid"]: w for w in load_work(drift, siblings)}
         self.assertIsNone(work[RECORD]["conflicting_siblings"])
         self.assertEqual(work[other]["conflicting_siblings"], 0)
         self.assertIsNone(work[bad]["conflicting_siblings"])
+        self.assertEqual(work[other]["export_account_sfid"], ACCOUNT)
+        self.assertEqual(work[other]["export_title_sha256"], CHAIR)
+
+    def test_load_work_requires_source_columns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drift = Path(tmp, "drift.csv")
+            siblings = Path(tmp, "siblings.csv")
+            drift.write_text(
+                "status,member_uid,project_sfid,committee_sfid,"
+                "record_sfid,v1_contact_sfid\n",
+                encoding="utf-8",
+            )
+            siblings.write_text(
+                f"record_sfid,conflicting_siblings\n{RECORD},0\n", encoding="utf-8"
+            )
+            with self.assertRaises(ValueError):
+                load_work(drift, siblings)
 
     def test_result_exit_code(self):
         self.assertEqual(result_exit_code({"patched": 2, "skipped_limit": 1}), 0)

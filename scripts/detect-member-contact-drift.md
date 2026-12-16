@@ -108,13 +108,16 @@ reverse mapping:
 | `origin_still_referenced` | The record can't be resolved, and the mapping names a merged-away contact. | Find the row by committee and new contact. |
 | `record_deleted_v1` / `record_missing_v1` | The linked v1 row is deleted or absent. | Out of scope here (see #2100). |
 | `record_unresolved` | There is no companion, unique forward mapping, or unique committee+contact row. | Investigate. |
+| `record_owner_conflict` | The resolved record's `committee_member.sfid.*` forward mapping names another member (for example a stale companion). A PATCH of that row would re-sync the other member. | Repair the mappings by hand. |
 | `committee_mismatch`, `bad_reverse_mapping`, `legacy_reverse` | Mapping anomalies; `legacy_reverse` rows can't be checked by contact. | Investigate. |
 | `ok` | The mapping and the row agree. | None. |
 
 The `record_source` column says how the script found the record: `companion`,
 `forward`, `legacy_reverse`, or `committee_contact`. A forward mapping keyed by
 the mapped contact SFID (older members) does not name a row, so it is ignored
-and the committee+contact fallback is used instead.
+and the committee+contact fallback is used instead. Whatever the source, a record
+whose forward mapping belongs to another member is reported as
+`record_owner_conflict`, never as drift.
 
 `affected_users.csv` lists every merge's final surviving contact, plus the
 current contact of every drifted member. Resolve those SFIDs to usernames into a
@@ -131,11 +134,16 @@ client's, or `shouldSkipSync` drops the event as an echo.
 
 Any v1 member PATCH copies the row's `account__c` and `title` to every row in
 the project with the same email (`UpdateCommitteeMemberMetadata`). First list
-the rows where that would overwrite a sibling with a different value. Put the
-`contact_drift_merge` record SFIDs into the array literal:
+the rows where that would overwrite a sibling with a different value. The
+export also records the row's own org and a hash of its title, which the script
+compares with the live row before each PATCH. Put the `contact_drift_merge`
+record SFIDs into the array literal:
 
 ```sql
-COPY (SELECT c.sfid AS record_sfid, count(o.sfid) AS conflicting_siblings
+COPY (SELECT c.sfid AS record_sfid, count(o.sfid) AS conflicting_siblings,
+              coalesce(c.account__c, '') AS account_sfid,
+              CASE WHEN btrim(coalesce(c.title, '')) = '' THEN ''
+                   ELSE encode(sha256(convert_to(btrim(c.title), 'UTF8')), 'hex') END AS title_sha256
        FROM platform.community__c c
        LEFT JOIN platform.community__c o
          ON o.project_name__c = c.project_name__c AND o.contactemail__c = c.contactemail__c
@@ -143,7 +151,7 @@ COPY (SELECT c.sfid AS record_sfid, count(o.sfid) AS conflicting_siblings
         AND ((coalesce(c.account__c, '') <> '' AND o.account__c IS DISTINCT FROM c.account__c)
           OR (coalesce(c.title, '') <> '' AND o.title IS DISTINCT FROM c.title))
        WHERE c.sfid = ANY('{<record>,<record>}'::text[])
-       GROUP BY c.sfid) TO STDOUT WITH (FORMAT csv, HEADER)
+       GROUP BY c.sfid, c.account__c, c.title) TO STDOUT WITH (FORMAT csv, HEADER)
 \g siblings.csv
 ```
 
@@ -157,6 +165,14 @@ python3 scripts/resync_member_contact_drift.py --drift member_drift.csv \
 python3 scripts/resync_member_contact_drift.py ... --records <sfid,sfid> --apply
 python3 scripts/resync_member_contact_drift.py ... --apply --output resync.csv
 ```
+
+The sibling count is only valid while nothing edits these members. Freeze v1
+committee member edits in the affected projects from the sibling export until
+the `--apply` run ends, and re-export `siblings.csv` right before each `--apply`
+run. The script re-reads the PATCHed row itself and skips it as
+`skipped_source_changed` when its org or title no longer matches the export,
+but it cannot re-read the sibling rows, and nothing makes the check atomic with
+the PATCH. Re-export and re-run for skipped rows.
 
 Rows with sibling conflicts are skipped. Fix them by hand after deciding which
 org or title is correct. Re-run the exports and the detection script afterwards

@@ -200,6 +200,7 @@ def parse_reverse(value: str):
 
 def compare(v1_rows, merges, mappings, contacts=None, v2_members=None):
     forward_by_member: dict[str, list[str]] = defaultdict(list)
+    owner_by_record: dict[str, str] = {}
     committee_by_member: dict[str, str] = {}
     for key, value in mappings.items():
         if not key.startswith(FORWARD_PREFIX):
@@ -207,6 +208,7 @@ def compare(v1_rows, merges, mappings, contacts=None, v2_members=None):
         record = normalize_sfid(key[len(FORWARD_PREFIX) :])
         committee_uid, _, member_uid = value.rpartition(":")
         forward_by_member[member_uid].append(record)
+        owner_by_record[record] = member_uid
         if committee_uid:
             committee_by_member[member_uid] = committee_uid
 
@@ -255,6 +257,13 @@ def compare(v1_rows, merges, mappings, contacts=None, v2_members=None):
         target, merged_at = (
             final_target(mapped_contact, merges) if mapped_contact else ("", "")
         )
+        if record and owner_by_record.get(record, member_uid) != member_uid:
+            # The record's forward mapping names another member (e.g. a stale
+            # companion), so a PATCH of that row would re-sync the other member.
+            out["status"] = "record_owner_conflict"
+            out["merge_target_sfid"], out["merged_at"] = target, merged_at
+            yield out
+            continue
         row = v1_rows.get(record) if record else None
 
         if row is None:
