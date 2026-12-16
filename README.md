@@ -271,7 +271,7 @@ lfx-v1-sync-helper --backfill-committee-member-data --fields voting_start_date -
 Rollout runbook for `voting_start_date` (each step is the operator's call; the input is the research `targets.jsonl`, which has no emails; never load `members.jsonl` or any file with emails into a ConfigMap):
 
 1. **Dry run** of every `category == "target"` row. Check that `would_update` is close to the target count and review each `skipped_*` reason.
-2. **Pilot: 1 member.** Run live with a single pair. Check the member in v2 (voting start date set, nothing else changed), the committee-service audit event (actor is the helper client), and that the helper logged no v1 PATCH for the member.
+2. **Pilot: 1 member.** Run live with a single pair. Check the member in v2 (voting start date set; enrichment may re-resolve the username or fill an empty first or last name; no other field changed; the avatar is still present, since a failed profile lookup during enrichment leaves it empty), the committee-service audit event (actor is the helper client), and that the helper logged no v1 PATCH for the member.
 3. **One small committee** (5 members or fewer), using `--committee <uid>` or its pairs.
 4. **Batches.** Do the non-UEPF committees first, then the UEPF committees one at a time, smallest first. Between batches, watch the helper's "failed to sync" logs, committee-service 4xx/5xx, and audit outbox dispatch lag.
 5. **The 18 `hold_conflicting_fields` members last,** one at a time, after confirming echo suppression on the earlier batches. Leave out the `skip_no_v2_voting_status` (4) and `already_filled` (1) rows; the one future-dated (2027) value needs confirmation first.
