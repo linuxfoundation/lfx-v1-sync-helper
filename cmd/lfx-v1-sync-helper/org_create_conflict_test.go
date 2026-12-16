@@ -199,7 +199,7 @@ func TestOrgCreateConflictQueryOrdersWebsiteMatchesFirst(t *testing.T) {
 	trimmed := func(column string) string {
 		return `RTRIM(REPLACE(REPLACE(REPLACE(` + column + `, 'https://', ''), 'http://', ''), 'www.', ''), '/')`
 	}
-	const b2b = `(a.sfid_b2b IS NOT NULL AND btrim(a.sfid_b2b) <> '')`
+	b2b := `(a.sfid_b2b IS NOT NULL AND btrim(a.sfid_b2b, ` + whitespaceTrimSetSQL + `) <> '')`
 	got := orgCreateConflictQuery(base(), "example.com", []string{"example org"}, []string{"001000000000001AAA"}).String()
 	want := `SELECT a.sfid FROM salesforce.account AS a WHERE (a.isdeleted = false) AND ((` +
 		trimmed("a.website") + ` = 'example.com') OR (` + trimmed("a.account_domain__c") + ` = 'example.com') OR (lower(a.name) IN ('example org'))) ` +

@@ -445,10 +445,10 @@ func accountIsB2BBacked(row *accountRow) bool {
 }
 
 // accountB2BBackedSQL is accountIsB2BBacked as a boolean SQL expression over
-// salesforce.account AS a. btrim trims only spaces, which is enough: the
-// column holds Salesforce ids, and a whitespace-padded value is still
-// B2B-backed in Go unless it is blank.
-const accountB2BBackedSQL = `(a.sfid_b2b IS NOT NULL AND btrim(a.sfid_b2b) <> '')`
+// salesforce.account AS a. It trims the same whitespace set as
+// strings.TrimSpace (whitespaceTrimSetSQL), so SQL and Go agree on a blank
+// value.
+var accountB2BBackedSQL = `(a.sfid_b2b IS NOT NULL AND btrim(a.sfid_b2b, ` + whitespaceTrimSetSQL + `) <> '')`
 
 // b2cAccountSelect returns a select over salesforce.account rows, including
 // soft-deleted rows (callers filter on isdeleted as needed).

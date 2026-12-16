@@ -1472,33 +1472,38 @@ func withOrgResolutionMemo(ctx context.Context) context.Context {
 
 // preferB2BBackedAccount returns account's sfid, unless account is not
 // B2B-backed (typically a sparse Organization Service "lf..." Prospect
-// duplicate) and a B2B-backed account matches the v2 website's domain, or
-// with no v2 website, account's own domain (findB2BBackedAccountByDomain):
-// that account's sfid is returned instead. A database error in the search
-// wraps errV1OrgSearchFailed.
+// duplicate) and a B2B-backed account's website or primary domain matches
+// account's own domain, or with none, the v2 website's domain
+// (findB2BBackedAccountsByDomain): the first such account's sfid is returned
+// instead. The account's own domain comes first so that a v2 website naming
+// another company (a parent or a subsidiary) cannot move the member there
+// while the named account has a B2B-backed twin. A database error in the
+// search wraps errV1OrgSearchFailed.
 func preferB2BBackedAccount(ctx context.Context, account *liveV1Account, orgName, orgWebsite string) (string, error) {
 	if account.B2BBacked {
 		return account.SFID, nil
 	}
-	domain := normalizeDomain(orgWebsite)
-	if domain == "" {
-		domain = account.Domain
+	log := logger.With("organization_id", account.SFID, "organization_name", orgName, "organization_website", orgWebsite)
+	domains := []string{account.Domain}
+	if v2Domain := normalizeDomain(orgWebsite); v2Domain != account.Domain {
+		domains = append(domains, v2Domain)
 	}
-	if domain == "" {
-		return account.SFID, nil
+	for _, domain := range domains {
+		if domain == "" {
+			continue
+		}
+		b2bSFIDs, err := findB2BBackedAccountsByDomainFn(ctx, domain)
+		if err != nil {
+			return "", fmt.Errorf("%w: failed to search B2B-backed v1 account for domain %s: %w", errV1OrgSearchFailed, domain, err)
+		}
+		if len(b2bSFIDs) > 0 {
+			log.With("domain", domain, "replacement_account_sfid", b2bSFIDs[0]).
+				InfoContext(ctx, "v1 account has no B2B account; using the B2B-backed account with the same domain")
+			return b2bSFIDs[0], nil
+		}
 	}
-	b2bSFID, err := findB2BBackedAccountByDomainFn(ctx, domain)
-	if err != nil {
-		return "", fmt.Errorf("%w: failed to search B2B-backed v1 account for domain %s: %w", errV1OrgSearchFailed, domain, err)
-	}
-	log := logger.With("organization_id", account.SFID, "organization_name", orgName, "organization_website", orgWebsite, "domain", domain)
-	if b2bSFID == "" {
-		log.DebugContext(ctx, "v1 account has no B2B account and none matches its domain; keeping it")
-		return account.SFID, nil
-	}
-	log.With("replacement_account_sfid", b2bSFID).
-		InfoContext(ctx, "v1 account has no B2B account; using the B2B-backed account with the same domain")
-	return b2bSFID, nil
+	log.DebugContext(ctx, "v1 account has no B2B account and none matches its domain; keeping it")
+	return account.SFID, nil
 }
 
 func resolveOrgID(ctx context.Context, orgID, orgName, orgWebsite string) (string, error) {

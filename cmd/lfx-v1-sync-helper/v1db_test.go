@@ -322,7 +322,7 @@ func TestDomainCandidateQueryOrdersB2BFirst(t *testing.T) {
 		website + ` = 'example.com') OR (` + primary + ` = 'example.com') OR ` +
 		`((strpos(lower(a.domain_alias__c), 'example.com') > 0 AND a.domain_alias__c ~* '` + pattern + `'))) ` +
 		`AND (a.sfid NOT IN ('001000000000001AAA')) ` +
-		`ORDER BY (a.sfid_b2b IS NOT NULL AND btrim(a.sfid_b2b) <> '') DESC, ` +
+		`ORDER BY (a.sfid_b2b IS NOT NULL AND btrim(a.sfid_b2b, ` + whitespaceTrimSetSQL + `) <> '') DESC, ` +
 		`(` + website + ` = 'example.com' OR ` + primary + ` = 'example.com') DESC NULLS LAST, ` +
 		`a.createddate ASC NULLS LAST, a.sfid ASC LIMIT 100`
 	if got != want {
