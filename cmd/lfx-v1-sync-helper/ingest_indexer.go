@@ -942,13 +942,6 @@ func syncCommitteeMemberCreateToV1(ctx context.Context, memberUID, committeeUID,
 		payload.VotingStartDate = vsd
 		payload.VotingEndDate = ved
 	}
-	orgID, err := resolveOrgIDFromEventData(ctx, data)
-	if err != nil {
-		return err // transient: org-service unavailable, redeliver
-	}
-	if orgID != "" {
-		payload.OrganizationID = orgID
-	}
 
 	// Attempt to resolve the v1 user SFID by email to populate MemberID.
 	// This links the committee member to an existing v1 platform user if one
@@ -960,8 +953,8 @@ func syncCommitteeMemberCreateToV1(ctx context.Context, memberUID, committeeUID,
 	// row holds the address, and v1 then creates a new contact. An address that
 	// more than one live contact holds, or that only rows unable to resolve it
 	// hold, is left for manual linking: errCommitteeCreateManual (ERROR, ACK),
-	// before any create attempt fence is written. The email and contacts are
-	// not logged.
+	// before any create attempt fence or v1 organization is written. The
+	// manual-linking errors carry no email or contact SFID.
 	userSFID, err := resolveV1UserSFIDByEmailFn(ctx, email)
 	if errors.Is(err, errAmbiguousV1Contact) {
 		return fmt.Errorf("%w: committee member email matches more than one v1 contact; not created in v1", errCommitteeCreateManual)
@@ -976,6 +969,15 @@ func syncCommitteeMemberCreateToV1(ctx context.Context, memberUID, committeeUID,
 		return err // transient: database unavailable, redeliver
 	} else if held {
 		return fmt.Errorf("%w: committee member email is held only by v1 alternate email rows that cannot resolve it; not created in v1", errCommitteeCreateManual)
+	}
+	// Organization resolution can create a v1 organization, so it runs after
+	// the email checks: a member left for manual linking creates none.
+	orgID, err := resolveOrgIDFromEventData(ctx, data)
+	if err != nil {
+		return err // transient: org-service unavailable, redeliver
+	}
+	if orgID != "" {
+		payload.OrganizationID = orgID
 	}
 
 	for kind, uid := range map[string]string{"committee": committeeUID, "committee_member": memberUID} {
