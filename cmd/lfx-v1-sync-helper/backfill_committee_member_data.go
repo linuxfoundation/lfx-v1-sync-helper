@@ -524,7 +524,7 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 	defer func() { cancel() }()
 	committeeUID, memberUID := target.CommitteeUID, target.MemberUID
 	paceRead := func() error { return readWait(parent) }
-	interrupted := memberDataOutcome{kind: "failed", reason: "interrupted", interrupted: true}
+	interrupted := memberDataInterrupted()
 
 	// 1. Current v2 member and its ETag.
 	member, etag, err := fetchCommitteeMember(ctx, committeeUID, memberUID)
@@ -564,21 +564,9 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 	}
 
 	// 3. The v1 row.
-	if paceRead() != nil {
-		return interrupted
-	}
-	row, state, err := readV1ObjectState(ctx, "platform-community__c."+recordSFID)
-	if err != nil {
-		return memberDataFail("v1_read", err)
-	}
-	switch state {
-	case v1ObjectMissing:
-		return memberDataSkip("v1_missing")
-	case v1ObjectDeleted:
-		return memberDataSkip("v1_deleted")
-	}
-	if shouldSkipSync(ctx, row) {
-		return memberDataSkip("v1_edited_by_helper")
+	row, out := memberDataReadV1Row(ctx, recordSFID, paceRead)
+	if out != nil {
+		return *out
 	}
 	if paceRead() != nil {
 		return interrupted
@@ -594,22 +582,8 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 	// 4. In-flight writes. A fresh v1→v2 update marker means the live
 	// handler is writing this member now; a recent v2→v1 PATCH means the
 	// v1-objects replica may not show it yet.
-	if paceRead() != nil {
-		return interrupted
-	}
-	fresh, err := pendingMarkerFresh(ctx, markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, memberUID)
-	if err != nil {
-		return memberDataFail("marker_read", err)
-	}
-	if paceRead() != nil {
-		return interrupted
-	}
-	recent, err := memberDataRecentV1Write(ctx, memberUID)
-	if err != nil {
-		return memberDataFail("marker_read", err)
-	}
-	if fresh || recent {
-		return memberDataSkip("pending_marker")
+	if out := memberDataInFlight(ctx, memberUID, paceRead); out != nil {
+		return *out
 	}
 
 	// 5. Change set.
@@ -659,6 +633,32 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 	cancel()
 	ctx, cancel = context.WithTimeout(parent, memberDataTimeout)
 	defer cancel()
+
+	// 6a. Re-check after the wait. With a low --emit-rate the wait can be
+	// long, and a v2→v1 PATCH that lands meanwhile changes v1 and records a
+	// recent write without changing the v2 ETag, so the If-Match would not
+	// catch it and our marker would drop the echo that corrects it. Re-read
+	// the in-flight guards and the v1 row and recompute the change set; any
+	// difference skips the member. A skip here counts as a write attempt
+	// (attempted), like every outcome past the rate wait.
+	if out := memberDataInFlight(ctx, memberUID, paceRead); out != nil {
+		if out.interrupted {
+			return *out
+		}
+		return withFields(*out)
+	}
+	freshRow, out := memberDataReadV1Row(ctx, recordSFID, paceRead)
+	if out != nil {
+		if out.interrupted {
+			return *out
+		}
+		return withFields(*out)
+	}
+	freshChanges, _ := computeMemberDataChanges(opts.fields, member, freshRow, opts.overwrite)
+	if !sameMemberDataChanges(changes, freshChanges) ||
+		strings.TrimSpace(fmt.Sprint(freshRow["collaboration_name__c"])) != strings.TrimSpace(fmt.Sprint(row["collaboration_name__c"])) {
+		return withFields(memberDataSkip("v1_changed_during_wait"))
+	}
 
 	// The helper's own service principal, never an impersonated v1 editor:
 	// committee-service audits this write, and the v1 lastmodifiedbyid did
@@ -717,6 +717,85 @@ func isDefinitiveMemberUpdateFailure(err error) bool {
 		notFound   *committeeservice.NotFoundError
 	)
 	return errors.As(err, &badRequest) || errors.As(err, &conflict) || errors.As(err, &forbidden) || errors.As(err, &notFound)
+}
+
+// memberDataInterrupted is the outcome of a read wait cut short by the end of
+// the run context.
+func memberDataInterrupted() memberDataOutcome {
+	return memberDataOutcome{kind: "failed", reason: "interrupted", interrupted: true}
+}
+
+// memberDataReadV1Row reads the member's v1 row, paced by paceRead. A non-nil
+// outcome means the member stops there: v1_read, v1_missing, v1_deleted,
+// v1_edited_by_helper, or an interrupted wait.
+func memberDataReadV1Row(ctx context.Context, recordSFID string, paceRead func() error) (map[string]any, *memberDataOutcome) {
+	if paceRead() != nil {
+		out := memberDataInterrupted()
+		return nil, &out
+	}
+	row, state, err := readV1ObjectState(ctx, "platform-community__c."+recordSFID)
+	var out memberDataOutcome
+	switch {
+	case err != nil:
+		out = memberDataFail("v1_read", err)
+	case state == v1ObjectMissing:
+		out = memberDataSkip("v1_missing")
+	case state == v1ObjectDeleted:
+		out = memberDataSkip("v1_deleted")
+	case shouldSkipSync(ctx, row):
+		out = memberDataSkip("v1_edited_by_helper")
+	default:
+		return row, nil
+	}
+	return nil, &out
+}
+
+// memberDataInFlight checks for a write in flight: a fresh v1→v2 update
+// marker or a recent v2→v1 PATCH record (pending_marker). Each read is paced
+// by paceRead. A store error is marker_read. nil means neither is set.
+func memberDataInFlight(ctx context.Context, memberUID string, paceRead func() error) *memberDataOutcome {
+	var out memberDataOutcome
+	if paceRead() != nil {
+		out = memberDataInterrupted()
+		return &out
+	}
+	fresh, err := pendingMarkerFresh(ctx, markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, memberUID)
+	if err != nil {
+		out = memberDataFail("marker_read", err)
+		return &out
+	}
+	if fresh {
+		out = memberDataSkip("pending_marker")
+		return &out
+	}
+	if paceRead() != nil {
+		out = memberDataInterrupted()
+		return &out
+	}
+	recent, err := memberDataRecentV1Write(ctx, memberUID)
+	if err != nil {
+		out = memberDataFail("marker_read", err)
+		return &out
+	}
+	if recent {
+		out = memberDataSkip("pending_marker")
+		return &out
+	}
+	return nil
+}
+
+// sameMemberDataChanges reports whether two change sets write the same
+// fields with the same values.
+func sameMemberDataChanges(a, b []memberDataChange) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].field.name != b[i].field.name || a[i].value != b[i].value {
+			return false
+		}
+	}
+	return true
 }
 
 // memberDataRecentV1Write reports whether this service PATCHed the member in

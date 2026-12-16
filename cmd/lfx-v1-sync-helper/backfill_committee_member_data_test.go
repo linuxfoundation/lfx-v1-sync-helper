@@ -220,6 +220,13 @@ func (mt *mdTest) addMember(n int, member *committeeservice.CommitteeMemberFullW
 	mt.seed(mt.t, committeeMemberRecordSFIDKey(memberUID), recordSFID)
 	mt.seed(mt.t, "committee_member.sfid."+recordSFID, mdCommitteeUID+":"+memberUID)
 	mt.seed(mt.t, "committee_member.uid."+memberUID, mdProjectSFID+":"+mdCommitteeSFID+":"+mdContactSFID)
+	mt.setV1Row(recordSFID, mdV1Row(n, row))
+}
+
+// mdV1Row is member n's default v1 row with row's columns overridden or
+// added; a nil value removes the column.
+func mdV1Row(n int, row map[string]any) map[string]any {
+	recordSFID := mdRecordSFID(n)
 	v1Row := map[string]any{
 		"sfid":                  recordSFID,
 		"collaboration_name__c": mdCommitteeSFID,
@@ -235,7 +242,7 @@ func (mt *mdTest) addMember(n int, member *committeeservice.CommitteeMemberFullW
 			v1Row[k] = v
 		}
 	}
-	mt.setV1Row(recordSFID, v1Row)
+	return v1Row
 }
 
 // ListErr makes every committee listing fail with err.
@@ -901,6 +908,86 @@ func TestBackfillMemberData_LimitCountsFailedAttempts(t *testing.T) {
 	}
 }
 
+// TestBackfillMemberData_RecheckAfterWait checks that a change made while the
+// member waits on the write limiter (a v2->v1 PATCH landing, a live v1->v2
+// write starting, or a v1 edit) skips the member with no marker and no update,
+// and that the skip counts against --limit like any write attempt.
+func TestBackfillMemberData_RecheckAfterWait(t *testing.T) {
+	markerKey := pendingMarkerKey(markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, mdMemberUID(1))
+	now := func() string { return strconv.FormatInt(time.Now().Unix(), 10) }
+	tests := []struct {
+		name string
+		// during runs inside the rate wait.
+		during func(mt *mdTest)
+		want   string // skipped reason, or "" for an update
+	}{
+		{name: "nothing changes", during: func(*mdTest) {}},
+		{name: "v1_to_v2 marker written", during: func(mt *mdTest) {
+			mt.seed(mt.t, markerKey, now())
+		}, want: "pending_marker"},
+		{name: "v2_to_v1 write recorded", during: func(mt *mdTest) {
+			mt.seed(mt.t, v1CommitteeMemberWriteKey(mdMemberUID(1)), now())
+		}, want: "pending_marker"},
+		{name: "v1 date cleared", during: func(mt *mdTest) {
+			mt.setV1Row(mdRecordSFID(1), mdV1Row(1, map[string]any{"votind_start_date__c": ""}))
+		}, want: "v1_changed_during_wait"},
+		{name: "v1 date changed", during: func(mt *mdTest) {
+			mt.setV1Row(mdRecordSFID(1), mdV1Row(1, map[string]any{"votind_start_date__c": "2021-02-03"}))
+		}, want: "v1_changed_during_wait"},
+		{name: "v1 row moved to another committee", during: func(mt *mdTest) {
+			mt.setV1Row(mdRecordSFID(1), mdV1Row(1, map[string]any{"collaboration_name__c": "55555555-5555-4555-8555-555555555555"}))
+		}, want: "v1_changed_during_wait"},
+		{name: "v1 row edited by the helper", during: func(mt *mdTest) {
+			mt.setV1Row(mdRecordSFID(1), mdV1Row(1, map[string]any{"lastmodifiedbyid": "synthetic-sync-client@clients"}))
+		}, want: "v1_edited_by_helper"},
+		{name: "v1 row deleted", during: func(mt *mdTest) {
+			mt.setV1Row(mdRecordSFID(1), mdV1Row(1, map[string]any{"_sdc_deleted_at": "2026-01-01T00:00:00Z"}))
+		}, want: "v1_deleted"},
+		{name: "v1 row missing", during: func(mt *mdTest) {
+			delete(mt.v1.data, "platform-community__c."+mdRecordSFID(1))
+		}, want: "v1_missing"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mt := setupMemberDataTest(t)
+			mt.addMember(1, mdFullMember(1), nil)
+			mt.addMember(2, mdFullMember(2), nil)
+			mt.failOnWrite = tc.want != ""
+			opts := mt.opts(mdTarget(1), mdTarget(2))
+			opts.limit = 1
+			putsAfterWait := -1
+			opts.wait = func(context.Context) error {
+				mt.waits++
+				if mt.waits == 1 {
+					tc.during(mt)
+					putsAfterWait = mt.store.putCalls
+				}
+				return nil
+			}
+			res := mt.run(opts)
+			if res.failures() != 0 {
+				t.Fatalf("failures = %v", res.failed)
+			}
+			// Member 2 is never reached for writing: member 1 used the budget.
+			if res.skipped["limit"] != 1 {
+				t.Errorf("skipped = %v, want member 2 skipped by the limit", res.skipped)
+			}
+			if tc.want == "" {
+				if res.updated != 1 {
+					t.Fatalf("result = %+v, want one update", res)
+				}
+				return
+			}
+			if res.skipped[tc.want] != 1 || res.updated != 0 || len(mt.updates) != 0 {
+				t.Fatalf("result = %+v, updates = %d; want skipped %s and no update", res, len(mt.updates), tc.want)
+			}
+			if mt.store.putCalls != putsAfterWait {
+				t.Errorf("mapping store puts after the wait = %d, want none (no marker written)", mt.store.putCalls-putsAfterWait)
+			}
+		})
+	}
+}
+
 // countingV1KV counts v1-objects Gets.
 type countingV1KV struct {
 	*fakeKV
@@ -919,17 +1006,19 @@ func (c *countingV1KV) Get(ctx context.Context, key string) (jetstream.KeyValueE
 func TestBackfillMemberData_ReadsArePaced(t *testing.T) {
 	// Six store reads reach the change check: record-sfid companion, forward
 	// mapping, v1 row, committee mapping, update marker and v2->v1 write record.
-	const readsToChangeCheck = 6
+	// A live write re-reads the update marker, the v2->v1 write record and the
+	// v1 row after the rate wait.
+	const readsToChangeCheck, rereadsAfterWait = 6, 3
 	tests := []struct {
 		name      string
 		dryRun    bool
 		legacy    bool
 		wantReads int
 	}{
-		{name: "live update", wantReads: readsToChangeCheck},
+		{name: "live update", wantReads: readsToChangeCheck + rereadsAfterWait},
 		{name: "dry run", dryRun: true, wantReads: readsToChangeCheck},
 		// The legacy reverse mapping is read when the companion is absent.
-		{name: "legacy reverse mapping", legacy: true, wantReads: readsToChangeCheck + 1},
+		{name: "legacy reverse mapping", legacy: true, wantReads: readsToChangeCheck + 1 + rereadsAfterWait},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
