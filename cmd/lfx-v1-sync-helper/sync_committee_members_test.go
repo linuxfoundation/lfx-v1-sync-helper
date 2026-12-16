@@ -622,6 +622,50 @@ func TestSyncCommitteeMembersOutcomes(t *testing.T) {
 			target: committeeMemberTarget{syncMembersOtherCommUID, syncMembersMemberUID},
 		},
 		{
+			name: "committee mapping with an extra field is skipped before any write", want: "skipped_" + skipCommitteeMappingInvalid,
+			setup: func(t *testing.T, h *syncMembersHarness) {
+				h.seed(t, "committee.uid."+syncMembersCommitteeUID, syncMembersProjectSFID+":"+syncMembersCommitteeSFID+":extra")
+			},
+			check: func(t *testing.T, h *syncMembersHarness) {
+				if h.hasKey(t, memberCreateResultKey(syncMembersMemberUID)) {
+					t.Error("a create attempt was recorded for a malformed committee mapping")
+				}
+			},
+		},
+		{
+			name: "committee mapping with a trailing colon is skipped before any write", want: "skipped_" + skipCommitteeMappingInvalid,
+			setup: func(t *testing.T, h *syncMembersHarness) {
+				h.seed(t, "committee.uid."+syncMembersCommitteeUID, syncMembersProjectSFID+":"+syncMembersCommitteeSFID+":")
+			},
+			check: func(t *testing.T, h *syncMembersHarness) {
+				if h.hasKey(t, memberCreateResultKey(syncMembersMemberUID)) {
+					t.Error("a create attempt was recorded for a malformed committee mapping")
+				}
+			},
+		},
+		{
+			name: "committee mapping with no project SFID is skipped before any write", want: "skipped_" + skipCommitteeMappingInvalid,
+			setup: func(t *testing.T, h *syncMembersHarness) {
+				h.seed(t, "committee.uid."+syncMembersCommitteeUID, ":"+syncMembersCommitteeSFID)
+			},
+			check: func(t *testing.T, h *syncMembersHarness) {
+				if h.hasKey(t, memberCreateResultKey(syncMembersMemberUID)) {
+					t.Error("a create attempt was recorded for a malformed committee mapping")
+				}
+			},
+		},
+		{
+			name: "committee mapping with no committee SFID is skipped before any write", want: "skipped_" + skipCommitteeMappingInvalid,
+			setup: func(t *testing.T, h *syncMembersHarness) {
+				h.seed(t, "committee.uid."+syncMembersCommitteeUID, syncMembersProjectSFID+":")
+			},
+			check: func(t *testing.T, h *syncMembersHarness) {
+				if h.hasKey(t, memberCreateResultKey(syncMembersMemberUID)) {
+					t.Error("a create attempt was recorded for a malformed committee mapping")
+				}
+			},
+		},
+		{
 			name: "committee create pending", want: "failed", wantReason: "committee_create_pending",
 			target: committeeMemberTarget{syncMembersOtherCommUID, syncMembersMemberUID},
 			setup: func(t *testing.T, h *syncMembersHarness) {
@@ -692,6 +736,33 @@ func TestSyncCommitteeMembersOutcomes(t *testing.T) {
 				tt.check(t, h)
 			}
 		})
+	}
+}
+
+// TestParseCommitteeMapping covers the committee mapping guard of the
+// unmapped path, which must reject what splitTwoParts alone accepts.
+func TestParseCommitteeMapping(t *testing.T) {
+	tests := []struct {
+		value         string
+		wantProject   string
+		wantCommittee string
+		wantOK        bool
+	}{
+		{value: syncMembersProjectSFID + ":" + syncMembersCommitteeSFID, wantProject: syncMembersProjectSFID, wantCommittee: syncMembersCommitteeSFID, wantOK: true},
+		{value: syncMembersProjectSFID + ":" + syncMembersCommitteeSFID + ":extra"},
+		{value: syncMembersProjectSFID + ":" + syncMembersCommitteeSFID + ":"},
+		{value: syncMembersProjectSFID + "::" + syncMembersCommitteeSFID},
+		{value: ":" + syncMembersCommitteeSFID},
+		{value: syncMembersProjectSFID + ":"},
+		{value: syncMembersProjectSFID},
+		{value: ""},
+		{value: "!del"},
+	}
+	for _, tt := range tests {
+		project, committee, ok := parseCommitteeMapping(tt.value)
+		if project != tt.wantProject || committee != tt.wantCommittee || ok != tt.wantOK {
+			t.Errorf("parseCommitteeMapping(%q) = %q, %q, %v; want %q, %q, %v", tt.value, project, committee, ok, tt.wantProject, tt.wantCommittee, tt.wantOK)
+		}
 	}
 }
 
@@ -794,6 +865,26 @@ func TestSyncCommitteeMembersDryRun(t *testing.T) {
 	}
 	if _, ok := mappingStore.(readOnlyMappingStore); ok {
 		t.Fatal("dry run left the read-only store in place")
+	}
+}
+
+// TestSyncCommitteeMembersDryRunMalformedCommitteeMapping verifies a dry run
+// skips an unmapped member whose committee mapping has an extra field, as the
+// run does, with no write and no v1 request.
+func TestSyncCommitteeMembersDryRunMalformedCommitteeMapping(t *testing.T) {
+	h := setupSyncMembersTest(t)
+	h.seed(t, "committee.uid."+syncMembersCommitteeUID, syncMembersProjectSFID+":"+syncMembersCommitteeSFID+":extra")
+	before, beforeV1 := h.snapshot(), maps.Clone(h.v1.data)
+
+	result := syncMembersRun(t, true)
+	if got := syncMembersOutcome(result); got != "skipped_"+skipCommitteeMappingInvalid {
+		t.Fatalf("outcome = %s (%+v); want skipped_%s", got, result, skipCommitteeMappingInvalid)
+	}
+	if len(h.recordedRequests()) != 0 {
+		t.Fatalf("dry run reached v1: %+v", h.recordedRequests())
+	}
+	if !reflect.DeepEqual(before, h.snapshot()) || !reflect.DeepEqual(beforeV1, h.v1.data) {
+		t.Fatal("dry run wrote the mapping store or v1-objects")
 	}
 }
 

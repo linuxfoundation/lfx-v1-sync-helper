@@ -429,8 +429,8 @@ func syncOneCommitteeMember(ctx context.Context, target committeeMemberTarget, d
 	if isTombstonedMapping(committeeEntry.Value) {
 		return memberSkip(skipCommitteeMappingTombstone)
 	}
-	projectSFID, committeeSFID, ok := splitTwoParts(string(committeeEntry.Value))
-	if !ok || projectSFID == "" || committeeSFID == "" {
+	projectSFID, committeeSFID, ok := parseCommitteeMapping(string(committeeEntry.Value))
+	if !ok {
 		return memberSkip(skipCommitteeMappingInvalid)
 	}
 
@@ -439,6 +439,20 @@ func syncOneCommitteeMember(ctx context.Context, target committeeMemberTarget, d
 		return outcome
 	}
 	return syncUnmappedCommitteeMember(ctx, member, committeeUID, memberUID, projectSFID, committeeSFID, dryRun)
+}
+
+// parseCommitteeMapping splits a committee.uid.<uid> mapping value into its
+// project and committee SFIDs. It rejects an empty part and any extra
+// colon-separated field: splitTwoParts splits only at the first colon, so
+// "project:committee:extra" would otherwise reach the create path, which
+// records a create attempt before it POSTs to a committee v1 does not have,
+// and that attempt keeps blocking the member after the mapping is corrected.
+func parseCommitteeMapping(value string) (projectSFID, committeeSFID string, ok bool) {
+	projectSFID, committeeSFID, ok = splitTwoParts(value)
+	if !ok || projectSFID == "" || committeeSFID == "" || strings.Contains(committeeSFID, ":") {
+		return "", "", false
+	}
+	return projectSFID, committeeSFID, true
 }
 
 // recordedCreateMissingCompanion reports whether a mapped member's reverse
