@@ -14,6 +14,7 @@ import (
 	"time"
 
 	committeeservice "github.com/linuxfoundation/lfx-v2-committee-service/gen/committee_service"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/patrickmn/go-cache"
 )
 
@@ -900,17 +901,107 @@ func TestBackfillMemberData_LimitCountsFailedAttempts(t *testing.T) {
 	}
 }
 
+// countingV1KV counts v1-objects Gets.
+type countingV1KV struct {
+	*fakeKV
+	gets int
+}
+
+func (c *countingV1KV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry, error) {
+	c.gets++
+	return c.fakeKV.Get(ctx, key)
+}
+
+// TestBackfillMemberData_ReadsArePaced checks that every store read
+// (mapping store, pending markers and v1-objects) waits on the read limiter
+// once, so the run's read rate stays at the limit however many reads a member
+// takes.
 func TestBackfillMemberData_ReadsArePaced(t *testing.T) {
+	// Six store reads reach the change check: record-sfid companion, forward
+	// mapping, v1 row, committee mapping, update marker and v2->v1 write record.
+	const readsToChangeCheck = 6
+	tests := []struct {
+		name      string
+		dryRun    bool
+		legacy    bool
+		wantReads int
+	}{
+		{name: "live update", wantReads: readsToChangeCheck},
+		{name: "dry run", dryRun: true, wantReads: readsToChangeCheck},
+		// The legacy reverse mapping is read when the companion is absent.
+		{name: "legacy reverse mapping", legacy: true, wantReads: readsToChangeCheck + 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mt := setupMemberDataTest(t)
+			mt.addMember(1, mdFullMember(1), nil)
+			if tt.legacy {
+				mt.seed(t, committeeMemberRecordSFIDKey(mdMemberUID(1)), tombstoneMarker)
+				mt.seed(t, "committee_member.uid."+mdMemberUID(1), mdProjectSFID+":"+mdCommitteeSFID+":"+mdRecordSFID(1))
+			}
+			v1 := &countingV1KV{fakeKV: mt.v1}
+			v1KV = v1
+			mt.store.getCalls = 0
+			opts := mt.opts(mdTarget(1))
+			opts.dryRun = tt.dryRun
+			res := mt.run(opts)
+			if res.updated+res.wouldUpdate != 1 {
+				t.Fatalf("result = %+v, want the member to reach the change check", res)
+			}
+			reads := mt.store.getCalls + v1.gets
+			if reads != tt.wantReads {
+				t.Errorf("store reads = %d, want %d", reads, tt.wantReads)
+			}
+			if mt.readWaits != reads {
+				t.Errorf("read waits = %d, want one per store read (%d)", mt.readWaits, reads)
+			}
+		})
+	}
+}
+
+// TestBackfillMemberData_ReadsArePacedAcrossMembers checks the waits across a
+// run that mixes a no-op, a change and a member missing from v2 (an HTTP
+// read only, which is not paced).
+func TestBackfillMemberData_ReadsArePacedAcrossMembers(t *testing.T) {
 	mt := setupMemberDataTest(t)
 	filled := mdFullMember(1)
 	filled.Voting.StartDate = strp("2020-05-01")
 	mt.addMember(1, filled, nil)
 	mt.addMember(2, mdFullMember(2), nil)
+	v1 := &countingV1KV{fakeKV: mt.v1}
+	v1KV = v1
+	mt.store.getCalls = 0
 	opts := mt.opts(mdTarget(1), mdTarget(2), mdTarget(3))
 	opts.dryRun = true
-	mt.run(opts)
-	if mt.readWaits != 3 {
-		t.Errorf("read waits = %d, want one per member", mt.readWaits)
+	res := mt.run(opts)
+	if res.noop != 1 || res.wouldUpdate != 1 || res.skipped["member_not_found"] != 1 {
+		t.Fatalf("result = %+v, want one noop, one would_update and one member_not_found", res)
+	}
+	reads := mt.store.getCalls + v1.gets
+	if reads != 12 || mt.readWaits != reads {
+		t.Errorf("store reads = %d, read waits = %d, want 12 each", reads, mt.readWaits)
+	}
+}
+
+// TestBackfillMemberData_ReadWaitInterrupts checks that a failed read wait
+// stops the run without counting the member.
+func TestBackfillMemberData_ReadWaitInterrupts(t *testing.T) {
+	mt := setupMemberDataTest(t)
+	mt.addMember(1, mdFullMember(1), nil)
+	mt.addMember(2, mdFullMember(2), nil)
+	mt.failOnWrite = true
+	opts := mt.opts(mdTarget(1), mdTarget(2))
+	calls := 0
+	opts.readWait = func(context.Context) error {
+		calls++
+		if calls == 3 {
+			return context.Canceled
+		}
+		return nil
+	}
+	res := mt.run(opts)
+	if !res.interrupted || res.failures() != 0 || res.updated != 0 || calls != 3 {
+		t.Fatalf("result = %+v, waits = %d, want an interrupted run with no counted member", res, calls)
 	}
 }
 

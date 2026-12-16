@@ -272,9 +272,12 @@ type backfillMemberDataOpts struct {
 	inputDuplicates int
 	// wait paces writes; nil uses a limiter at emitRate.
 	wait func(context.Context) error
-	// readWait paces each member's reads; nil uses a limiter at
-	// memberScopedReadRate, as the scoped member backfill does, since the
-	// deployment shares NATS.
+	// readWait paces the store reads: it runs once before every mapping-store,
+	// pending-marker and v1-objects read, so the run's total read rate stays
+	// at or below its limit whatever the mapping-store mode. nil uses a
+	// limiter at memberScopedReadRate, as the scoped member backfill does,
+	// since the deployment shares NATS. Committee-service reads are HTTP and
+	// are not paced here, as in the scoped member backfill.
 	readWait func(context.Context) error
 }
 
@@ -344,6 +347,9 @@ type memberDataOutcome struct {
 	fields []string
 	skips  map[string]string
 	err    error
+	// interrupted is true when a read wait failed because the run context
+	// ended; the member is not counted.
+	interrupted bool
 	// attempted is true when a live run reached the write step for the
 	// member, whatever the outcome; it counts toward --limit, so a failure
 	// before the request (token, marker) cannot make the run try more members
@@ -404,12 +410,12 @@ func backfillCommitteeMemberData(ctx context.Context, opts backfillMemberDataOpt
 			res.interrupted = true
 			break
 		}
-		if err := readWait(ctx); err != nil {
+		limitReached := opts.limit > 0 && writes >= opts.limit
+		out := backfillOneMemberData(ctx, target, opts, limitReached, wait, readWait)
+		if out.interrupted {
 			res.interrupted = true
 			break
 		}
-		limitReached := opts.limit > 0 && writes >= opts.limit
-		out := backfillOneMemberData(ctx, target, opts, limitReached, wait)
 
 		switch out.kind {
 		case memberDataUpdated:
@@ -510,10 +516,15 @@ func listCommitteeMembersForBackfill(ctx context.Context, committeeUID string) (
 
 // backfillOneMemberData processes one member. limitReached means the run has
 // used its write budget: a member that would be written is skipped instead.
-func backfillOneMemberData(parent context.Context, target committeeMemberTarget, opts backfillMemberDataOpts, limitReached bool, wait func(context.Context) error) memberDataOutcome {
+// readWait runs before every store read (mapping store, pending markers and
+// v1-objects), paced on the run context so the per-member timeout does not
+// cut a wait short.
+func backfillOneMemberData(parent context.Context, target committeeMemberTarget, opts backfillMemberDataOpts, limitReached bool, wait, readWait func(context.Context) error) memberDataOutcome {
 	ctx, cancel := context.WithTimeout(parent, memberDataTimeout)
 	defer func() { cancel() }()
 	committeeUID, memberUID := target.CommitteeUID, target.MemberUID
+	paceRead := func() error { return readWait(parent) }
+	interrupted := memberDataOutcome{kind: "failed", reason: "interrupted", interrupted: true}
 
 	// 1. Current v2 member and its ETag.
 	member, etag, err := fetchCommitteeMember(ctx, committeeUID, memberUID)
@@ -531,12 +542,18 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 	}
 
 	// 2. The member's v1 record, which this member must own.
-	recordSFID, reason, err := memberDataRecordSFID(ctx, memberUID)
+	recordSFID, reason, err := memberDataRecordSFID(ctx, memberUID, paceRead)
+	if errors.Is(err, errMemberDataReadWait) {
+		return interrupted
+	}
 	if err != nil {
 		return memberDataFail("mapping_read", err)
 	}
 	if reason != "" {
 		return memberDataSkip(reason)
+	}
+	if paceRead() != nil {
+		return interrupted
 	}
 	owner, err := committeeMemberRecordForwardOwner(ctx, recordSFID, memberUID)
 	if err != nil {
@@ -547,6 +564,9 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 	}
 
 	// 3. The v1 row.
+	if paceRead() != nil {
+		return interrupted
+	}
 	row, state, err := readV1ObjectState(ctx, "platform-community__c."+recordSFID)
 	if err != nil {
 		return memberDataFail("v1_read", err)
@@ -560,6 +580,9 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 	if shouldSkipSync(ctx, row) {
 		return memberDataSkip("v1_edited_by_helper")
 	}
+	if paceRead() != nil {
+		return interrupted
+	}
 	sameCommittee, err := v1RowBelongsToCommittee(ctx, row, committeeUID)
 	if err != nil {
 		return memberDataFail("mapping_read", err)
@@ -571,9 +594,15 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 	// 4. In-flight writes. A fresh v1→v2 update marker means the live
 	// handler is writing this member now; a recent v2→v1 PATCH means the
 	// v1-objects replica may not show it yet.
+	if paceRead() != nil {
+		return interrupted
+	}
 	fresh, err := pendingMarkerFresh(ctx, markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, memberUID)
 	if err != nil {
 		return memberDataFail("marker_read", err)
+	}
+	if paceRead() != nil {
+		return interrupted
 	}
 	recent, err := memberDataRecentV1Write(ctx, memberUID)
 	if err != nil {
@@ -714,16 +743,28 @@ func memberDataRecentV1Write(ctx context.Context, memberUID string) (bool, error
 	return time.Since(time.Unix(ts, 0)) <= v1MemberWriteFreshness, nil
 }
 
+// errMemberDataReadWait reports that a read wait failed because the run
+// context ended.
+var errMemberDataReadWait = errors.New("read wait interrupted")
+
 // memberDataRecordSFID returns the platform-community__c record SFID of a
 // mapped member: the record-sfid companion, else the record field of a legacy
 // reverse mapping. A non-empty reason means the member cannot be resolved.
-func memberDataRecordSFID(ctx context.Context, memberUID string) (recordSFID, reason string, err error) {
+// paceRead runs before each mapping read; its failure is returned as
+// errMemberDataReadWait.
+func memberDataRecordSFID(ctx context.Context, memberUID string, paceRead func() error) (recordSFID, reason string, err error) {
+	if paceRead() != nil {
+		return "", "", errMemberDataReadWait
+	}
 	recordSFID, err = readCommitteeMemberRecordSFIDForDelete(ctx, memberUID)
 	if err != nil {
 		return "", "", err
 	}
 	if recordSFID != "" {
 		return recordSFID, "", nil
+	}
+	if paceRead() != nil {
+		return "", "", errMemberDataReadWait
 	}
 	entry, err := getMappingEntryWithRetry(ctx, "committee_member.uid."+memberUID)
 	if errors.Is(err, ErrKeyNotFound) {

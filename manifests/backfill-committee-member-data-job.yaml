@@ -38,6 +38,9 @@
 # Dry run (default): "--dry-run" is already in args. Live run: remove it.
 # Writes are paced by --emit-rate (default 1/s for this job); --limit caps
 # write attempts (unlimited unless passed).
+# Every NATS / mapping-store read (mapping, pending marker and v1-objects)
+# waits on one limiter at 50 reads/s for the whole run, about six reads per
+# member, so a dry run handles at most about 8 members/s.
 #
 # Deploy with:
 #   kubectl --context lfx-v2-prod -n v1-sync-helper delete job backfill-committee-member-data --ignore-not-found
