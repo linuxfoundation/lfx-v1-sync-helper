@@ -279,6 +279,15 @@ Rollout runbook for `voting_start_date` (each step is the operator's call; the i
 
 If the pending marker does not suppress an echo, the v2→v1 path PATCHes v1 with v2's values for every field that differs, which is why members with other v1/v2 differences go last. A member that fails (`failed_*`, for example an `etag_conflict` from a concurrent edit) can be re-run: the command is idempotent, and members that already have the value are reported as `noop`.
 
+**Committee-member v2 → v1 re-sync (`--sync-committee-members`):**
+
+One-shot repair that re-runs the v2 → v1 sync for listed committee members whose indexer event was lost (lfx-self-serve-ops#386). An unmapped member is created in v1 through the live create path; a mapped member is updated through the live update path, skipping a PATCH that would change nothing. An organization whose create conflicts with an account the search cannot find syncs the member without one, logs a WARN and is counted as `without_org`; any other organization error fails the member so it can be re-run. Members are processed one at a time, and SIGTERM stops the run after the member in flight; the run exits 1 if any member failed or it was interrupted. Safe to re-run: synced members are skipped or reported as no-ops. A live run pushes the current v2 state and can revert a v1 edit that has not synced yet, so run `--dry-run` first and review it; it writes nothing, makes no v1 call and reports the planned action per member. See `AGENTS.md` for the guards, skip reasons and summary fields.
+
+```sh
+lfx-v1-sync-helper --sync-committee-members <committee_uid>:<member_uid>[,...] [--dry-run]
+lfx-v1-sync-helper --sync-committee-members-file targets.jsonl [--dry-run]   # one pair or {"committee_uid","member_uid"} per line
+```
+
 **Unmapped-project backfill (`--backfill-projects`):**
 
 Re-emits v1 projects that have no v2 mapping (LFXV2-3220 removed the project allowlist, so projects created before 17 Aug 2026 and never modified since were never synced) by re-PUTting the existing `v1-objects` value and letting the running deployment's KV consumer create them. Because that consumer unconditionally ACKs project messages and hard-errors when a parent's mapping is missing, this backfill re-emits parent-before-child, level by level, rather than in one flat pass. Requires only NATS (`NATS_URL`, `AUTH0_CLIENT_ID`) — it makes no v2 API calls itself.

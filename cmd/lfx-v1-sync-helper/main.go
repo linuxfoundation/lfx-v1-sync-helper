@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -122,7 +123,9 @@ func main() {
 	var syncUsersFile = flag.String("sync-users-file", "", "sync profile and alternate emails for each username listed in a file (one per line), then exit")
 	var migrateMeetingEmailFile = flag.String("migrate-meeting-email-file", "", "copy each listed user's v1 meeting-invitation e-mail preference to Auth0 user_metadata.meeting_email (one username per line), then exit; run before the auth-service user replica is enabled")
 	var syncCommittee = flag.String("sync-committee", "", "sync a single committee from v2 to v1 by its v2 UID (repairs a committee with no committee.uid.* mapping at all), then exit")
-	var dryRun = flag.Bool("dry-run", false, "log changes without writing them (applicable with --backfill-*, --reconcile-committee-member-voting, --repair-committee-member-deletes, --tombstone-v1-objects, --sync-user, --sync-users-file, --migrate-meeting-email-file, and --sync-committee; rejected with --apply-project-staff)")
+	var syncCommitteeMembersFlag = flag.String("sync-committee-members", "", "re-run the v2 to v1 sync for the listed committee members, as comma-separated committee_uid:member_uid pairs (one-shot repair, lfx-self-serve-ops#386), then exit")
+	var syncCommitteeMembersFile = flag.String("sync-committee-members-file", "", "file of committee members to sync, one committee_uid:member_uid pair or {\"committee_uid\",\"member_uid\"} JSON object per line; # comments and blank lines ignored (combined with --sync-committee-members)")
+	var dryRun = flag.Bool("dry-run", false, "log changes without writing them (applicable with --backfill-*, --reconcile-committee-member-voting, --repair-committee-member-deletes, --tombstone-v1-objects, --sync-user, --sync-users-file, --migrate-meeting-email-file, --sync-committee, and --sync-committee-members; rejected with --apply-project-staff)")
 	var backfillLimit = flag.Int("limit", 1000, "maximum number of records to process per backfill run: projects for --backfill-projects, committees for --backfill-committees and --backfill-committee-members, writes for --tombstone-v1-objects (0 = unlimited; --backfill-projects, --backfill-committees, --backfill-committee-members and --tombstone-v1-objects are unlimited unless --limit is passed)")
 	var doTombstoneV1Objects = flag.Bool("tombstone-v1-objects", false, "mark the --tombstone-input platform-community__c keys in v1-objects deleted (the handleWALDelete marker) after checking each has no member mapping and no v1 row; dry run lists the plan, a live run needs it in --tombstone-plan, then exit (lfx-self-serve-ops#2100)")
 	var tombstoneInput = flag.String("tombstone-input", "", "JSONL file, one {\"sfid\": ..., \"deleted_at\": ...} per key (applicable with --tombstone-v1-objects)")
@@ -173,6 +176,13 @@ func main() {
 		}
 	}
 
+	// A --sync-committee-members flag that was passed is a request even when
+	// its value is empty (an empty target-list variable in a script): it
+	// must reach the input check and exit 2, not fall through to the
+	// normal service.
+	syncMembersFlagsSet := setFlagsAmong([]string{"sync-committee-members", "sync-committee-members-file"})
+	syncMembersRequested := len(syncMembersFlagsSet) > 0
+
 	// Enforce mutual exclusion across all one-shot flags.
 	oneShotCount := 0
 	staffOpts := projectStaffReconcileOptions{
@@ -183,13 +193,13 @@ func main() {
 		dryRun:           *dryRun,
 		emitRate:         *emitRate,
 	}
-	for _, b := range []bool{*doBackfillACSProject, *doBackfillACSOrg, *doBackfillWorkspaces, *syncUser != "", *syncUsersFile != "", *migrateMeetingEmailFile != "", *syncCommittee != "", *doBackfillCommitteeMemberMappings, *doBackfillCommitteeMemberNames, *doBackfillCommitteeMemberData, *doReconcileCommitteeMemberVoting, *doRepairCommitteeMemberDeletes, *doBackfillV1MappingsToPG, *doBackfillProjects, *doBackfillFormationLeads, *doBackfillProjectClassifications, *doBackfillCommittees, *doBackfillCommitteeMembers, *doTombstoneV1Objects, staffOpts.requested()} {
+	for _, b := range []bool{*doBackfillACSProject, *doBackfillACSOrg, *doBackfillWorkspaces, *syncUser != "", *syncUsersFile != "", *migrateMeetingEmailFile != "", *syncCommittee != "", syncMembersRequested, *doBackfillCommitteeMemberMappings, *doBackfillCommitteeMemberNames, *doBackfillCommitteeMemberData, *doReconcileCommitteeMemberVoting, *doRepairCommitteeMemberDeletes, *doBackfillV1MappingsToPG, *doBackfillProjects, *doBackfillFormationLeads, *doBackfillProjectClassifications, *doBackfillCommittees, *doBackfillCommitteeMembers, *doTombstoneV1Objects, staffOpts.requested()} {
 		if b {
 			oneShotCount++
 		}
 	}
 	if oneShotCount > 1 {
-		fmt.Fprintln(os.Stderr, "error: one-shot --backfill-*, --reconcile-*, --sync-user, --sync-users-file, --migrate-meeting-email-file, and --sync-committee modes are mutually exclusive")
+		fmt.Fprintln(os.Stderr, "error: one-shot --backfill-*, --reconcile-*, --sync-user, --sync-users-file, --migrate-meeting-email-file, --sync-committee, and --sync-committee-members modes are mutually exclusive")
 		os.Exit(2)
 	}
 	if *repairRecords != "" && !*doRepairCommitteeMemberDeletes {
@@ -227,6 +237,22 @@ func main() {
 	} else if stray := setFlagsAmong([]string{"fields", "overwrite", "committee-members", "committee-members-file"}); len(stray) > 0 {
 		fmt.Fprintf(os.Stderr, "error: %s only valid with --backfill-committee-member-data\n", strings.Join(stray, ", "))
 		os.Exit(2)
+	}
+
+	// --sync-committee-members validates its input before any configuration
+	// or connection is loaded, so a malformed pair or UID touches nothing.
+	var memberTargets committeeMemberTargets
+	if syncMembersRequested {
+		if slices.Contains(syncMembersFlagsSet, "--sync-committee-members-file") && *syncCommitteeMembersFile == "" {
+			fmt.Fprintln(os.Stderr, "error: --sync-committee-members-file is empty")
+			os.Exit(2)
+		}
+		var err error
+		memberTargets, err = readSyncCommitteeMemberTargets(*syncCommitteeMembersFlag, *syncCommitteeMembersFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(2)
+		}
 	}
 
 	if !*doTombstoneV1Objects {
@@ -341,7 +367,8 @@ func main() {
 				os.Exit(1)
 			}
 		}
-		if !*doReconcileCommitteeMemberVoting && !*doRepairCommitteeMemberDeletes && staffInput == nil && !*doBackfillFormationLeads && !*doBackfillProjectClassifications && !*doBackfillCommitteeMembers && !*doBackfillCommitteeMemberData {
+		// --sync-committee-members never reaches the Auth0 user handlers.
+		if !*doReconcileCommitteeMemberVoting && !*doRepairCommitteeMemberDeletes && staffInput == nil && !*doBackfillFormationLeads && !*doBackfillProjectClassifications && !*doBackfillCommitteeMembers && len(memberTargets.Targets) == 0 && !*doBackfillCommitteeMemberData {
 			if err := initAuth0MgmtClient(cfg); err != nil {
 				logger.With(errKey, err).Error("error initializing Auth0 Management API client")
 				os.Exit(1)
@@ -742,6 +769,12 @@ func main() {
 			exitOneShot(1)
 		}
 		exitOneShot(0)
+	}
+
+	// Handle --sync-committee-members: re-run the v2 to v1 sync for the listed
+	// committee members as their final delivery, then exit.
+	if len(memberTargets.Targets) > 0 {
+		exitOneShot(runSyncCommitteeMembers(ctx, memberTargets, *dryRun))
 	}
 
 	// Handle --backfill-workspaces flag: backfill legacy workspaces into v2 member-service, then exit.
