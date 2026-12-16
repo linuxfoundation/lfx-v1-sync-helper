@@ -25,8 +25,11 @@ import (
 // platform-community__c row and, per selected field, fills v2 from v1. The
 // write is a full replace of the current v2 record with only the changed
 // fields altered, conditional on its ETag, made with the helper's own service
-// principal (never an impersonated v1 editor), with SkipEnrichment so no
-// username or name lookup runs.
+// principal (never an impersonated v1 editor). Enrichment is not skipped:
+// the update payload has no avatar, and committee-service only sets a
+// member's avatar on update from its auth-service enrichment, so a
+// SkipEnrichment write would clear it. This matches the live v1→v2 update
+// path, which also lets committee-service enrich.
 
 const (
 	// defaultMemberDataEmitRate is the default write rate. It is lower than
@@ -235,6 +238,22 @@ func memberPayloadDiffs(m *committeeservice.CommitteeMemberFullWithReadonlyAttri
 		str("organization.website", stringPtrToString(m.Organization.Website), stringPtrToString(p.Organization.Website))
 	}
 	return diffs
+}
+
+// memberVerifyDiffs compares the member re-read after a write with the sent
+// payload, ignoring what committee-service enrichment may set itself: the
+// username (resolved from the email) and a first or last name the payload
+// left empty.
+func memberVerifyDiffs(m *committeeservice.CommitteeMemberFullWithReadonlyAttributes, p *committeeservice.UpdateCommitteeMemberPayload) []string {
+	expected := *p
+	expected.Username = m.Username
+	if stringPtrToString(p.FirstName) == "" {
+		expected.FirstName = m.FirstName
+	}
+	if stringPtrToString(p.LastName) == "" {
+		expected.LastName = m.LastName
+	}
+	return memberPayloadDiffs(m, &expected)
 }
 
 // backfillMemberDataOpts configures a run.
@@ -598,7 +617,8 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 	for _, c := range changes {
 		c.field.set(payload, c.value)
 	}
-	payload.SkipEnrichment = true
+	// No SkipEnrichment: committee-service would then store the member
+	// without its avatar (the payload cannot carry one).
 	payload.IfMatch = stringToStringPtr(etag)
 
 	// Pace on the run context, not the per-member read timeout, so a low
@@ -651,7 +671,7 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 		}
 		return withFields(memberDataFail("verify_read", err))
 	}
-	if diffs := memberPayloadDiffs(after, payload); len(diffs) > 0 {
+	if diffs := memberVerifyDiffs(after, payload); len(diffs) > 0 {
 		return withFields(memberDataFail("verify_mismatch", fmt.Errorf("fields differ after write: %s", strings.Join(diffs, ","))))
 	}
 	return withFields(memberDataOutcome{kind: memberDataUpdated})

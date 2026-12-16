@@ -9,9 +9,10 @@
 # Per member: read the v2 member and its ETag, read its v1
 # platform-community__c row through the record-sfid mapping, and, when a
 # selected field differs, send the current v2 record with only that field
-# changed (If-Match, SkipEnrichment), then re-read to verify. By default a
-# field is filled only when v2 is empty; --overwrite also replaces a v2 value
-# that differs. An empty v1 value never clears v2.
+# changed (If-Match; committee-service enriches the write, which keeps the
+# avatar), then re-read to verify. By default a field is filled only when v2
+# is empty; --overwrite also replaces a v2 value that differs. An empty v1
+# value never clears v2.
 #
 # Attribution: the write is made by this helper's own service client
 # (<client_id>@clients), not by the v1 row's last editor. committee-service

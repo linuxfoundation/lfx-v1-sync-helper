@@ -126,8 +126,11 @@ type mdTest struct {
 	// corruptAfterUpdate changes the stored member after an update so the
 	// verify read differs.
 	corruptAfterUpdate bool
-	waits              int
-	readWaits          int
+	// afterUpdate, when set, edits the stored member after an update, as
+	// committee-service enrichment would.
+	afterUpdate func(m *committeeservice.CommitteeMemberFullWithReadonlyAttributes)
+	waits       int
+	readWaits   int
 	// noETag makes the member read return no ETag.
 	noETag bool
 }
@@ -194,6 +197,9 @@ func setupMemberDataTest(t *testing.T) *mdTest {
 			applyPayload(m, p)
 			if mt.corruptAfterUpdate {
 				m.JobTitle = strp("changed by someone else")
+			}
+			if mt.afterUpdate != nil {
+				mt.afterUpdate(m)
 			}
 			mt.etags[p.MemberUID]++
 			return cloneMember(t, m), nil
@@ -395,8 +401,10 @@ func TestBackfillMemberData_FullReplaceEcho(t *testing.T) {
 	if got := stringPtrToString(p.Voting.StartDate); got != "2020-05-01" {
 		t.Errorf("voting start date = %q, want the v1 date", got)
 	}
-	if !p.SkipEnrichment {
-		t.Error("SkipEnrichment = false, want true")
+	// SkipEnrichment would make committee-service clear the stored avatar,
+	// which the payload cannot carry.
+	if p.SkipEnrichment {
+		t.Error("SkipEnrichment = true, want false")
 	}
 	if got := stringPtrToString(p.IfMatch); got != "1" {
 		t.Errorf("If-Match = %q, want the fetched ETag", got)
@@ -636,6 +644,49 @@ func TestBackfillMemberData_VerifyMismatch(t *testing.T) {
 	res := mt.run(mt.opts(mdTarget(1)))
 	if res.failed["verify_mismatch"] != 1 {
 		t.Fatalf("failed = %v, want verify_mismatch", res.failed)
+	}
+}
+
+// TestBackfillMemberData_VerifyAllowsEnrichment checks that verify accepts
+// what committee-service enrichment sets on an update (the username, and a
+// name the payload left empty) and still catches any other change.
+func TestBackfillMemberData_VerifyAllowsEnrichment(t *testing.T) {
+	type member = committeeservice.CommitteeMemberFullWithReadonlyAttributes
+	tests := []struct {
+		name       string
+		before     func(m *member)
+		after      func(m *member)
+		wantFailed string
+	}{
+		{name: "username resolved from email", after: func(m *member) { m.Username = strp("enriched-user") }},
+		{name: "username cleared", after: func(m *member) { m.Username = nil }},
+		{name: "empty first name filled", before: func(m *member) { m.FirstName = strp("") },
+			after: func(m *member) { m.FirstName = strp("Enriched") }},
+		{name: "empty last name filled", before: func(m *member) { m.LastName = nil },
+			after: func(m *member) { m.LastName = strp("Enriched") }},
+		{name: "sent first name changed", after: func(m *member) { m.FirstName = strp("Other") }, wantFailed: "verify_mismatch"},
+		{name: "voting start date not written", after: func(m *member) { m.Voting.StartDate = nil }, wantFailed: "verify_mismatch"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mt := setupMemberDataTest(t)
+			m := mdFullMember(1)
+			if tc.before != nil {
+				tc.before(m)
+			}
+			mt.addMember(1, m, nil)
+			mt.afterUpdate = tc.after
+			res := mt.run(mt.opts(mdTarget(1)))
+			if tc.wantFailed != "" {
+				if res.failed[tc.wantFailed] != 1 {
+					t.Fatalf("failed = %v, want %s", res.failed, tc.wantFailed)
+				}
+				return
+			}
+			if res.updated != 1 || res.failures() != 0 {
+				t.Fatalf("result = %+v, want one update", res)
+			}
+		})
 	}
 }
 
