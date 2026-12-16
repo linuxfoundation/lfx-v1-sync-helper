@@ -428,6 +428,17 @@ func TestLookupV1MemberOrg(t *testing.T) {
 			want:       &V1Organization{ID: sparseOrgID1, Name: "Example Org", Domain: "example.com"},
 		},
 		{
+			name: "a replacement matched by website without a primary domain keeps the matched domain",
+			sfid: sparseOrgID1,
+			rows: map[string]*accountRow{
+				sparseOrgID1: sparseAccount(testAccountRow(sparseOrgID1, "Example Org", "example.com", accountLive)),
+				b2bOrgID1:    withWebsite(testAccountRow(b2bOrgID1, "Example Org Inc", "", accountLive), "https://www.example.com"),
+			},
+			b2b:        []string{b2bOrgID1},
+			wantSearch: "example.com",
+			want:       &V1Organization{ID: b2bOrgID1, Name: "Example Org Inc", Domain: "example.com"},
+		},
+		{
 			name: "a B2B match of another record type is skipped for the next",
 			sfid: sparseOrgID1,
 			rows: map[string]*accountRow{

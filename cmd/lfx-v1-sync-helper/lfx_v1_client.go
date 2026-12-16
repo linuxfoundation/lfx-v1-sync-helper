@@ -688,6 +688,13 @@ func lookupV1MemberOrg(ctx context.Context, sfid string) (*V1Organization, error
 			org, err := lookupV1Org(ctx, b2bSFID)
 			switch {
 			case err == nil:
+				// The replacement may match through its website with no
+				// account_domain__c. Keep the matched domain as its website,
+				// so the member still has one if committee-service clears an
+				// id that is not a b2b_org.
+				if strings.TrimSpace(org.Domain) == "" {
+					org.Domain = domain
+				}
 				log.With("replacement_account_sfid", b2bSFID).
 					InfoContext(ctx, "v1 account has no B2B account; using the B2B-backed account with the same domain")
 				return org, nil
