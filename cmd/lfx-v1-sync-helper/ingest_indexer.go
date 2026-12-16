@@ -1401,9 +1401,9 @@ func resolveOrgIDFromEventData(ctx context.Context, data map[string]any) (string
 
 // Org resolution runs under its own deadline (orgResolutionContext), so a
 // hung Organization Service POST (v1HTTPClient has no client timeout) or a
-// slow replica cannot use up the handler's committeeEventsProcessingTimeout
-// and leave no time for the member write that follows, which the
-// final-delivery fallback still needs.
+// slow v1 platform database cannot use up the handler's
+// committeeEventsProcessingTimeout and leave no time for the member write
+// that follows, which the final-delivery fallback still needs.
 var (
 	// orgResolutionTimeout caps one org resolution.
 	orgResolutionTimeout = 25 * time.Second
@@ -1464,8 +1464,8 @@ type orgResolutionMemo struct {
 // resolves each organization once. A sync operation resolves the same member
 // organization several times (create payload, fingerprints, recovery PATCH),
 // and a lookup that misses an org this operation just created through the
-// Organization Service, because the v1 replica has not caught up, would
-// create another one.
+// Organization Service, because the org is not yet visible in the v1
+// platform database, would create another one.
 func withOrgResolutionMemo(ctx context.Context) context.Context {
 	return context.WithValue(ctx, orgResolutionMemoKey{}, &orgResolutionMemo{ids: map[orgResolutionKey]string{}})
 }

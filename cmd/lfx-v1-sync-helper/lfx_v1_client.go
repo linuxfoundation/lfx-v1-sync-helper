@@ -44,17 +44,18 @@ import (
 var (
 	v1HTTPClient *http.Client
 
-	// errV1OrgCreateFailed marks a failed org create after a replica search
-	// miss. The Organization Service rejects a website or name it already
-	// holds, so the retry must wait long enough for the replica to catch up.
+	// errV1OrgCreateFailed marks a failed org create after a search miss in
+	// the v1 platform database. The Organization Service rejects a website or
+	// name it already holds, so the retry must wait long enough for an org
+	// created by an earlier delivery to become visible in that database.
 	// The committee-events consumer retries it with a delayed NAK.
 	errV1OrgCreateFailed = errors.New("org create failed")
 
 	// errV1OrgCreateConflict marks an org create the Organization Service
 	// rejected with 409 Conflict (other than a concurrent create of the same
 	// org) when the re-search (findV1OrgAfterCreateConflict) then found no
-	// account. It is always wrapped together with errV1OrgCreateFailed. A
-	// replica that has not caught up with an org created by an earlier
+	// account. It is always wrapped together with errV1OrgCreateFailed. A v1
+	// platform database that does not yet show an org created by an earlier
 	// delivery looks the same as a name or website held by an account the
 	// re-search cannot see, so it is retried like any failed create; on the
 	// final delivery the member is synced without an organization instead

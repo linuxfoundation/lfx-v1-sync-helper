@@ -252,8 +252,9 @@ func TestResolveOrgIDFromEventData_keepsSFID(t *testing.T) {
 }
 
 // TestResolveOrgIDFromEventData_memoReusesCreatedOrg verifies that within one
-// sync operation an org created on a replica miss is reused, instead of a
-// second miss (replica not caught up) creating another org.
+// sync operation an org created on a search miss is reused, instead of a
+// second miss (the new org not yet visible in the v1 platform database)
+// creating another org.
 func TestResolveOrgIDFromEventData_memoReusesCreatedOrg(t *testing.T) {
 	h := setupSyncTest(t, 201, `{"ID":"001000000000009AAA","Name":"Acme"}`)
 	orig := searchV1B2CAccountByDomainFn
