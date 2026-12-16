@@ -200,6 +200,25 @@ class DetectMemberContactDriftTests(unittest.TestCase):
         self.assertEqual(rows[uid(2)]["status"], "forward_mapping_missing")
         self.assertEqual(rows[uid(3)]["status"], "contact_drift_merge")
 
+    def test_malformed_forward_mapping_is_not_actionable(self):
+        # handleCommitteeMemberUpdate takes its create path for a colon-form
+        # value that is not exactly "<committee>:<member>" with a member UID.
+        committee_uid = uid(999)
+        v1_rows = dict([v1(rec(1), NEW), v1(rec(2), NEW)])
+        mappings = {
+            REVERSE + uid(1): f"{PROJECT}:{COMMITTEE}:{OLD}",
+            COMPANION + uid(1): rec(1),
+            FORWARD + rec(1): f"{committee_uid}:extra:{uid(1)}",
+            REVERSE + uid(2): f"{PROJECT}:{COMMITTEE}:{OLD}",
+            COMPANION + uid(2): rec(2),
+            FORWARD + rec(2): f"{committee_uid}:",
+        }
+        rows = {
+            r["member_uid"]: r for r in compare(v1_rows, {OLD: (NEW, "1")}, mappings)
+        }
+        self.assertEqual(rows[uid(1)]["status"], "forward_mapping_missing")
+        self.assertEqual(rows[uid(2)]["status"], "forward_mapping_missing")
+
     def test_tombstoned_forward_mapping_is_not_actionable(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "mappings.csv"

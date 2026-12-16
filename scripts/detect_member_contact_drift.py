@@ -212,6 +212,11 @@ def compare(v1_rows, merges, mappings, contacts=None, v2_members=None):
             continue
         record = normalize_sfid(key[len(FORWARD_PREFIX) :])
         committee_uid, _, member_uid = value.rpartition(":")
+        if value.count(":") > 1 or not member_uid:
+            # handleCommitteeMemberUpdate accepts only "<committee>:<member>"
+            # or a bare member UID; anything else takes its create path, so
+            # the key does not name an owner (forward_mapping_missing).
+            continue
         forward_by_member[member_uid].append(record)
         owner_by_record[record] = member_uid
         if committee_uid:
