@@ -763,8 +763,92 @@ func TestCommitteeMembersEqualVotingNone(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := committeeMembersEqual(current(tt.current), update(tt.update)); got != tt.wantEqual {
+			if got := committeeMembersEqual(current(tt.current), update(tt.update), false); got != tt.wantEqual {
 				t.Errorf("committeeMembersEqual = %v, want %v", got, tt.wantEqual)
+			}
+		})
+	}
+}
+
+// TestCommitteeMembersEqualOrganizationID covers the organization id
+// comparison: an id-only replacement of a sparse account by its B2B-backed
+// twin is a change, while the id of a sparse account that committee-service
+// cleared is not.
+func TestCommitteeMembersEqualOrganizationID(t *testing.T) {
+	const (
+		b2bID    = "001000000000001AAA"
+		otherID  = "001000000000002AAA"
+		sparseID = "lfSparse0000000009"
+	)
+	email := "member@example.com"
+	org := func(id string) *struct {
+		ID      *string
+		Name    *string
+		Website *string
+	} {
+		o := &struct {
+			ID      *string
+			Name    *string
+			Website *string
+		}{Name: sptr("Example Org"), Website: sptr("https://example.com")}
+		if id != "" {
+			o.ID = sptr(id)
+		}
+		return o
+	}
+
+	tests := []struct {
+		name      string
+		currentID string
+		updateID  string
+		replaced  bool
+		wantEqual bool
+	}{
+		{"same id", b2bID, b2bID, false, true},
+		{"15-char id equals 18-char id", b2bID, b2bID[:15], false, true},
+		{"update without id", b2bID, "", false, true},
+		{"cleared sparse id is not a change", "", sparseID, false, true},
+		{"B2B replacement of a cleared id", "", b2bID, true, false},
+		{"another stored account", b2bID, otherID, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			current := &committeeservice.CommitteeMemberFullWithReadonlyAttributes{Email: &email, Organization: org(tt.currentID)}
+			update := &committeeservice.UpdateCommitteeMemberPayload{Email: email, Organization: org(tt.updateID)}
+			if got := committeeMembersEqual(current, update, tt.replaced); got != tt.wantEqual {
+				t.Errorf("committeeMembersEqual = %v, want %v", got, tt.wantEqual)
+			}
+		})
+	}
+}
+
+// TestMemberOrgIDReplaced verifies that only an organization id other than
+// the record's account__c counts as a replacement.
+func TestMemberOrgIDReplaced(t *testing.T) {
+	const b2bID = "001000000000001AAA"
+	payload := func(id *string) *committeeservice.UpdateCommitteeMemberPayload {
+		return &committeeservice.UpdateCommitteeMemberPayload{Organization: &struct {
+			ID      *string
+			Name    *string
+			Website *string
+		}{ID: id}}
+	}
+	tests := []struct {
+		name    string
+		payload *committeeservice.UpdateCommitteeMemberPayload
+		account any
+		want    bool
+	}{
+		{"no organization", &committeeservice.UpdateCommitteeMemberPayload{}, b2bID, false},
+		{"no id", payload(nil), b2bID, false},
+		{"id is account__c", payload(sptr(b2bID)), b2bID, false},
+		{"id is 18-char account__c", payload(sptr(b2bID)), b2bID[:15], false},
+		{"id replaces a sparse account", payload(sptr(b2bID)), "lfSparse0000000009", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := memberOrgIDReplaced(tt.payload, map[string]any{"account__c": tt.account}); got != tt.want {
+				t.Errorf("memberOrgIDReplaced = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -808,7 +892,7 @@ func TestPreserveUnsetVotingStatus(t *testing.T) {
 			if gotStatus != tt.wantStatus {
 				t.Errorf("update voting status = %q, want %q", gotStatus, tt.wantStatus)
 			}
-			if got := committeeMembersEqual(current, update); got != tt.wantEqual {
+			if got := committeeMembersEqual(current, update, false); got != tt.wantEqual {
 				t.Errorf("committeeMembersEqual = %v, want %v", got, tt.wantEqual)
 			}
 		})

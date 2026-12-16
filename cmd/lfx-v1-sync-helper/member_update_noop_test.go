@@ -465,6 +465,70 @@ func TestSyncCommitteeMemberUpdateToV1NoopAfterRecentWrite(t *testing.T) {
 	}
 }
 
+// TestSyncCommitteeMemberUpdateToV1SparseTwinAfterRecentWrite verifies that
+// a recent PATCH, which bypasses the no-op check, does not also bypass the
+// sparse-twin drop: the organization is still left out of the next PATCH,
+// using the record read from the v1 platform database.
+func TestSyncCommitteeMemberUpdateToV1SparseTwinAfterRecentWrite(t *testing.T) {
+	const sparseID = "lfSparse0000000009"
+	tests := []struct {
+		name    string
+		dbErr   error
+		dbRow   func(map[string]any)
+		missing bool
+		wantOrg bool
+	}{
+		{name: "database holds the sparse account"},
+		{name: "database read error keeps the organization", dbErr: errors.New("connection refused"), wantOrg: true},
+		{name: "record missing keeps the organization", missing: true, wantOrg: true},
+		{name: "record of another committee keeps the organization", dbRow: func(r map[string]any) { r["collaboration_name__c"] = "a0B000000000002AAA" }, wantOrg: true},
+		{name: "database account already changed keeps the organization", dbRow: func(r map[string]any) { r["account__c"] = "001000000000002AAA" }, wantOrg: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := setupSyncTest(t, http.StatusOK, `{}`)
+			lookupV1MemberOrgFn = func(_ context.Context, sfid string) (*V1Organization, error) {
+				if sfid == sparseID {
+					return &V1Organization{ID: testMemberOrgSFID, Name: "Example Org"}, nil
+				}
+				return &V1Organization{ID: sfid, Name: "Other Org"}, nil
+			}
+			readV1CommitteeMemberRecordFn = func(_ context.Context, recordSFID string) (map[string]any, error) {
+				if recordSFID != noopRecordSFID {
+					t.Errorf("database read of record %q, want %q", recordSFID, noopRecordSFID)
+				}
+				if tt.dbErr != nil || tt.missing {
+					return nil, tt.dbErr
+				}
+				row := map[string]any{
+					"sfid":                  noopRecordSFID,
+					"collaboration_name__c": noopCommitteeSFID,
+					"contact_name__c":       noopContactSFID,
+					"account__c":            sparseID,
+				}
+				if tt.dbRow != nil {
+					tt.dbRow(row)
+				}
+				return row, nil
+			}
+			h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+			record := noopMemberRecord()
+			record["account__c"] = sparseID
+			seedNoopMemberRecord(t, h, record)
+			if err := recordV1CommitteeMemberWrite(t.Context(), noopMemberUID); err != nil {
+				t.Fatal(err)
+			}
+
+			runNoopMemberUpdate(t, h, noopMemberEventData(t))
+			assertNoopRequests(t, h, true)
+			_, hasOrg := h.recordedRequests()[0].Body["OrganizationID"]
+			if hasOrg != tt.wantOrg {
+				t.Fatalf("PATCH body has OrganizationID = %v, want %v: %+v", hasOrg, tt.wantOrg, h.recordedRequests()[0].Body)
+			}
+		})
+	}
+}
+
 // TestRecentV1CommitteeMemberWrite covers the freshness window of the
 // recorded member write and its fail-closed cases.
 func TestRecentV1CommitteeMemberWrite(t *testing.T) {

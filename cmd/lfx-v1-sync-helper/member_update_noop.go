@@ -51,9 +51,12 @@ const v1MemberWriteFreshness = v1StaffWriteFreshness
 // When the record is read, an OrganizationID that only stands for the
 // record's sparse account__c is dropped from payload first
 // (dropSparseTwinOrganizationID), so it neither makes the PATCH differ nor
-// rewrites the v1 account when another field does.
+// rewrites the v1 account when another field does. While an earlier PATCH
+// is recent, the replica may not show its account__c, so the record is read
+// from the v1 platform database instead, for that drop only.
 func v1CommitteeMemberPatchIsNoop(ctx context.Context, log *slog.Logger, memberUID, committeeSFID, memberSFID, recordSFID string, payload *projectServiceCommitteeMemberUpdate, votingUnset bool) bool {
-	if recentV1CommitteeMemberWrite(ctx, log, memberUID) {
+	recent := recentV1CommitteeMemberWrite(ctx, log, memberUID)
+	if recent && payload.OrganizationID == "" {
 		return false
 	}
 	if recordSFID == "" {
@@ -64,6 +67,11 @@ func v1CommitteeMemberPatchIsNoop(ctx context.Context, log *slog.Logger, memberU
 		return false
 	}
 	log = log.With("record_sfid", recordSFID)
+
+	if recent {
+		dropSparseTwinOrganizationIDFromDB(ctx, log, recordSFID, committeeSFID, memberSFID, payload)
+		return false
+	}
 
 	if v1KV == nil {
 		log.DebugContext(ctx, "v1-objects KV unavailable, sending PATCH without no-op check")
@@ -124,6 +132,31 @@ func dropSparseTwinOrganizationID(ctx context.Context, log *slog.Logger, record 
 	log.With("account_sfid", v1Account, "organization_id", payload.OrganizationID).
 		InfoContext(ctx, "v2 organization is the B2B-backed account for the v1 member's sparse account, leaving the v1 account unchanged")
 	payload.OrganizationID = ""
+}
+
+// readV1CommitteeMemberRecordFn is dbReadCommitteeMemberRecord. Tests may
+// replace it.
+var readV1CommitteeMemberRecordFn = dbReadCommitteeMemberRecord
+
+// dropSparseTwinOrganizationIDFromDB is dropSparseTwinOrganizationID on the
+// member record read from the v1 platform database rather than the
+// v1-objects replica, which may not yet show a recent PATCH. A read error, a
+// missing or deleted record, or a record of another committee or member
+// leaves the payload unchanged.
+func dropSparseTwinOrganizationIDFromDB(ctx context.Context, log *slog.Logger, recordSFID, committeeSFID, memberSFID string, payload *projectServiceCommitteeMemberUpdate) {
+	if payload.OrganizationID == "" {
+		return
+	}
+	record, err := readV1CommitteeMemberRecordFn(ctx, recordSFID)
+	if err != nil {
+		log.With(errKey, err).WarnContext(ctx, "failed to read v1 committee member record from the database, keeping organization in PATCH")
+		return
+	}
+	if record == nil || !v1MemberRecordMatches(record, committeeSFID, memberSFID) {
+		log.DebugContext(ctx, "v1 committee member record missing or not this member in the database, keeping organization in PATCH")
+		return
+	}
+	dropSparseTwinOrganizationID(ctx, log, record, payload)
 }
 
 // v1CommitteeMemberWriteKey is the v1-mappings key recording when this

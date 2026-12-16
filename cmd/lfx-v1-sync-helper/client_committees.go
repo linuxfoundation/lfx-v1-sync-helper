@@ -216,7 +216,11 @@ func fetchCommitteeMember(ctx context.Context, committeeUID, memberUID string) (
 // indexer-echo marker they wrote before this call — otherwise the marker
 // silences the next legitimate v2 committee-member update within the freshness
 // window.
-func updateCommitteeMember(ctx context.Context, payload *committeeservice.UpdateCommitteeMemberPayload, v1Principal string) (bool, error) {
+//
+// orgIDReplaced reports that the payload's organization id is not the v1
+// account__c but the B2B-backed account lookupV1MemberOrg replaced a sparse
+// one with (see committeeMembersEqual).
+func updateCommitteeMember(ctx context.Context, payload *committeeservice.UpdateCommitteeMemberPayload, v1Principal string, orgIDReplaced bool) (bool, error) {
 	// Fetch current committee member for comparison.
 	currentMember, etag, err := fetchCommitteeMember(ctx, payload.UID, payload.MemberUID)
 	if err != nil {
@@ -226,7 +230,7 @@ func updateCommitteeMember(ctx context.Context, payload *committeeservice.Update
 	preserveUnsetVotingStatus(currentMember, payload)
 
 	// Check if member has changes (basic comparison).
-	memberChanged := !committeeMembersEqual(currentMember, payload)
+	memberChanged := !committeeMembersEqual(currentMember, payload, orgIDReplaced)
 
 	if !memberChanged {
 		return false, nil
@@ -325,7 +329,15 @@ func preserveUnsetVotingStatus(current *committeeservice.CommitteeMemberFullWith
 }
 
 // committeeMembersEqual compares a committee member with an update payload for equality.
-func committeeMembersEqual(current *committeeservice.CommitteeMemberFullWithReadonlyAttributes, update *committeeservice.UpdateCommitteeMemberPayload) bool {
+//
+// The organization id is compared only when the update sets one: it differs
+// when the current id is set and is another account, or when the current id
+// is empty and orgIDReplaced. committee-service clears an id that is not a
+// b2b_org, so the id of a sparse account is never stored and an empty
+// current id against it is not a change. A B2B-backed replacement for one
+// (orgIDReplaced) is stored, and may carry the same name and website as the
+// sparse account, so it must reach v2 even when nothing else changed.
+func committeeMembersEqual(current *committeeservice.CommitteeMemberFullWithReadonlyAttributes, update *committeeservice.UpdateCommitteeMemberPayload, orgIDReplaced bool) bool {
 	// Compare basic fields.
 	if stringPtrToString(current.Username) != stringPtrToString(update.Username) ||
 		stringPtrToString(current.Email) != update.Email ||
@@ -371,7 +383,8 @@ func committeeMembersEqual(current *committeeservice.CommitteeMemberFullWithRead
 	// Compare organization information.
 	if current.Organization != nil && update.Organization != nil {
 		if stringPtrToString(current.Organization.Name) != stringPtrToString(update.Organization.Name) ||
-			stringPtrToString(current.Organization.Website) != stringPtrToString(update.Organization.Website) {
+			stringPtrToString(current.Organization.Website) != stringPtrToString(update.Organization.Website) ||
+			committeeMemberOrgIDChanged(stringPtrToString(current.Organization.ID), stringPtrToString(update.Organization.ID), orgIDReplaced) {
 			return false
 		}
 	} else if current.Organization != update.Organization {
@@ -379,4 +392,15 @@ func committeeMembersEqual(current *committeeservice.CommitteeMemberFullWithRead
 	}
 
 	return true
+}
+
+// committeeMemberOrgIDChanged reports whether an update's organization id
+// changes the member's current one (see committeeMembersEqual). Ids compare
+// with 15-char Salesforce ids expanded to 18 (normalizeAccountSFID).
+func committeeMemberOrgIDChanged(currentID, updateID string, orgIDReplaced bool) bool {
+	currentID, updateID = normalizeAccountSFID(currentID), normalizeAccountSFID(updateID)
+	if updateID == "" || currentID == updateID {
+		return false
+	}
+	return currentID != "" || orgIDReplaced
 }

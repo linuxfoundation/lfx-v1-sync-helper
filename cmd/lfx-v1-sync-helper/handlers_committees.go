@@ -1055,7 +1055,7 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 		writePendingMarker(ctx, markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, existingMemberUID)
 
 		var memberMutated bool
-		memberMutated, err = updateCommitteeMember(ctx, payload, v1Principal)
+		memberMutated, err = updateCommitteeMember(ctx, payload, v1Principal, memberOrgIDReplaced(payload, v1Data))
 		if !memberMutated {
 			deletePendingMarker(ctx, markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, existingMemberUID)
 		}
@@ -1392,6 +1392,17 @@ func applyRowNames(row *mergedUserRow, firstName, lastName **string) {
 		ln := row.LastName.String
 		*lastName = &ln
 	}
+}
+
+// memberOrgIDReplaced reports whether the update payload's organization id
+// is not the record's account__c, i.e. lookupV1MemberOrg replaced a sparse
+// account with its B2B-backed twin.
+func memberOrgIDReplaced(payload *committeeservice.UpdateCommitteeMemberPayload, v1Data map[string]any) bool {
+	if payload == nil || payload.Organization == nil || payload.Organization.ID == nil {
+		return false
+	}
+	accountSFID, _ := v1Data["account__c"].(string)
+	return normalizeAccountSFID(*payload.Organization.ID) != normalizeAccountSFID(accountSFID)
 }
 
 // mapV1DataToCommitteeMemberUpdatePayload converts v1 platform-community__c data to an UpdateCommitteeMemberPayload.

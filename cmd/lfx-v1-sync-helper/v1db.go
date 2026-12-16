@@ -824,6 +824,43 @@ func countQualifyingAlternateEmails(rows []alternateEmailRow) (qualifying int, s
 	return qualifying, sawPrimary
 }
 
+// dbReadCommitteeMemberRecord reads the sfid, collaboration_name__c,
+// contact_name__c and account__c columns of a live platform.community__c
+// row, as a record map like a v1-objects value. Returns (nil, nil) when the
+// row is missing or deleted.
+func dbReadCommitteeMemberRecord(ctx context.Context, recordSFID string) (map[string]any, error) {
+	if v1DB == nil {
+		return nil, errors.New("v1 platform database is not initialized")
+	}
+	if recordSFID == "" {
+		return nil, nil
+	}
+	qCtx, cancel := withQueryTimeout(ctx)
+	defer cancel()
+	var row struct {
+		SFID      sql.NullString `bun:"sfid"`
+		Committee sql.NullString `bun:"collaboration_name__c"`
+		Contact   sql.NullString `bun:"contact_name__c"`
+		AccountID sql.NullString `bun:"account__c"`
+	}
+	err := v1DB.NewRaw(`SELECT sfid, collaboration_name__c, contact_name__c, account__c
+FROM platform.community__c
+WHERE sfid = ? AND NOT COALESCE(isdeleted, false)
+LIMIT 1`, recordSFID).Scan(qCtx, &row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to query committee member record: %w", err)
+	}
+	return map[string]any{
+		"sfid":                  row.SFID.String,
+		"collaboration_name__c": row.Committee.String,
+		"contact_name__c":       row.Contact.String,
+		"account__c":            row.AccountID.String,
+	}, nil
+}
+
 // dbListCommitteeMemberRecordSFIDs returns the record SFIDs of every
 // platform.community__c row on the given committees that is not deleted in
 // v1, for --backfill-committee-members --committee (scoped reads).
