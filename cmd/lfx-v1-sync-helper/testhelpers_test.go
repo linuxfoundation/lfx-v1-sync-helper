@@ -76,6 +76,9 @@ func setupSyncTest(t *testing.T, status int, response string) *syncTestHarness {
 	origMemberCleanup := readMemberCleanupState
 	origLookupAccount, origMemberOrg := lookupLiveV1B2CAccountSFIDFn, lookupV1MemberOrgFn
 	origReadMemberRecord := readV1CommitteeMemberRecordFn
+	origAccountRow := lookupB2CAccountBySFIDFn
+	// No v1 platform database: accounts are missing unless a test stubs them.
+	lookupB2CAccountBySFIDFn = func(context.Context, string) (*accountRow, error) { return nil, nil }
 	// No v1 platform database: the record is missing unless a test stubs it.
 	readV1CommitteeMemberRecordFn = func(context.Context, string) (map[string]any, error) { return nil, nil }
 	// Every account resolves to itself unless a test stubs a replacement.
@@ -110,6 +113,7 @@ func setupSyncTest(t *testing.T, status int, response string) *syncTestHarness {
 		readMemberCleanupState = origMemberCleanup
 		lookupLiveV1B2CAccountSFIDFn, lookupV1MemberOrgFn = origLookupAccount, origMemberOrg
 		readV1CommitteeMemberRecordFn = origReadMemberRecord
+		lookupB2CAccountBySFIDFn = origAccountRow
 		mappingGetInitialBackoff, mappingPutInitialBackoff = origGetBackoff, origPutBackoff
 	})
 	return h

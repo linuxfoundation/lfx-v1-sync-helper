@@ -668,7 +668,7 @@ func syncMappedCommitteeMember(ctx context.Context, committeeUID, memberUID, rev
 		return memberFail("update_payload", err)
 	}
 	log := logger.With("member_uid", memberUID, "project_sfid", projectSFID, "committee_sfid", committeeSFID, "member_sfid", memberSFID)
-	noop, diffs := v1CommitteeMemberPatchCheck(ctx, log, memberUID, committeeSFID, memberSFID, recordSFID, &payload, votingUnset)
+	noop, diffs := v1CommitteeMemberPatchCheck(ctx, log, memberUID, committeeSFID, memberSFID, recordSFID, &payload, v2MemberOrgFromEventData(data), votingUnset)
 
 	if dryRun {
 		// A dry run never resolves the organization, so it compares every
@@ -701,11 +701,14 @@ func syncMappedCommitteeMember(ctx context.Context, committeeUID, memberUID, rev
 		return memberOrgFailure("update_payload", err)
 	}
 	payload.OrganizationID = orgID
-	// With every other field equal, the PATCH depends on the org alone. An
-	// unresolved org ("", including the conflict fallback) is omitted from
-	// the PATCH and leaves the v1 account untouched, so there is nothing to
-	// send.
-	if noop && (orgID == "" || v1CommitteeMemberPatchIsNoop(ctx, log, memberUID, committeeSFID, memberSFID, recordSFID, &payload, votingUnset)) {
+	// An unresolved org ("", including the conflict fallback) is omitted
+	// from the PATCH and leaves the v1 account untouched. A resolved one is
+	// checked again even when another field differs, because the check also
+	// leaves out an org that would only replace the v1 account with one v2
+	// does not hold apart from it (dropUnchangedV1Organization). With every
+	// other field equal, the PATCH then depends on the org alone.
+	orgNoop := orgID == "" || v1CommitteeMemberPatchIsNoop(ctx, log, memberUID, committeeSFID, memberSFID, recordSFID, &payload, v2MemberOrgFromEventData(data), votingUnset)
+	if noop && orgNoop {
 		return memberSyncOutcome{Outcome: memberSyncNoop}
 	}
 	// Org resolution can take most of orgResolutionTimeout; a v1 edit that

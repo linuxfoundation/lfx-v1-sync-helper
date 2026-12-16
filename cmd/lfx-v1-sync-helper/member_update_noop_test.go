@@ -529,6 +529,107 @@ func TestSyncCommitteeMemberUpdateToV1SparseTwinAfterRecentWrite(t *testing.T) {
 	}
 }
 
+// TestSyncCommitteeMemberUpdateToV1MirroredSparseOrganization is the round
+// trip of a member whose v1 account is a sparse account with no same-name
+// B2B twin: v1→v2 sends its own id, name and website, committee-service
+// clears the id, and a later v2 re-index carries only the name and website.
+// The domain search for that website picks another company's B2B-backed
+// account, which must not be PATCHed into v1.
+func TestSyncCommitteeMemberUpdateToV1MirroredSparseOrganization(t *testing.T) {
+	sparse := sparseAccount(withWebsite(testAccountRow(sparseOrgID1, "Example Org", "", accountLive), "https://example.com"))
+	other := withWebsite(testAccountRow(b2bOrgID1, "Victim Corp", "", accountLive), "https://example.com")
+	elsewhere := withWebsite(testAccountRow(b2bOrgID2, "Example Org", "", accountLive), "https://other.example")
+	rows := map[string]*accountRow{sparseOrgID1: sparse, b2bOrgID1: other, b2bOrgID2: elsewhere}
+
+	tests := []struct {
+		name          string
+		v2ID, v2Name  string
+		v2Website     string // "" uses the website v1→v2 sent
+		lookupErr     bool
+		recent        bool // an earlier PATCH is recent: the record is read from the database
+		record        func(map[string]any)
+		wantPatch     bool
+		wantOrg       string // OrganizationID in the PATCH body, "" for none
+		wantResolveTo string
+	}{
+		{name: "re-index of the mirrored account sends nothing", wantResolveTo: b2bOrgID1},
+		{name: "real change leaves the v1 account", record: func(r map[string]any) { r["title"] = "Manager" }, wantPatch: true, wantResolveTo: b2bOrgID1},
+		{name: "recent write still leaves the v1 account", recent: true, wantPatch: true, wantResolveTo: b2bOrgID1},
+		{name: "v2 name differs", v2Name: "Other Org", wantPatch: true, wantOrg: b2bOrgID1, wantResolveTo: b2bOrgID1},
+		{name: "v2 website differs", v2Website: "https://other.example", wantPatch: true, wantOrg: b2bOrgID2, wantResolveTo: b2bOrgID2},
+		{name: "event carries an id", v2ID: b2bOrgID1, wantPatch: true, wantOrg: b2bOrgID1, wantResolveTo: b2bOrgID1},
+		{name: "account lookup error", lookupErr: true, wantPatch: true, wantOrg: b2bOrgID1, wantResolveTo: b2bOrgID1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := setupSyncTest(t, http.StatusOK, `{}`)
+			lookupV1MemberOrgFn = lookupV1MemberOrg
+			lookupB2CAccountBySFIDFn = func(_ context.Context, sfid string) (*accountRow, error) {
+				return rows[sfid], nil
+			}
+			stubDomainCandidates(t, func(_ context.Context, domain string, _ []string) ([]accountRow, error) {
+				switch domain {
+				case "example.com":
+					return []accountRow{*sparse, *other}, nil
+				case "other.example":
+					return []accountRow{*elsewhere}, nil
+				}
+				return nil, nil
+			})
+
+			// v1→v2: no same-name twin, so the sparse account's own id,
+			// name and website are sent; committee-service clears the id.
+			v2Payload, err := mapV1DataToCommitteeMemberUpdatePayload(t.Context(), "cmt-uid", noopMemberUID, map[string]any{"account__c": sparseOrgID1})
+			if err != nil || v2Payload.Organization == nil || v2Payload.Organization.ID == nil || *v2Payload.Organization.ID != sparseOrgID1 ||
+				v2Payload.Organization.Name == nil || v2Payload.Organization.Website == nil {
+				t.Fatalf("v1→v2 organization = %+v, %v; want the sparse account", v2Payload, err)
+			}
+			org := map[string]any{"name": *v2Payload.Organization.Name, "website": *v2Payload.Organization.Website}
+			if tt.v2Name != "" {
+				org["name"] = tt.v2Name
+			}
+			if tt.v2Website != "" {
+				org["website"] = tt.v2Website
+			}
+			if tt.v2ID != "" {
+				org["id"] = tt.v2ID
+			}
+			data := noopMemberEventData(t)
+			data["organization"] = org
+			if got, err := resolveOrgIDFromEventData(t.Context(), data); err != nil || got != tt.wantResolveTo {
+				t.Fatalf("v2 organization resolves to %q, %v; want %q", got, err, tt.wantResolveTo)
+			}
+			if tt.lookupErr {
+				lookupB2CAccountBySFIDFn = func(context.Context, string) (*accountRow, error) {
+					return nil, errors.New("connection refused")
+				}
+			}
+
+			h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+			record := noopMemberRecord()
+			record["account__c"] = sparseOrgID1
+			if tt.record != nil {
+				tt.record(record)
+			}
+			seedNoopMemberRecord(t, h, record)
+			if tt.recent {
+				readV1CommitteeMemberRecordFn = func(context.Context, string) (map[string]any, error) { return record, nil }
+				if err := recordV1CommitteeMemberWrite(t.Context(), noopMemberUID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			runNoopMemberUpdate(t, h, data)
+			assertNoopRequests(t, h, tt.wantPatch)
+			if tt.wantPatch {
+				gotOrg, _ := h.recordedRequests()[0].Body["OrganizationID"].(string)
+				if gotOrg != tt.wantOrg {
+					t.Fatalf("PATCH OrganizationID = %q, want %q: %+v", gotOrg, tt.wantOrg, h.recordedRequests()[0].Body)
+				}
+			}
+		})
+	}
+}
+
 // TestRecentV1CommitteeMemberWrite covers the freshness window of the
 // recorded member write and its fail-closed cases.
 func TestRecentV1CommitteeMemberWrite(t *testing.T) {
