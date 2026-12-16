@@ -130,7 +130,11 @@ func dropSparseTwinOrganizationID(ctx context.Context, log *slog.Logger, record 
 	if !ok || v1Account == "" || sfidsEqual(v1Account, payload.OrganizationID) {
 		return
 	}
-	org, err := lookupV1MemberOrgFn(ctx, v1Account)
+	// Bounded like the org resolution that built the payload, so a slow
+	// domain search leaves time for the member write.
+	lookupCtx, cancel := orgResolutionContext(ctx)
+	org, err := lookupV1MemberOrgFn(lookupCtx, v1Account)
+	cancel()
 	if err != nil {
 		log.With(errKey, err, "account_sfid", v1Account).
 			DebugContext(ctx, "could not resolve v1 member account, keeping organization in PATCH")
@@ -150,9 +154,10 @@ var readV1CommitteeMemberRecordFn = dbReadCommitteeMemberRecord
 
 // dropSparseTwinOrganizationIDFromDB is dropSparseTwinOrganizationID on the
 // member record read from the v1 platform database rather than the
-// v1-objects replica, which may not yet show a recent PATCH. A read error, a
-// missing or deleted record, or a record of another committee or member
-// leaves the payload unchanged.
+// v1-objects replica, which may not yet show a recent PATCH. A read error
+// (including a read from a standby, which may lag the same way), a missing or
+// deleted record, or a record of another committee or member leaves the
+// payload unchanged.
 func dropSparseTwinOrganizationIDFromDB(ctx context.Context, log *slog.Logger, recordSFID, committeeSFID, memberSFID string, payload *projectServiceCommitteeMemberUpdate) {
 	if payload.OrganizationID == "" {
 		return

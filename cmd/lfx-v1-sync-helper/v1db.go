@@ -827,7 +827,8 @@ func countQualifyingAlternateEmails(rows []alternateEmailRow) (qualifying int, s
 // dbReadCommitteeMemberRecord reads the sfid, collaboration_name__c,
 // contact_name__c and account__c columns of a live platform.community__c
 // row, as a record map like a v1-objects value. Returns (nil, nil) when the
-// row is missing or deleted.
+// row is missing or deleted. A row read from a standby is an error: it may
+// lag a recent PATCH just as the v1-objects replica does.
 func dbReadCommitteeMemberRecord(ctx context.Context, recordSFID string) (map[string]any, error) {
 	if v1DB == nil {
 		return nil, errors.New("v1 platform database is not initialized")
@@ -838,12 +839,14 @@ func dbReadCommitteeMemberRecord(ctx context.Context, recordSFID string) (map[st
 	qCtx, cancel := withQueryTimeout(ctx)
 	defer cancel()
 	var row struct {
+		IsPrimary bool           `bun:"is_primary"`
 		SFID      sql.NullString `bun:"sfid"`
 		Committee sql.NullString `bun:"collaboration_name__c"`
 		Contact   sql.NullString `bun:"contact_name__c"`
 		AccountID sql.NullString `bun:"account__c"`
 	}
-	err := v1DB.NewRaw(`SELECT sfid, collaboration_name__c, contact_name__c, account__c
+	err := v1DB.NewRaw(`SELECT NOT pg_is_in_recovery() AS is_primary,
+  sfid, collaboration_name__c, contact_name__c, account__c
 FROM platform.community__c
 WHERE sfid = ? AND NOT COALESCE(isdeleted, false)
 LIMIT 1`, recordSFID).Scan(qCtx, &row)
@@ -852,6 +855,9 @@ LIMIT 1`, recordSFID).Scan(qCtx, &row)
 			return nil, nil
 		}
 		return nil, fmt.Errorf("failed to query committee member record: %w", err)
+	}
+	if !row.IsPrimary {
+		return nil, errors.New("committee member record read from a standby v1 database")
 	}
 	return map[string]any{
 		"sfid":                  row.SFID.String,
