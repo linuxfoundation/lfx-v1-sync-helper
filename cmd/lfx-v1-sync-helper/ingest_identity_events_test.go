@@ -73,7 +73,7 @@ func TestIdentityEventHandlerNakDelays(t *testing.T) {
 		{"retry later, first delivery", errIdentityRetryLater, 1, 2 * time.Second},
 		{"transient, second delivery", errors.New("v1 user-service returned 503"), 2, 10 * time.Second},
 		{"transient, third delivery", errors.New("timeout"), 3, 30 * time.Second},
-		{"retry later, fourth delivery", errIdentityRetryLater, 4, 30 * time.Second},
+		{"retry later, fourth delivery", errIdentityRetryLater, 4, time.Minute},
 		{"no metadata", errors.New("timeout"), 0, 2 * time.Second},
 	}
 	for _, tt := range tests {
@@ -103,57 +103,57 @@ func TestIdentityEventHandlerTermsWhenRetriesExhausted(t *testing.T) {
 	}
 }
 
-func TestIdentityEventHandlerRetriesUnavailableWithoutLimit(t *testing.T) {
-	unavailable := fmt.Errorf("%w: user-service returned status 503", errIdentityUnavailable)
-	tests := []struct {
-		name       string
-		err        error
-		deliveries uint64
-		want       time.Duration
-	}{
-		{"unavailable, third delivery", unavailable, 3, 30 * time.Second},
-		{"unavailable, fourth delivery", unavailable, 4, time.Minute},
-		{"unavailable, past the retry-later limit", unavailable, 5, 2 * time.Minute},
-		{"unavailable, capped", unavailable, 50, 5 * time.Minute},
-		{"handler deadline", fmt.Errorf("read v1 emails: %w", context.DeadlineExceeded), 9, 5 * time.Minute},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// maxDeliver 0: the chart leaves the consumer unlimited.
-			handler := newIdentityEventsIngestHandler(identityProcs(func(context.Context, identityEvent) error { return tt.err }), 0)
-			msg := newIdentityTestMsg(identitySubjectEmailAdded, testIdentityEnvelope, tt.deliveries)
-			handler(msg)
-			if !msg.nacked || msg.acked || msg.termed {
-				t.Fatalf("want NAK only, got acked=%v nacked=%v termed=%v", msg.acked, msg.nacked, msg.termed)
-			}
-			if msg.nakDelay != tt.want {
-				t.Fatalf("nak delay = %v, want %v", msg.nakDelay, tt.want)
-			}
-		})
-	}
-}
-
-func TestIdentityEventHandlerBoundsNonUnavailableRetries(t *testing.T) {
+// TestIdentityEventHandlerBoundsEveryRetryableError pins the review decision
+// behind #254: nothing is retried without a limit. The consumer is ordered
+// (MaxAckPending 1), so an endless retry of one event stops identity sync for
+// every user and ages the events behind it out of the stream.
+func TestIdentityEventHandlerBoundsEveryRetryableError(t *testing.T) {
 	for name, err := range map[string]error{
-		"retry later":  errIdentityRetryLater,
-		"v1 400":       errors.New("get v1 user: user-service returned status 400"),
-		"unclassified": errors.New("decode v1 user: unexpected end of JSON input"),
+		"retry later":              errIdentityRetryLater,
+		"v1 400 (database error)":  errors.New("get v1 user: user-service returned status 400"),
+		"v1 503":                   errors.New("patch v1 emails: user-service returned status 503"),
+		"user-service transport":   errors.New("send user-service request: connection refused"),
+		"auth service unavailable": errors.New("user_account.read is unavailable"),
+		"v1 database error":        errors.New("resolve v1 user: dial tcp: i/o timeout"),
+		"handler deadline":         fmt.Errorf("read v1 emails: %w", context.DeadlineExceeded),
+		"unclassified":             errors.New("decode v1 user: unexpected end of JSON input"),
 	} {
 		t.Run(name, func(t *testing.T) {
+			// maxDeliver 0: the bound holds even if the chart leaves the
+			// consumer unlimited.
 			handler := newIdentityEventsIngestHandler(identityProcs(func(context.Context, identityEvent) error { return err }), 0)
-			msg := newIdentityTestMsg(identitySubjectEmailAdded, testIdentityEnvelope, identityRetryLaterMaxDeliveries)
+			msg := newIdentityTestMsg(identitySubjectEmailAdded, testIdentityEnvelope, identityRetryMaxDeliveries)
 			handler(msg)
 			if !msg.termed || msg.acked || msg.nacked || msg.termReason != "retries exhausted" {
 				t.Fatalf("want Term on delivery %d, got acked=%v nacked=%v termed=%v reason=%q",
-					identityRetryLaterMaxDeliveries, msg.acked, msg.nacked, msg.termed, msg.termReason)
+					identityRetryMaxDeliveries, msg.acked, msg.nacked, msg.termed, msg.termReason)
 			}
 		})
 	}
 }
 
-func TestIdentityEventHandlerConsumerMaxDeliverStillTerminatesUnavailable(t *testing.T) {
+// TestIdentityEventHandlerRetryScheduleDelaysAtMostFourMinutes checks that the
+// four retries of a failing event hold the head of the ordered consumer for
+// about four minutes, not longer.
+func TestIdentityEventHandlerRetryScheduleDelaysAtMostFourMinutes(t *testing.T) {
+	var total time.Duration
+	for delivery := uint64(1); delivery < identityRetryMaxDeliveries; delivery++ {
+		total += identityRetryDelay(delivery)
+	}
+	if want := 2*time.Second + 10*time.Second + 30*time.Second + time.Minute; total != want {
+		t.Fatalf("retry schedule = %v, want %v", total, want)
+	}
+	if total > 4*time.Minute {
+		t.Fatalf("retry schedule %v exceeds the four minutes the review allows", total)
+	}
+	if got := identityRetryDelay(99); got != time.Minute {
+		t.Fatalf("delay past the schedule = %v, want the last delay %v", got, time.Minute)
+	}
+}
+
+func TestIdentityEventHandlerConsumerMaxDeliverTerminatesEarlier(t *testing.T) {
 	handler := newIdentityEventsIngestHandler(identityProcs(func(context.Context, identityEvent) error {
-		return fmt.Errorf("%w: send user-service request", errIdentityUnavailable)
+		return errors.New("send user-service request: connection refused")
 	}), 3)
 	msg := newIdentityTestMsg(identitySubjectEmailAdded, testIdentityEnvelope, 3)
 	handler(msg)

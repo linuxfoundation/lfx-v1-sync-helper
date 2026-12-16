@@ -168,15 +168,15 @@ func TestReadV2UserAccountParse(t *testing.T) {
 			t.Fatalf("err = %v, want permanent invalid request", err)
 		}
 	})
-	t.Run("unavailable is retried without a limit", func(t *testing.T) {
+	t.Run("unavailable is retried, bounded", func(t *testing.T) {
 		_, err := parseUserAccountReadResponse([]byte(`{"success":false,"error":"user account read is unavailable"}`))
-		if !errors.Is(err, errIdentityUnavailable) || errors.Is(err, errIdentityPermanent) || errors.Is(err, errAuthServiceUserNotFound) {
-			t.Fatalf("err = %v, want an unavailable error", err)
+		if err == nil || errors.Is(err, errIdentityPermanent) || errors.Is(err, errAuthServiceUserNotFound) {
+			t.Fatalf("err = %v, want a plain retryable error", err)
 		}
 	})
 	t.Run("unknown failure stays bounded", func(t *testing.T) {
 		_, err := parseUserAccountReadResponse([]byte(`{"success":false,"error":"something else"}`))
-		if err == nil || errors.Is(err, errIdentityUnavailable) || errors.Is(err, errIdentityPermanent) {
+		if err == nil || errors.Is(err, errIdentityPermanent) {
 			t.Fatalf("err = %v, want a bounded transient error", err)
 		}
 	})

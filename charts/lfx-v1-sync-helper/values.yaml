@@ -188,12 +188,12 @@ natsResources:
     ackPolicy: explicit
     # ackWait must stay above the handler's 25s processing deadline.
     ackWait: 30s
-    # maxDeliver is left unset (unlimited). The binary bounds retries itself:
-    # an event that cannot be applied yet is terminated after 5 deliveries,
-    # while an unavailable dependency is retried without a limit so the ordered
-    # consumer waits instead of dropping every queued event. Setting a value
-    # here makes it a hard limit for every error class.
-    # maxDeliver: -1
+    # maxDeliver bounds retries; the final failure is logged at ERROR and
+    # terminated. Nothing is retried without a limit: maxAckPending 1 keeps a
+    # NAKed event at the head of the consumer, so an endless retry would stop
+    # identity sync for every user. The binary enforces the same limit itself,
+    # so leaving this unset does not make retries unbounded.
+    maxDeliver: 5
     # maxAckPending 1 keeps all identity event types in stream order.
     maxAckPending: 1
     consumers:

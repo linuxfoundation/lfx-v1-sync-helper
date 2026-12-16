@@ -134,21 +134,23 @@ func TestV1UserEmailsStatusMapping(t *testing.T) {
 		},
 	}
 	tests := []struct {
-		status          int
-		wantPermanent   bool
-		wantNotFound    bool
-		wantUnavailable bool
+		status        int
+		wantPermanent bool
+		wantNotFound  bool
 	}{
-		{http.StatusForbidden, true, false, false},
-		{http.StatusBadRequest, false, false, false},
-		{http.StatusConflict, true, false, false},
-		{http.StatusUnprocessableEntity, true, false, false},
-		{http.StatusNotFound, false, true, false},
-		{http.StatusServiceUnavailable, false, false, true},
-		{http.StatusInternalServerError, false, false, true},
-		{http.StatusTooManyRequests, false, false, true},
-		{http.StatusUnauthorized, false, false, true},
-		{http.StatusRequestTimeout, false, false, true},
+		// 403, 409 and 422 reject the request: a redelivery gets the same answer.
+		{http.StatusForbidden, true, false},
+		{http.StatusConflict, true, false},
+		{http.StatusUnprocessableEntity, true, false},
+		{http.StatusNotFound, false, true},
+		// Everything else is retried, bounded by identityRetryMaxDeliveries.
+		// 400 included: user-service also returns it for its own database errors.
+		{http.StatusBadRequest, false, false},
+		{http.StatusServiceUnavailable, false, false},
+		{http.StatusInternalServerError, false, false},
+		{http.StatusTooManyRequests, false, false},
+		{http.StatusUnauthorized, false, false},
+		{http.StatusRequestTimeout, false, false},
 	}
 	for name, call := range calls {
 		for _, tt := range tests {
@@ -164,9 +166,6 @@ func TestV1UserEmailsStatusMapping(t *testing.T) {
 				if errors.Is(err, errV1UserServiceNotFound) != tt.wantNotFound {
 					t.Fatalf("not found = %v, want %v (%v)", errors.Is(err, errV1UserServiceNotFound), tt.wantNotFound, err)
 				}
-				if errors.Is(err, errIdentityUnavailable) != tt.wantUnavailable {
-					t.Fatalf("unavailable = %v, want %v (%v)", errors.Is(err, errIdentityUnavailable), tt.wantUnavailable, err)
-				}
 				if strings.Contains(err.Error(), "@") {
 					t.Fatal("errors must not carry the response body")
 				}
@@ -175,7 +174,7 @@ func TestV1UserEmailsStatusMapping(t *testing.T) {
 	}
 }
 
-func TestV1UserEmailsTransportFailureIsUnavailable(t *testing.T) {
+func TestV1UserEmailsTransportFailureIsRetryable(t *testing.T) {
 	newIdentityV1Server(t, func(identityV1Request) (int, string) { return http.StatusOK, "{}" })
 	gateway, err := url.Parse("http://127.0.0.1:1/")
 	if err != nil {
@@ -183,8 +182,9 @@ func TestV1UserEmailsTransportFailureIsUnavailable(t *testing.T) {
 	}
 	cfg.LFXAPIGateway = gateway
 	_, err = fetchV1UserEmails(context.Background(), identityTestUserSFID)
-	if !errors.Is(err, errIdentityUnavailable) || errors.Is(err, errIdentityPermanent) {
-		t.Fatalf("err = %v, want an unavailable error", err)
+	// A plain error: the handler NAKs it, bounded by identityRetryMaxDeliveries.
+	if err == nil || errors.Is(err, errIdentityPermanent) || errors.Is(err, errV1UserServiceNotFound) {
+		t.Fatalf("err = %v, want a plain retryable error", err)
 	}
 }
 

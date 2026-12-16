@@ -55,8 +55,9 @@ func decodeIdentityEmail(evt identityEvent) (string, error) {
 func resolveIdentityV1User(ctx context.Context, evt identityEvent, log *slog.Logger) (sfid string, ok bool, err error) {
 	sfid, err = resolveV1UserSFIDByUsernameFn(ctx, evt.User.Username)
 	if err != nil {
-		// The username lookup only fails on a v1 database error.
-		return "", false, fmt.Errorf("%w: resolve v1 user: %w", errIdentityUnavailable, err)
+		// The username lookup only fails on a v1 database error, which is
+		// retried (bounded) like any other transient failure.
+		return "", false, fmt.Errorf("resolve v1 user: %w", err)
 	}
 	if sfid == "" {
 		log.WarnContext(ctx, "identity event user has no v1 user, skipping")

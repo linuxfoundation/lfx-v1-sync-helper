@@ -53,25 +53,24 @@ type v1EmailPatch struct {
 func boolPtr(b bool) *bool { return &b }
 
 // classifyV1UserServiceStatus maps a non-success user-service status to an
-// error: 404 → errV1UserServiceNotFound; 401, 408, 429 and 5xx →
-// errIdentityUnavailable (retried without a limit); 400 → a plain error
-// (retried up to identityRetryLaterMaxDeliveries); any other status (403,
-// 409, 422, ...) → errIdentityPermanent, since a redelivery would get the same
-// answer. 400 is retried because user-service's ErrorHandler returns it for
-// failed database reads and writes (ErrFetchUser, ErrUpdateEmail, ErrGeneric)
-// as well as for invalid requests, and for a primary-count validation that a
-// pending primary change repairs. It stays bounded because it can also be a
-// lasting rejection that would otherwise block the ordered consumer. The
-// response body is not included: it can carry email addresses.
+// error: 404 → errV1UserServiceNotFound; 400, 401, 408, 429 and 5xx → a plain
+// error, retried up to identityRetryMaxDeliveries; any other status (403, 409,
+// 422, ...) → errIdentityPermanent, since it rejects the request and a
+// redelivery would get the same answer. 400 is retried because user-service's
+// ErrorHandler returns it for failed database reads and writes (ErrFetchUser,
+// ErrUpdateEmail, ErrGeneric) as well as for invalid requests, and for a
+// primary-count validation that a pending primary change repairs; our payloads
+// are well-formed, so a 400 is assumed to come from its SQL layer. A 5xx is
+// retried but stays bounded, because it is as often a crash on this event's
+// data as an outage and would otherwise block the ordered consumer forever.
+// The response body is not included: it can carry email addresses.
 func classifyV1UserServiceStatus(op string, status int) error {
 	switch {
 	case status == http.StatusNotFound:
 		return fmt.Errorf("%s: %w", op, errV1UserServiceNotFound)
-	case status == http.StatusBadRequest:
+	case status == http.StatusBadRequest, status == http.StatusUnauthorized,
+		status == http.StatusRequestTimeout, status == http.StatusTooManyRequests, status >= 500:
 		return fmt.Errorf("%s: user-service returned status %d", op, status)
-	case status == http.StatusUnauthorized, status == http.StatusRequestTimeout,
-		status == http.StatusTooManyRequests, status >= 500:
-		return fmt.Errorf("%w: %s: user-service returned status %d", errIdentityUnavailable, op, status)
 	default:
 		return fmt.Errorf("%w: %s: user-service returned status %d", errIdentityPermanent, op, status)
 	}
@@ -88,7 +87,7 @@ func v1UserServiceURL(segments ...string) string {
 }
 
 // doV1UserServiceRequest sends one request and returns the status and a
-// bounded body. A transport failure is returned as errIdentityUnavailable.
+// bounded body. A transport failure is returned as a plain (retryable) error.
 func doV1UserServiceRequest(ctx context.Context, method, apiURL string, body any, limit int64, header map[string]string) (int, []byte, error) {
 	var reader io.Reader
 	if body != nil {
@@ -110,12 +109,12 @@ func doV1UserServiceRequest(ctx context.Context, method, apiURL string, body any
 	}
 	resp, err := v1HTTPClient.Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: send user-service request: %w", errIdentityUnavailable, err)
+		return 0, nil, fmt.Errorf("send user-service request: %w", err)
 	}
 	defer resp.Body.Close() //nolint:errcheck
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 	if err != nil {
-		return resp.StatusCode, nil, fmt.Errorf("%w: read user-service response: %w", errIdentityUnavailable, err)
+		return resp.StatusCode, nil, fmt.Errorf("read user-service response: %w", err)
 	}
 	return resp.StatusCode, respBody, nil
 }

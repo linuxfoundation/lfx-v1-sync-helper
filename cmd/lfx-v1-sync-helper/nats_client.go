@@ -236,9 +236,9 @@ type userAccountReadReply struct {
 
 // parseUserAccountReadResponse decodes a user_account.read reply. It returns
 // errAuthServiceUserNotFound for "user not found", errAuthServiceInvalidRequest
-// (wrapped with errIdentityPermanent) for "invalid request",
-// errIdentityUnavailable for "user account read is unavailable", and a plain
-// error for other failures and malformed replies.
+// (wrapped with errIdentityPermanent) for "invalid request", and a plain,
+// retryable error for "user account read is unavailable", other failures and
+// malformed replies.
 func parseUserAccountReadResponse(data []byte) (v2Account, error) {
 	var reply userAccountReadReply
 	if err := json.Unmarshal(data, &reply); err != nil {
@@ -251,7 +251,7 @@ func parseUserAccountReadResponse(data []byte) (v2Account, error) {
 		case "invalid request":
 			return v2Account{}, fmt.Errorf("%w: %w", errIdentityPermanent, errAuthServiceInvalidRequest)
 		case "user account read is unavailable":
-			return v2Account{}, fmt.Errorf("%w: user_account.read is unavailable", errIdentityUnavailable)
+			return v2Account{}, errors.New("user_account.read is unavailable")
 		case "":
 			return v2Account{}, errors.New("user_account.read returned success=false")
 		default:
@@ -295,7 +295,7 @@ func requestV2UserAccount(ctx context.Context, sub string) (v2Account, error) {
 	}
 	resp, err := natsConn.RequestWithContext(requestCtx, authServiceUserAccountReadSubject, payload)
 	if err != nil {
-		return v2Account{}, fmt.Errorf("%w: user_account.read request: %w", errIdentityUnavailable, err)
+		return v2Account{}, fmt.Errorf("user_account.read request: %w", err)
 	}
 	return parseUserAccountReadResponse(resp.Data)
 }
