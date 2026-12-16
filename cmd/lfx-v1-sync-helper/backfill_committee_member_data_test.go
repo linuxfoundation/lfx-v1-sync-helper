@@ -1435,3 +1435,56 @@ func TestComputeMemberDataChanges_ValidResultsMustAgree(t *testing.T) {
 		t.Errorf("changes = %+v, skips = %v; want v1_too_long and no change", changes, skips)
 	}
 }
+
+// committee-service omits the voting object for a member with no voting
+// status, so the title is written without one.
+func TestBackfillMemberData_JobTitleWithNilVoting(t *testing.T) {
+	mt := setupMemberDataTest(t)
+	m := mdFullMember(1)
+	m.JobTitle = nil
+	m.Voting = nil
+	before := cloneMember(t, m)
+	mt.addMember(1, m, map[string]any{"title": "Title A"})
+	res := mt.run(mt.optsFields("job_title,voting_start_date", mdTarget(1)))
+	if res.updated != 1 || len(mt.updates) != 1 || res.failures() != 0 {
+		t.Fatalf("result = %+v, updates = %d; want one update", res, len(mt.updates))
+	}
+	p := mt.updates[0]
+	if p.Voting != nil {
+		t.Errorf("update sent a voting object %+v, want none", p.Voting)
+	}
+	if got := stringPtrToString(p.JobTitle); got != "Title A" {
+		t.Errorf("sent title = %q, want the v1 title", got)
+	}
+	if diffs := memberPayloadDiffs(before, p); !slices.Equal(diffs, []string{"job_title"}) {
+		t.Errorf("payload differs from the current member in %v, want only job_title", diffs)
+	}
+	stored := mt.members[mdMemberUID(1)]
+	if stored.Voting != nil || stringPtrToString(stored.JobTitle) != "Title A" {
+		t.Errorf("stored voting/title = %+v/%q", stored.Voting, stringPtrToString(stored.JobTitle))
+	}
+}
+
+// When the re-check after the wait accepts the change set, the logged field
+// skips come from the fresh row, not the first read.
+func TestBackfillMemberData_RecheckReportsFreshSkips(t *testing.T) {
+	mt := setupMemberDataTest(t)
+	m := mdFullMember(1)
+	m.JobTitle = nil
+	mt.addMember(1, m, map[string]any{"title": "Title A", "votind_start_date__c": nil})
+	opts := mt.optsFields("job_title,voting_start_date", mdTarget(1))
+	wait := func(context.Context) error {
+		mt.setV1Row(mdRecordSFID(1), mdV1Row(1, map[string]any{"title": "Title A", "votind_start_date__c": nil, "lastmodifiedbyid": helperEditor}))
+		return nil
+	}
+	out := backfillOneMemberData(t.Context(), mdTarget(1), opts, false, wait, opts.readWait)
+	if out.kind != memberDataUpdated {
+		t.Fatalf("outcome = %+v, want updated", out)
+	}
+	if !slices.Equal(out.fields, []string{"job_title"}) {
+		t.Errorf("fields = %v, want job_title", out.fields)
+	}
+	if got := out.skips["voting_start_date"]; got != "v1_edited_by_helper" {
+		t.Errorf("voting_start_date skip = %q, want v1_edited_by_helper from the fresh row", got)
+	}
+}

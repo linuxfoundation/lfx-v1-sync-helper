@@ -727,7 +727,7 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 		}
 		return withFields(*out)
 	}
-	freshRow, freshFields, _, out := memberDataReadV1Row(ctx, recordSFID, opts.fields, paceRead)
+	freshRow, freshFields, freshHelperSkips, out := memberDataReadV1Row(ctx, recordSFID, opts.fields, paceRead)
 	if out != nil {
 		if out.interrupted {
 			return *out
@@ -736,10 +736,19 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 	}
 	// A row that became helper-edited during the wait drops the fields that
 	// do not allow it, so the change set differs and the member is skipped.
-	freshChanges, _ := computeMemberDataChanges(freshFields, member, freshRow, opts.overwrite)
+	freshChanges, freshSkips := computeMemberDataChanges(freshFields, member, freshRow, opts.overwrite)
 	if !sameMemberDataChanges(changes, freshChanges) ||
 		strings.TrimSpace(fmt.Sprint(freshRow["collaboration_name__c"])) != strings.TrimSpace(fmt.Sprint(row["collaboration_name__c"])) {
 		return withFields(memberDataSkip("v1_changed_during_wait"))
+	}
+	// The write goes ahead on the fresh row, so log its field skips: a field
+	// the first read skipped as v1_empty may now be v1_edited_by_helper.
+	for name, reason := range freshHelperSkips {
+		freshSkips[name] = reason
+	}
+	skips = freshSkips
+	if len(skips) == 0 {
+		skips = nil
 	}
 
 	// The helper's own service principal, never an impersonated v1 editor:
