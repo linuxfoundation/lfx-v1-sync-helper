@@ -108,6 +108,28 @@ class DetectMemberContactDriftTests(unittest.TestCase):
         self.assertEqual(rows[uid(3)]["merged_at"], "2024-01-01")
         self.assertEqual(rows[uid(8)]["merge_target_sfid"], NEW)
 
+    def test_empty_project_field_takes_project_from_v1_row(self):
+        committee_uid = uid(999)
+        v1_rows = dict([v1(rec(1), NEW)])
+        mappings = {
+            # handleCommitteeMemberUpdate writes an empty project field when
+            # the v1 row has no project_name__c.
+            REVERSE + uid(1): f":{COMMITTEE}:{OLD}",
+            COMPANION + uid(1): rec(1),
+            FORWARD + rec(1): f"{committee_uid}:{uid(1)}",
+            # An empty committee or contact field is still unparseable.
+            REVERSE + uid(2): f"{PROJECT}::{NEW}",
+            REVERSE + uid(3): f"{PROJECT}:{COMMITTEE}:",
+        }
+        rows = {
+            r["member_uid"]: r
+            for r in compare(v1_rows, {OLD: (NEW, "2024-01-01")}, mappings)
+        }
+        self.assertEqual(rows[uid(1)]["status"], "contact_drift_merge")
+        self.assertEqual(rows[uid(1)]["project_sfid"], PROJECT)
+        self.assertEqual(rows[uid(2)]["status"], "bad_reverse_mapping")
+        self.assertEqual(rows[uid(3)]["status"], "bad_reverse_mapping")
+
     def test_committee_contact_fallback_and_ambiguity(self):
         v1_rows = dict([v1(rec(1), NEW), v1(rec(2), STRANGER), v1(rec(3), STRANGER)])
         mappings = {

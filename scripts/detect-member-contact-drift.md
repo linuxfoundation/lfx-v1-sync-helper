@@ -120,6 +120,9 @@ and the committee+contact fallback is used instead. Whatever the source, a recor
 whose forward mapping belongs to another member is reported as
 `record_owner_conflict`, never as drift. A row that would need a re-sync but has
 no live forward mapping for its record is reported as `forward_mapping_missing`.
+A reverse mapping with an empty project field (`:<committee>:<contact>`, written
+when the v1 row had no `project_name__c`) is still checked; `project_sfid` is
+then taken from the v1 row, and left empty when the row has none.
 
 `affected_users.csv` lists every merge's final surviving contact, plus the
 current contact of every drifted member. Resolve those SFIDs to usernames into a
@@ -175,6 +178,11 @@ run. The script re-reads the PATCHed row itself and skips it as
 `skipped_source_changed` when its org or title no longer matches the export,
 but it cannot re-read the sibling rows, and nothing makes the check atomic with
 the PATCH. Re-export and re-run for skipped rows.
+
+`--records` with an empty value (for example an unset shell variable) is an
+error, not an unscoped run. A row with no `project_sfid` is skipped as
+`skipped_no_project`, since the PATCH path needs one. Member and record IDs from
+the v1 API match in either 15- or 18-character form.
 
 Rows with sibling conflicts are skipped. Fix them by hand after deciding which
 org or title is correct. Re-run the exports and the detection script afterwards

@@ -188,10 +188,12 @@ def parse_reverse(value: str):
     """Mirror parseCommitteeMemberReverseMapping (ingest_indexer.go).
 
     Returns (project, committee, record, contact) or None when unparseable.
-    A UUID third field is the legacy record form (no contact).
+    A UUID third field is the legacy record form (no contact). The project
+    field may be empty: handleCommitteeMemberUpdate writes ":<committee>:<contact>"
+    when the v1 row has no project_name__c, and the Go parser accepts it.
     """
     parts = value.split(":", 2)
-    if len(parts) != 3 or not all(parts):
+    if len(parts) != 3 or not parts[1] or not parts[2]:
         return None
     project, committee, third = (part.strip() for part in parts)
     if UUID_RE.match(third):
@@ -281,6 +283,9 @@ def compare(v1_rows, merges, mappings, contacts=None, v2_members=None):
 
         current = row["contact_sfid"]
         out["v1_contact_sfid"] = current
+        if not out["project_sfid"]:
+            # Empty in the reverse mapping; the re-sync PATCH path needs one.
+            out["project_sfid"] = row["project_sfid"]
         out["username_check"] = username_check(
             member_uid, current, contacts, v2_members
         )

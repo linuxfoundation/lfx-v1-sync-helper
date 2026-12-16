@@ -6,12 +6,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from detect_member_contact_drift import normalize_sfid
 from resync_member_contact_drift import (
     AuthAbort,
     Client,
     WritesDisabled,
     build_body,
     load_work,
+    parse_records,
     result_exit_code,
     run,
     title_sha256,
@@ -108,6 +110,31 @@ class ResyncTests(unittest.TestCase):
                 next(run(client(t, True), [item()], apply=True))["status"], status
             )
             self.assertNotIn("PATCH", [c[0] for c in t.calls])
+
+    def test_parse_records(self):
+        self.assertIsNone(parse_records(None))
+        self.assertEqual(parse_records(f" {RECORD} ,,x"), {RECORD, "x"})
+        for empty in ("", " ", ", ,"):
+            with self.assertRaises(ValueError):
+                parse_records(empty)
+
+    def test_matches_15_char_ids(self):
+        record = "a0B410000001234"
+        t = FakeTransport(
+            [{"ID": record, "MemberID": CONTACT[:15], "RoleStartDate": "2024-01-02"}]
+        )
+        work = [item(record_sfid=normalize_sfid(record))]
+        self.assertEqual(
+            next(run(client(t, False), work, False))["status"], "would_patch"
+        )
+
+    def test_missing_project_is_skipped(self):
+        t = FakeTransport([{"ID": RECORD, "MemberID": CONTACT, "Title": "Chair"}])
+        work = [item(project_sfid="", export_title_sha256=CHAIR)]
+        self.assertEqual(
+            next(run(client(t, True), work, True))["status"], "skipped_no_project"
+        )
+        self.assertEqual(t.calls, [])
 
     def test_sibling_guard_and_limit(self):
         t = FakeTransport([{"ID": RECORD, "MemberID": CONTACT, "Title": "Chair"}])

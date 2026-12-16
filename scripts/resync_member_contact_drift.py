@@ -209,14 +209,19 @@ def read_member(client, item):
         total = (d.get("Metadata") or {}).get("TotalSize")
         if not data or total is None or offset >= total:
             break
-    mine = [r for r in rows if r.get("MemberID") == item["contact_sfid"]]
+    mine = [r for r in rows if same_sfid(r.get("MemberID"), item["contact_sfid"])]
     if not mine:
         return "skipped_member_gone", None, "contact not on committee"
     if len(mine) > 1:
         return "skipped_duplicate_contact", None, f"{len(mine)} rows for contact"
-    if mine[0].get("ID") != item["record_sfid"]:
+    if not same_sfid(mine[0].get("ID"), item["record_sfid"]):
         return "skipped_record_mismatch", mine[0], "contact row is another record"
     return None, mine[0], ""
+
+
+def same_sfid(value, sfid) -> bool:
+    """True when value is the same Salesforce ID as sfid, in 15- or 18-char form."""
+    return isinstance(value, str) and normalize_sfid(value) == normalize_sfid(sfid)
 
 
 def title_sha256(value) -> str:
@@ -349,7 +354,9 @@ def run(client, work, apply, limit=0):
     patched = 0
     for item in work:
         result = {k: item.get(k, "") for k in RESULT_FIELDS}
-        if item["conflicting_siblings"] is None:
+        if not item["project_sfid"]:
+            result.update(status="skipped_no_project", detail="no project SFID")
+        elif item["conflicting_siblings"] is None:
             result.update(status="skipped_no_sibling_check", detail="")
         elif item["conflicting_siblings"] > 0:
             result.update(
@@ -379,6 +386,20 @@ def result_exit_code(counts):
     return 0
 
 
+def parse_records(value):
+    """--records as a set of record SFIDs, or None when the flag was omitted.
+
+    A given but empty value (e.g. an unset shell variable) raises ValueError
+    rather than widening the run to every eligible row.
+    """
+    if value is None:
+        return None
+    records = {r.strip() for r in value.split(",") if r.strip()}
+    if not records:
+        raise ValueError("--records was given but names no record SFID")
+    return records
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -394,12 +415,8 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
 
-    records = (
-        {r.strip() for r in args.records.split(",") if r.strip()}
-        if args.records
-        else None
-    )
     try:
+        records = parse_records(args.records)
         work = load_work(args.drift, args.siblings, records)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
