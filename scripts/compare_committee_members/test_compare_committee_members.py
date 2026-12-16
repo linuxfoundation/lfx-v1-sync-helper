@@ -482,8 +482,11 @@ class V1Paged(unittest.TestCase):
 
 
 class FakeResponse:
+    """A response with data as its JSON body; bytes are sent as they are."""
+
     def __init__(self, data, status=200):
-        self.status, self._body = status, json.dumps(data).encode()
+        body = data if isinstance(data, bytes) else json.dumps(data).encode()
+        self.status, self._body = status, body
 
     def read(self):
         return self._body
@@ -509,7 +512,7 @@ class TruncatedResponse(FakeResponse):
 
 class ScriptedOpener:
     """Replays HTTP errors ((code, headers)), body read failures (exceptions)
-    or bodies (anything else); no network."""
+    or bodies (raw bytes, or anything else as JSON); no network."""
 
     def __init__(self, script):
         self.script, self.auth = list(script), []
@@ -580,6 +583,41 @@ class HttpRetry(unittest.TestCase):
         with self.assertRaisesRegex(ccm.ApiError, "IncompleteRead|bytes read"):
             self.get([cut] * 3, retries=2)
         self.assertEqual(self.waits(), [2, 4])
+
+    def test_null_body_is_retried(self):
+        _, res = self.get([None, {"ok": 1}])
+        self.assertEqual(res, (200, {"ok": 1}))
+        self.assertEqual(self.waits(), [2])
+
+    def test_empty_body_is_retried(self):
+        _, res = self.get([b"", {"ok": 1}])
+        self.assertEqual(res, (200, {"ok": 1}))
+        self.assertEqual(self.waits(), [2])
+
+    def test_empty_or_null_body_after_retries_is_an_api_error(self):
+        for body in (None, b""):
+            with self.subTest(body=body):
+                self.sleep.reset_mock()
+                with self.assertRaisesRegex(ccm.ApiError, "empty or null body"):
+                    self.get([body] * 3, retries=2)
+                self.assertEqual(self.waits(), [2, 4])
+
+    def test_empty_list_is_data(self):
+        _, res = self.get([[]])
+        self.assertEqual(res, (200, []))
+        self.assertEqual(self.waits(), [])
+
+    def test_null_roster_page_is_an_api_error_not_an_empty_roster(self):
+        h = ccm.Http()
+        h._opener = ScriptedOpener([None] * 6)
+        with self.assertRaisesRegex(ccm.ApiError, "empty or null body"):
+            h.v1_paged("members")
+
+    def test_null_v2_listing_is_an_api_error_not_an_empty_list(self):
+        h = ccm.Http()
+        h._opener = ScriptedOpener([None] * 6)
+        with self.assertRaisesRegex(ccm.ApiError, "empty or null body"):
+            h.v2_query([("type", "committee")])
 
     def test_other_errors_are_not_retried(self):
         _, res = self.get([(404, {})])
@@ -837,6 +875,78 @@ class CmdRun(unittest.TestCase):
                     self.assertEqual(rows[k]["v1_project_id"], "")
                 self.assertNotIn("v1:c9", rows)
                 self.assertEqual(self.cache(), {})
+
+    def add_rival_project(self, slugs=("proj-a",)):
+        """v2 project v2q has no project record, so it falls back to its
+        committees' indexed slugs; with proj-a it reaches v1 project p1 too."""
+        for n, slug in enumerate(slugs, 5):
+            FakeApi.world.v2_committees.append(
+                {
+                    "uid": f"u{n}",
+                    "name": "Board",
+                    "project_uid": "v2q",
+                    "project_slug": slug,
+                }
+            )
+
+    def test_v2_projects_that_resolve_to_one_v1_project_are_unpaired(self):
+        self.add_rival_project()
+        reasons = {
+            "v2:u1": "v1 project p1 (slug 'proj-a') is also the v1 project of"
+            " project_uid v2q",
+            "v2:u2": "v1 project p1 (slug 'proj-a') is also the v1 project of"
+            " project_uid v2q",
+            "v2:u5": "v1 project p1 (slug 'proj-a') is also the v1 project of"
+            " project_uid v2p",
+        }
+        for order in (1, -1):
+            FakeApi.world.v2_committees.reverse()
+            _, rows = self.run_tool()
+            with self.subTest(order=order):
+                for k, reason in reasons.items():
+                    self.assertEqual(rows[k]["status"], "unpaired_v2")
+                    self.assertEqual(rows[k]["reason"], reason)
+                    self.assertEqual(rows[k]["v1_project_id"], "")
+                # p1 is not compared against either, and not swept as v1-only
+                for k in ("v1:c1", "v1:c2", "v1:c3"):
+                    self.assertNotIn(k, rows)
+                self.assertEqual(rows["v1:c9"]["status"], "v1_only_committee")
+                self.assertEqual(self.cache(), {})
+                rosters = [
+                    p
+                    for _s, p, _q in FakeApi.instances[-1].paths
+                    if p.endswith("/members")
+                ]
+                self.assertEqual(rosters, [])
+
+    def test_collision_drops_pairs_cached_before_it(self):
+        self.run_tool()
+        self.assertEqual(set(self.cache()), {"u1", "u2"})
+        self.add_rival_project()
+        _, rows = self.run_tool("--committee", "u1", "--refresh-map")
+        self.assertEqual(list(rows), ["v2:u1"])
+        self.assertEqual(rows["v2:u1"]["status"], "unpaired_v2")
+        self.assertIn("project_uid v2q", rows["v2:u1"]["reason"])
+        self.assertEqual(self.cache(), {})
+
+    def test_scoped_run_sees_a_rival_outside_its_scope(self):
+        self.add_rival_project()
+        _, rows = self.run_tool("--committee", "u1")
+        self.assertEqual(list(rows), ["v2:u1"])
+        self.assertEqual(rows["v2:u1"]["status"], "unpaired_v2")
+        self.assertIn("project_uid v2q", rows["v2:u1"]["reason"])
+
+    def test_rival_that_resolves_to_several_v1_projects_does_not_block(self):
+        # v2q's indexed slugs reach p1 and p2, so v2q is unpaired on its own,
+        # and v2p still pairs with p1
+        self.add_rival_project(slugs=("proj-a", "proj-b"))
+        _, rows = self.run_tool()
+        self.assertEqual(rows["v2:u1"]["status"], "match")
+        self.assertEqual(rows["v2:u2"]["status"], "mismatch")
+        for k in ("v2:u5", "v2:u6"):
+            self.assertEqual(rows[k]["status"], "unpaired_v2")
+            self.assertIn("resolve to different v1 projects", rows[k]["reason"])
+        self.assertEqual(set(self.cache()), {"u1", "u2"})
 
     def test_unresolved_project_slug_is_not_swept(self):
         # no v1 project matches proj-x, so its v1 namesake is not swept as v1-only

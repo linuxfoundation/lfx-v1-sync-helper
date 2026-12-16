@@ -603,7 +603,11 @@ class Http:
             return self._tok
 
     def get(self, side, path, params=None, retries=5):
-        """GET <base>/path. Returns (status, json). 404 returns (404, None)."""
+        """GET <base>/path. Returns (status, json). 404 returns (404, None).
+
+        A 200 with an empty body or a JSON null is retried like a cut-short
+        body and is an ApiError once retries run out: read as no data, it
+        would make an unread roster or committee list look empty."""
         base = self.v1_base if side == "v1" else self.v2_base
         url = f"{base}/{path.lstrip('/')}"
         if params:
@@ -626,8 +630,11 @@ class Http:
             try:
                 # base URLs are checked to be https in __init__; no redirects
                 with self._opener.open(req, timeout=90) as r:  # nosec B310
-                    body = r.read()
-                    return r.status, (json.loads(body) if body else None)
+                    status, body = r.status, r.read()
+                data = json.loads(body) if body else None
+                if status == 200 and data is None:
+                    raise ValueError("HTTP 200 with an empty or null body")
+                return status, data
             except urllib.error.HTTPError as e:
                 if e.code == 401 and not refreshed:
                     self.token(force=True, seen=tok)
@@ -927,23 +934,80 @@ def cmd_run(args):
             line["indexed_project_slug"] = indexed
         return line
 
+    slug_hits = {}
+
+    def v1_project_by_slug(slug):
+        """The one v1 project whose slug is slug ignoring case, or None. Each
+        slug is looked up once per run."""
+        with cache_lock:
+            if slug in slug_hits:
+                return slug_hits[slug]
+        proj = http.get_ok("v1", "project-service/v1/projects", {"slug": slug}) or {}
+        data = [
+            p
+            for p in proj.get("Data") or []
+            if s(p.get("Slug")).lower() == slug.lower()
+        ]
+        hit = data[0] if len(data) == 1 else None
+        with cache_lock:
+            slug_hits[slug] = hit
+        return hit
+
     def v1_projects(slugs):
         """{v1 project id: project} for every candidate slug with exactly one
         match. Every slug is resolved, so the result does not depend on the
         order the committees were listed in."""
         found = {}
         for slug in slugs:
-            proj = (
-                http.get_ok("v1", "project-service/v1/projects", {"slug": slug}) or {}
-            )
-            data = [
-                p
-                for p in proj.get("Data") or []
-                if s(p.get("Slug")).lower() == slug.lower()
-            ]
-            if len(data) == 1:
-                found.setdefault(s(data[0].get("ID")), data[0])
+            hit = v1_project_by_slug(slug)
+            if hit:
+                found.setdefault(s(hit.get("ID")), hit)
         return found
+
+    def project_slugs(pkey):
+        """A v2 project's candidate v1 slugs and how they were chosen."""
+        all_v2 = v2_by_project[pkey]
+        current = s(current_project(all_v2[0]).get("slug"))
+        if current:
+            # The project's current slug is the only key: the indexed slugs
+            # may be stale, and a stale one can now belong to another project.
+            return [current], "project_uid"
+        # No v2 project record (or no slug on it): fall back to every slug
+        # indexed on the project's committees.
+        return sorted({s(c.get("project_slug")) for c in all_v2} - {""}), "indexed_slug"
+
+    # v2 projects by each candidate slug, lower-cased: only v2 projects that
+    # share a candidate slug can resolve to the same v1 project
+    pkeys_by_slug = collections.defaultdict(set)
+    for pkey in v2_by_project:
+        for slug in project_slugs(pkey)[0]:
+            pkeys_by_slug[slug.lower()].add(pkey)
+
+    def rivals(pkey, pid, slug):
+        """The other v2 projects that resolve to v1 project pid too, sorted.
+        Two v2 projects can both reach one v1 project, e.g. when one's stale
+        indexed slug (used only by the fallback) is the other's current slug."""
+        return sorted(
+            other
+            for other in pkeys_by_slug[slug.lower()] - {pkey}
+            if list(v1_projects(project_slugs(other)[0])) == [pid]
+        )
+
+    def describe_project(pkey):
+        if pkey.startswith("slug:"):
+            return f"indexed slug {pkey.removeprefix('slug:')!r}"
+        return f"project_uid {pkey}"
+
+    def unpair_project(all_v2, comms, reason):
+        """Report a project's in-scope committees unpaired_v2 and drop every
+        cached pair of its committees."""
+        with cache_lock:
+            for c in all_v2:
+                cache.pop(c["uid"], None)
+        for c in comms:
+            line = base_line(c)
+            line.update(status="unpaired_v2", reason=reason)
+            emit(line)
 
     def resolve_project(pkey, comms):
         """Return [(v2 committee, v1 project id, v1 committee, how)]; unpaired
@@ -960,18 +1024,7 @@ def cmd_run(args):
                 for c, v in cached
             ]
         all_v2 = v2_by_project[pkey]
-        current = s(current_project(all_v2[0]).get("slug"))
-        if current:
-            # The project's current slug is the only key: the indexed slugs
-            # may be stale, and a stale one can now belong to another project.
-            slugs, via = [current], "project_uid"
-        else:
-            # No v2 project record (or no slug on it): fall back to every
-            # slug indexed on the project's committees.
-            slugs, via = (
-                sorted({s(c.get("project_slug")) for c in all_v2} - {""}),
-                "indexed_slug",
-            )
+        slugs, via = project_slugs(pkey)
         found = v1_projects(slugs)
         if len(found) != 1:
             # Only the fallback can find several v1 projects: a stale indexed
@@ -989,16 +1042,22 @@ def cmd_run(args):
                 if via == "indexed_slug"
                 else ""
             )
-            with cache_lock:
-                for c in all_v2:
-                    cache.pop(c["uid"], None)
-            for c in comms:
-                line = base_line(c)
-                line.update(status="unpaired_v2", reason=reason)
-                emit(line)
+            unpair_project(all_v2, comms, reason)
             return []
         pid, proj = next(iter(found.items()))
         slug = s(proj.get("Slug"))
+        rival = rivals(pkey, pid, slug)
+        if rival:
+            # Both would pair same-named committees with one v1 roster, and
+            # nothing in v2 says which project the v1 project is, so neither
+            # is paired; the v1 project is left out of the sweep by slug.
+            unpair_project(
+                all_v2,
+                comms,
+                f"v1 project {pid} (slug {slug!r}) is also the v1 project of"
+                f" {', '.join(map(describe_project, rival))}",
+            )
+            return []
         with cache_lock:
             resolved_v1_projects.add(pid)
             resolved_pkeys.add(pkey)
