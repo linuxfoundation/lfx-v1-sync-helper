@@ -56,7 +56,8 @@ type memberCreateClaim struct {
 
 // memberCreateClaimHolder is one handler invocation holding the claim.
 type memberCreateClaimHolder struct {
-	// RecordSFID is the platform-community__c record SFID (diagnostics only).
+	// RecordSFID is the platform-community__c record SFID. The member delete
+	// path matches on it (hasFreshMemberCreateClaimForRecord).
 	RecordSFID string `json:"record_sfid"`
 	// Token is a random per-invocation nonce; release removes only the
 	// holder with the caller's token.
@@ -258,6 +259,27 @@ func hasFreshMemberCreateClaim(ctx context.Context, committeeUID, email string) 
 	}
 	_, fresh := decodeMemberCreateClaim(entry.Value, time.Now())
 	return fresh, nil
+}
+
+// hasFreshMemberCreateClaimForRecord reports whether a fresh holder of the
+// committee + email claim is creating this v1 record. The member delete path
+// uses it to wait for a create racing the delete of the same row. A store read
+// error is returned so the caller redelivers.
+func hasFreshMemberCreateClaimForRecord(ctx context.Context, committeeUID, email, recordSFID string) (bool, error) {
+	entry, err := mappingStore.Get(ctx, memberCreateClaimKey(committeeUID, email))
+	if errors.Is(err, ErrKeyNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	claim, _ := decodeMemberCreateClaim(entry.Value, time.Now())
+	for _, holder := range claim.Holders {
+		if holder.RecordSFID == recordSFID {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // isDefinitiveMemberCreateFailure reports whether a createCommitteeMember error

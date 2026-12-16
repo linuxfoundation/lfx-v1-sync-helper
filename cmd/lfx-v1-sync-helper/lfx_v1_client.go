@@ -10,7 +10,9 @@ package main
 // 1. Auth0 private key JWT authentication for LFX v1 API access
 // 2. User lookup via v1-objects KV bucket (replicated by Meltano from salesforce-merged_user)
 // 3. Machine user detection (platform IDs ending with "@clients")
-// 4. Organization lookup via v1 Organization Service API with intelligent caching
+// 4. Organization lookup and v2→v1 organization search via the v1 platform
+//    database (v1db.go); only organization creation uses the v1 Organization
+//    Service API
 //
 // User Types:
 // - Machine users: platform IDs with "@clients" suffix (no lookup required)
@@ -18,6 +20,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,12 +28,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/auth0/go-auth0/authentication"
 	"github.com/auth0/go-auth0/authentication/oauth"
+	sfidvalidator "github.com/linuxfoundation/lfx-v1-sync-helper/internal/sfid"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/vmihailenco/msgpack/v5"
 	"golang.org/x/oauth2"
@@ -38,6 +43,33 @@ import (
 
 var (
 	v1HTTPClient *http.Client
+
+	// errV1OrgCreateFailed marks a failed org create after a search miss in
+	// the v1 platform database. The Organization Service rejects a website or
+	// name it already holds, so the retry must wait long enough for an org
+	// created by an earlier delivery to become visible in that database.
+	// The committee-events consumer retries it with a delayed NAK.
+	errV1OrgCreateFailed = errors.New("org create failed")
+
+	// errV1OrgCreateConflict marks an org create the Organization Service
+	// rejected with 409 Conflict (other than a concurrent create of the same
+	// org) when the re-search (findV1OrgAfterCreateConflict) then found no
+	// account. It is always wrapped together with errV1OrgCreateFailed. A v1
+	// platform database that does not yet show an org created by an earlier
+	// delivery looks the same as a name or website held by an account the
+	// re-search cannot see, so it is retried like any failed create; on the
+	// final delivery the member is synced without an organization instead
+	// (see resolveOrgIDFromEventData).
+	errV1OrgCreateConflict = errors.New("org already exists")
+
+	// errV1OrgSearchFailed marks a v1 platform database error while
+	// resolving an org: the live account lookup of an SFID-shaped id, the
+	// domain search before a create, or the re-search after a create
+	// conflict. The committee-events consumer retries it with the same
+	// delayed NAK as errV1OrgCreateFailed, so a short database outage does
+	// not use up every delivery in seconds; on the final delivery the member
+	// is synced without an organization (see resolveOrgIDFromEventData).
+	errV1OrgSearchFailed = errors.New("org search failed")
 )
 
 // V1User represents a user from the v1-objects KV bucket. Used for both salesforce-merged_user (b2c)
@@ -53,7 +85,7 @@ type V1User struct {
 	Avatar    string `json:"Avatar"`
 }
 
-// V1Organization represents an organization from the LFX v1 Organization Service
+// V1Organization represents an organization from the LFX v1 Organization Service.
 type V1Organization struct {
 	ID     string `json:"ID"`
 	Name   string `json:"Name"`
@@ -65,11 +97,6 @@ type V1OrganizationResponse struct {
 	ID     string `json:"ID"`
 	Name   string `json:"Name"`
 	Domain string `json:"Domains"`
-}
-
-// V1OrganizationListResponse represents the list response from GET /v1/orgs/search
-type V1OrganizationListResponse struct {
-	Data []V1OrganizationResponse `json:"Data"`
 }
 
 // V1OrganizationCreateRequest is the request body for POST /v1/orgs
@@ -317,57 +344,6 @@ func normalizeDomain(website string) string {
 	return s
 }
 
-// searchV1OrgsByWebsite searches for organizations in the v1 Organization Service by website.
-// Returns the organization whose domain exactly matches the search website, or nil if none found.
-// The org-service search uses a substring LIKE query, so results may include unrelated orgs
-// whose website merely contains the search term; this function filters to an exact domain match.
-func searchV1OrgsByWebsite(ctx context.Context, website string) (*V1Organization, error) {
-	baseURL := fmt.Sprintf("%sorganization-service/v1/orgs/search", cfg.LFXAPIGateway.String())
-	params := url.Values{}
-	params.Set("website", website)
-	fullURL := baseURL + "?" + params.Encode()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create org search request: %w", err)
-	}
-
-	resp, err := v1HTTPClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to send org search request: %w", err)
-	}
-	defer resp.Body.Close() //nolint:errcheck
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read org search response: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("org service returned status %d searching by website=%q: %s", resp.StatusCode, website, string(body))
-	}
-
-	var listResp V1OrganizationListResponse
-	if err := json.Unmarshal(body, &listResp); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal org search response: %w", err)
-	}
-
-	searchDomain := normalizeDomain(website)
-	for _, org := range listResp.Data {
-		if normalizeDomain(org.Domain) == searchDomain {
-			return &V1Organization{
-				ID:     org.ID,
-				Name:   org.Name,
-				Domain: org.Domain,
-			}, nil
-		}
-	}
-
-	logger.With("website", website, "result_count", len(listResp.Data)).
-		DebugContext(ctx, "org search returned no exact domain match, falling through to org creation")
-	return nil, nil
-}
-
 // createV1OrgInOrgSvc creates a new organization in the v1 Organization Service.
 func createV1OrgInOrgSvc(ctx context.Context, name, website string) (*V1Organization, error) {
 	apiURL := fmt.Sprintf("%sorganization-service/v1/orgs", cfg.LFXAPIGateway.String())
@@ -395,7 +371,7 @@ func createV1OrgInOrgSvc(ctx context.Context, name, website string) (*V1Organiza
 	}
 
 	if resp.StatusCode != http.StatusCreated {
-		return nil, fmt.Errorf("org service returned status %d creating org name=%q website=%q: %s", resp.StatusCode, name, website, string(body))
+		return nil, &v1OrgCreateStatusError{StatusCode: resp.StatusCode, Name: name, Website: website, Body: string(body)}
 	}
 
 	var orgResp V1OrganizationResponse
@@ -410,17 +386,93 @@ func createV1OrgInOrgSvc(ctx context.Context, name, website string) (*V1Organiza
 	}, nil
 }
 
-// resolveV1OrgID resolves a v1 Organization SFID by searching by website first.
-// If not found and both name and website are provided, it creates a new org.
-// Returns empty string (no error) if the org cannot be found and there is insufficient data to create one.
+// v1OrgCreateStatusError is a non-201 response to an Organization Service
+// org create.
+type v1OrgCreateStatusError struct {
+	StatusCode int
+	Name       string
+	Website    string
+	Body       string
+}
+
+func (e *v1OrgCreateStatusError) Error() string {
+	return fmt.Sprintf("org service returned status %d creating org name=%q website=%q: %s", e.StatusCode, e.Name, e.Website, e.Body)
+}
+
+// message returns the Message of the Organization Service error body
+// ({"Code":"409","Message":"...","XRequestID":"..."}), or the raw body when
+// it is not that JSON.
+func (e *v1OrgCreateStatusError) message() string {
+	var body struct {
+		Message string `json:"Message"`
+	}
+	if err := json.Unmarshal([]byte(e.Body), &body); err == nil && body.Message != "" {
+		return body.Message
+	}
+	return e.Body
+}
+
+// Organization Service POST /v1/orgs 409 messages that need more than the
+// re-search. The service returns 409 for every create conflict: "website
+// already exists" and "name already exists" (its website and name uniqueness
+// checks), "organization exists" and "This organisation already exists and
+// waiting for its approval" (an existing org with that name), the Clearbit
+// conflict below, and the concurrent create below. Other create failures
+// are mostly 400 "Something went wrong".
+const (
+	// v1OrgCreateConcurrentMessage: another request is creating an org with
+	// the same name and website (a 60 s lock). The re-search could not see
+	// that org yet; the retry finds it.
+	v1OrgCreateConcurrentMessage = "the same organization is being created at the same time"
+	// v1OrgCreateClearbitNamePrefix: Clearbit maps the website to an org
+	// legal name other than the one sent, and an account with that legal
+	// name exists. The legal name follows the prefix.
+	v1OrgCreateClearbitNamePrefix = "the website provided is linked to another existing organization: "
+)
+
+// v1OrgCreateConflict returns the status error for an Organization Service
+// create rejected with 409 Conflict, or nil for any other error.
+func v1OrgCreateConflict(err error) *v1OrgCreateStatusError {
+	var statusErr *v1OrgCreateStatusError
+	if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusConflict {
+		return statusErr
+	}
+	return nil
+}
+
+// clearbitConflictName returns the org legal name in a Clearbit name
+// conflict message, or "" for any other message. The service wraps its
+// errors, so the message may carry a prefix and a ": conflict" suffix.
+func clearbitConflictName(message string) string {
+	i := strings.Index(message, v1OrgCreateClearbitNamePrefix)
+	if i < 0 {
+		return ""
+	}
+	name := message[i+len(v1OrgCreateClearbitNamePrefix):]
+	return strings.TrimSpace(strings.TrimSuffix(name, ": conflict"))
+}
+
+// resolveV1OrgID resolves a v1 B2C account SFID for a v2 organization by
+// searching salesforce.account by website domain (see
+// searchV1B2CAccountByDomain). If no account matches and both name and
+// website are provided, it creates a new org via the v1 Organization
+// Service. Returns empty string (no error) if the org cannot be found and
+// there is insufficient data to create one.
+//
+// When the create is rejected with 409 Conflict, the account it conflicts
+// with is searched for the way the Organization Service checks uniqueness
+// (findV1OrgAfterCreateConflict). If it is still not found the error wraps
+// errV1OrgCreateConflict as well as errV1OrgCreateFailed. A concurrent create
+// of the same org and any other create failure wrap errV1OrgCreateFailed. A
+// database error in either search wraps errV1OrgSearchFailed.
 func resolveV1OrgID(ctx context.Context, name, website string) (string, error) {
 	if website != "" {
-		org, err := searchV1OrgsByWebsite(ctx, website)
+		accountSFID, err := searchV1B2CAccountByDomainFn(ctx, normalizeDomain(website))
 		if err != nil {
-			return "", fmt.Errorf("org search failed: %w", err)
+			return "", fmt.Errorf("%w: %w", errV1OrgSearchFailed, err)
 		}
-		if org != nil {
-			return org.ID, nil
+		if accountSFID != "" {
+			return accountSFID, nil
 		}
 	}
 
@@ -430,11 +482,114 @@ func resolveV1OrgID(ctx context.Context, name, website string) (string, error) {
 		return "", nil
 	}
 
-	created, err := createV1OrgInOrgSvc(ctx, name, website)
-	if err != nil {
-		return "", fmt.Errorf("org create failed: %w", err)
+	created, err := createV1OrgInOrgSvcFn(ctx, name, website)
+	if err == nil {
+		return created.ID, nil
 	}
-	return created.ID, nil
+	conflict := v1OrgCreateConflict(err)
+	if conflict == nil || strings.Contains(conflict.message(), v1OrgCreateConcurrentMessage) {
+		return "", fmt.Errorf("%w: %w", errV1OrgCreateFailed, err)
+	}
+	accountSFID, findErr := findV1OrgAfterCreateConflict(ctx, name, website, clearbitConflictName(conflict.message()))
+	if findErr != nil {
+		return "", fmt.Errorf("%w after create conflict: %w", errV1OrgSearchFailed, findErr)
+	}
+	if accountSFID != "" {
+		return accountSFID, nil
+	}
+	return "", fmt.Errorf("%w: %w: %w", errV1OrgCreateFailed, errV1OrgCreateConflict, err)
+}
+
+// createV1OrgInOrgSvcFn is the Organization Service org create. Tests may
+// replace it to stub the API call.
+var createV1OrgInOrgSvcFn = createV1OrgInOrgSvc
+
+// findAccountsForOrgCreateConflictFn is the query behind
+// findV1OrgAfterCreateConflict. Tests may replace it to stub the database.
+var findAccountsForOrgCreateConflictFn = dbFindAccountsForOrgCreateConflict
+
+// trimV1OrgServiceWebsite mirrors the Organization Service's
+// TrimWebsiteValue, the value its website uniqueness check compares: the
+// lowercased URL host without a leading "www.". A website that does not
+// parse falls back to stripping the https://, http:// and www. prefixes and
+// a trailing "/" from the original value.
+func trimV1OrgServiceWebsite(website string) string {
+	input := strings.ToLower(website)
+	if !strings.HasPrefix(input, "http://") && !strings.HasPrefix(input, "https://") {
+		input = "https://" + input
+	}
+	parsed, err := url.Parse(input)
+	if err != nil {
+		trimmed := strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(website, "https://"), "http://"), "www.")
+		return strings.TrimSuffix(trimmed, "/")
+	}
+	return strings.TrimPrefix(parsed.Host, "www.")
+}
+
+// v1OrgServiceTrimmedWebsite mirrors the Organization Service's
+// trimmedWebsiteField SQL expression (v1OrgServiceTrimmedWebsiteSQL) for a
+// column value: every "https://", "http://" and "www." removed, then
+// trailing "/" trimmed.
+func v1OrgServiceTrimmedWebsite(value string) string {
+	for _, s := range []string{"https://", "http://", "www."} {
+		value = strings.ReplaceAll(value, s, "")
+	}
+	return strings.TrimRight(value, "/")
+}
+
+// findV1OrgAfterCreateConflict looks for the salesforce.account row an
+// Organization Service create conflicted with, using the service's own
+// uniqueness rules, slightly widened, rather than the domain search that
+// missed it: website (the service's check) or account_domain__c (which the
+// service does not check, but which the domain search treats as the primary
+// domain) equal to the website as the service trims it
+// (trimV1OrgServiceWebsite), or a name equal case-insensitively to name or
+// to clearbitName (the legal name in a Clearbit conflict, which the service
+// compares exactly); not soft-deleted,
+// of any record type, excluding the individual placeholder accounts. A
+// website match ranks above a name-only match, then
+// compareAccountsForDomainMatch against the v2 website's domain; several
+// matches are logged at WARN. Returns "" when none match.
+func findV1OrgAfterCreateConflict(ctx context.Context, name, website, clearbitName string) (string, error) {
+	trimmedWebsite := trimV1OrgServiceWebsite(website)
+	var names []string
+	for _, n := range []string{name, clearbitName} {
+		if n = strings.TrimSpace(n); n != "" {
+			names = append(names, n)
+		}
+	}
+	log := logger.With("organization_name", name, "organization_website", website, "clearbit_name", clearbitName)
+	matches, err := findAccountsForOrgCreateConflictFn(ctx, trimmedWebsite, names, v1IndividualPlaceholderAccountSFIDs)
+	if err != nil {
+		return "", err
+	}
+	if len(matches) == 0 {
+		log.InfoContext(ctx, "v1 org create conflicted; no account matches the website or name")
+		return "", nil
+	}
+	websiteMatch := func(row *accountRow) bool {
+		return trimmedWebsite != "" &&
+			(v1OrgServiceTrimmedWebsite(row.Website.String) == trimmedWebsite ||
+				v1OrgServiceTrimmedWebsite(row.Domain.String) == trimmedWebsite)
+	}
+	domain := normalizeDomain(website)
+	slices.SortStableFunc(matches, func(a, b accountRow) int {
+		if aw, bw := websiteMatch(&a), websiteMatch(&b); aw != bw {
+			if aw {
+				return -1
+			}
+			return 1
+		}
+		return compareAccountsForDomainMatch(a, b, domain)
+	})
+	log = log.With("account_sfid", matches[0].ID, "website_match", websiteMatch(&matches[0]))
+	if len(matches) > 1 {
+		log.With("candidate_ids", accountRowIDs(matches)).
+			WarnContext(ctx, "v1 org create conflicted; several accounts match the website or name, selecting by website match, match rank, alias count, and age")
+	} else {
+		log.InfoContext(ctx, "v1 org create conflicted; found the existing account")
+	}
+	return matches[0].ID, nil
 }
 
 // lookupB2CAccountBySFIDFn is the salesforce.account lookup by sfid. Tests
@@ -482,6 +637,175 @@ func lookupV1Org(ctx context.Context, sfid string) (*V1Organization, error) {
 		Name:   row.Name.String,
 		Domain: row.Domain.String,
 	}, nil
+}
+
+// v1IndividualPlaceholderAccountSFIDs are v1 placeholder accounts used for
+// individuals with no organization affiliation. A v2 organization never
+// resolves to one of them.
+var v1IndividualPlaceholderAccountSFIDs = []string{
+	"0014100001NrJWnAAN", // Individual - No Account.
+	"001QP00000d1O8QYAU", // Individual - No Account 20.
+	"001Kc000002THcsIAG", // individual with no account.
+}
+
+// isIndividualPlaceholderAccount reports whether sfid (normalized to 18
+// chars) is one of v1IndividualPlaceholderAccountSFIDs.
+func isIndividualPlaceholderAccount(sfid string) bool {
+	return slices.Contains(v1IndividualPlaceholderAccountSFIDs, sfid)
+}
+
+// normalizeAccountSFID trims an account SFID and expands a 15-char
+// Salesforce ID to its 18-char form. Any other value, including every
+// 18-char ID, is returned trimmed but otherwise unchanged:
+// sfidvalidator.Normalize18 recomputes the last three characters of an
+// 18-char ID, which rewrites an Organization Service account id ("lf" + 16
+// random alphanumerics, no Salesforce checksum) into an id no
+// salesforce.account row has.
+func normalizeAccountSFID(accountSFID string) string {
+	id := strings.TrimSpace(accountSFID)
+	if len(id) != 15 {
+		return id
+	}
+	if normalized, err := sfidvalidator.Normalize18(id); err == nil {
+		return normalized
+	}
+	return id
+}
+
+// lookupLiveV1B2CAccountSFIDFn is the live salesforce.account SFID check.
+// Tests may replace it to stub database lookups.
+var lookupLiveV1B2CAccountSFIDFn = lookupLiveV1B2CAccountSFID
+
+// lookupLiveV1B2CAccountSFID returns the 18-char sfid of the live,
+// non-placeholder salesforce.account row for accountSFID, or "" when there
+// is none. Errors are returned only for database failures.
+func lookupLiveV1B2CAccountSFID(ctx context.Context, accountSFID string) (string, error) {
+	id := normalizeAccountSFID(accountSFID)
+	if id == "" || isIndividualPlaceholderAccount(id) {
+		return "", nil
+	}
+	row, err := lookupB2CAccountBySFIDFn(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if row == nil || row.IsDeleted.Bool {
+		return "", nil
+	}
+	return row.ID, nil
+}
+
+// domainAliasSeparator splits salesforce.account domain_alias__c values,
+// which are comma- and/or newline-separated lists.
+var domainAliasSeparator = regexp.MustCompile(`[\s,]+`)
+
+// parseDomainAliases returns the distinct normalized domains in a
+// domain_alias__c value. Tokens without a dot (such as the "--- Merged
+// Data:" markers left by account merges) are skipped.
+func parseDomainAliases(aliases string) []string {
+	var domains []string
+	for _, token := range domainAliasSeparator.Split(aliases, -1) {
+		domain := normalizeDomain(token)
+		if !strings.Contains(domain, ".") || slices.Contains(domains, domain) {
+			continue
+		}
+		domains = append(domains, domain)
+	}
+	return domains
+}
+
+// accountMatchesPrimaryDomain reports whether row's normalized website or
+// primary domain exactly matches domain.
+func accountMatchesPrimaryDomain(row *accountRow, domain string) bool {
+	return normalizeDomain(row.Website.String) == domain ||
+		normalizeDomain(row.Domain.String) == domain
+}
+
+// accountMatchesDomain reports whether row's normalized website, primary
+// domain, or any domain alias exactly matches domain.
+func accountMatchesDomain(row *accountRow, domain string) bool {
+	return accountMatchesPrimaryDomain(row, domain) ||
+		slices.Contains(parseDomainAliases(row.DomainAlias.String), domain)
+}
+
+// searchV1B2CAccountByDomainFn is the salesforce.account domain search.
+// Tests may replace it to stub database lookups.
+var searchV1B2CAccountByDomainFn = searchV1B2CAccountByDomain
+
+// searchV1B2CAccountByDomain returns the sfid of the live salesforce.account
+// whose website, primary domain, or domain aliases match domain (which must
+// already be normalized with normalizeDomain), case-insensitively. When
+// several accounts match, see compareAccountsForDomainMatch for which one
+// wins. Returns "" when none match.
+func searchV1B2CAccountByDomain(ctx context.Context, domain string) (string, error) {
+	if domain == "" {
+		return "", nil
+	}
+	candidates, err := dbFindB2CAccountCandidatesByDomain(ctx, domain, v1IndividualPlaceholderAccountSFIDs)
+	if err != nil {
+		return "", err
+	}
+	if len(candidates) == accountDomainCandidateLimit {
+		logger.With("domain", domain, "limit", accountDomainCandidateLimit).
+			WarnContext(ctx, "v1 account domain candidates hit the query limit; alias-only matches may have been dropped")
+	}
+	var matches []accountRow
+	for i := range candidates {
+		if accountMatchesDomain(&candidates[i], domain) {
+			matches = append(matches, candidates[i])
+		}
+	}
+	if len(matches) == 0 {
+		return "", nil
+	}
+	slices.SortStableFunc(matches, func(a, b accountRow) int {
+		return compareAccountsForDomainMatch(a, b, domain)
+	})
+	if len(matches) > 1 {
+		logger.With(
+			"domain", domain,
+			"candidate_ids", accountRowIDs(matches),
+			"selected_account_sfid", matches[0].ID,
+		).WarnContext(ctx, "multiple v1 accounts match domain, selecting by match rank, alias count, and age")
+	}
+	return matches[0].ID, nil
+}
+
+// accountRowIDs returns the IDs of rows, in order.
+func accountRowIDs(rows []accountRow) []string {
+	ids := make([]string, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, row.ID)
+	}
+	return ids
+}
+
+// compareAccountsForDomainMatch orders accounts matching domain so that
+// website or primary domain matches come before alias-only matches (alias
+// lists roll up subsidiary domains onto parent accounts), then by descending
+// domain alias count, then ascending createddate (missing dates last), then
+// ascending sfid.
+func compareAccountsForDomainMatch(a, b accountRow, domain string) int {
+	aPrimary, bPrimary := accountMatchesPrimaryDomain(&a, domain), accountMatchesPrimaryDomain(&b, domain)
+	if aPrimary != bPrimary {
+		if aPrimary {
+			return -1
+		}
+		return 1
+	}
+	if c := cmp.Compare(len(parseDomainAliases(b.DomainAlias.String)), len(parseDomainAliases(a.DomainAlias.String))); c != 0 {
+		return c
+	}
+	switch {
+	case a.CreatedDate.Valid && !b.CreatedDate.Valid:
+		return -1
+	case !a.CreatedDate.Valid && b.CreatedDate.Valid:
+		return 1
+	case a.CreatedDate.Valid && b.CreatedDate.Valid:
+		if c := a.CreatedDate.Time.Compare(b.CreatedDate.Time); c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(a.ID, b.ID)
 }
 
 // projectServiceCommitteeCreate is the request body for POST /v2/projects/{projectId}/committees.
