@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/linuxfoundation/lfx-v1-sync-helper/internal/sfid"
@@ -1432,6 +1433,10 @@ func resolveOrgIDOrFallback(ctx context.Context, data map[string]any, orgID, org
 	if err == nil || !isFinalCommitteeEventDelivery(ctx) {
 		return accountSFID, err
 	}
+	policy, _ := ctx.Value(conflictOnlyOrgFallbackKey{}).(*conflictOnlyOrgFallback)
+	if policy != nil && !errors.Is(err, errV1OrgCreateConflict) {
+		return "", fmt.Errorf("%w: %w", errOrgResolutionFailed, err)
+	}
 	memberUID, _ := data["uid"].(string)
 	committeeUID, _ := data["committee_uid"].(string)
 	msg := "v1 organization could not be resolved on the final delivery; syncing committee member to v1 without an organization (set its account in v1 by hand)"
@@ -1448,7 +1453,35 @@ func resolveOrgIDOrFallback(ctx context.Context, data map[string]any, orgID, org
 		"organization_name", orgName,
 		"organization_website", orgWebsite,
 	).WarnContext(ctx, msg)
+	if policy != nil {
+		policy.used.Store(true)
+	}
 	return "", nil
+}
+
+// errOrgResolutionFailed wraps an org resolution error that
+// withConflictOnlyOrgFallback kept from taking the final-delivery fallback.
+var errOrgResolutionFailed = errors.New("v1 organization resolution failed")
+
+type conflictOnlyOrgFallbackKey struct{}
+
+// conflictOnlyOrgFallback records whether resolveOrgIDOrFallback took the
+// final-delivery fallback under withConflictOnlyOrgFallback.
+type conflictOnlyOrgFallback struct{ used atomic.Bool }
+
+// Used reports whether a member was synced without its organization.
+func (p *conflictOnlyOrgFallback) Used() bool { return p.used.Load() }
+
+// withConflictOnlyOrgFallback narrows the final-delivery fallback for a
+// caller that can be re-run (--sync-committee-members): only an unresolved
+// create conflict (errV1OrgCreateConflict), which a retry would not resolve,
+// syncs the member without an organization. Any other org error (a failed
+// create, a search error, the org-resolution deadline) is returned wrapped in
+// errOrgResolutionFailed so the member fails instead. The committee-events
+// consumer never sets it, so its final delivery is unchanged.
+func withConflictOnlyOrgFallback(ctx context.Context) (context.Context, *conflictOnlyOrgFallback) {
+	policy := &conflictOnlyOrgFallback{}
+	return context.WithValue(ctx, conflictOnlyOrgFallbackKey{}, policy), policy
 }
 
 type orgResolutionMemoKey struct{}
