@@ -61,6 +61,10 @@ type memberDataField struct {
 	// precheck returns a skip reason when the field must not be written for
 	// this member, or "".
 	precheck func(m *committeeservice.CommitteeMemberFullWithReadonlyAttributes) string
+	// allowHelperEdited lets the field be copied from a v1 row whose
+	// lastmodifiedbyid is this helper. Other fields skip such a row
+	// (v1_edited_by_helper), since the live v1→v2 path drops it too.
+	allowHelperEdited bool
 }
 
 // Errors a memberDataField.valid returns for a v1 value it does not accept.
@@ -136,8 +140,16 @@ var memberDataFields = map[string]memberDataField{
 	// compare exactly after trimming, so a case-only difference is v2_set
 	// unless --overwrite is passed. A title over the v2 limit is skipped as
 	// v1_too_long, never truncated.
+	//
+	// It is copied from rows the helper last edited: v1 copies a title onto
+	// the person's other rows in the same project without changing their
+	// lastmodifiedbyid, so the live loop guard drops exactly the titles this
+	// field repairs. A row the helper wrote from v2 already holds v2's title
+	// and is a noop; a v2→v1 PATCH still in flight is caught by the
+	// pending_marker check.
 	"job_title": {
-		name: "job_title",
+		name:              "job_title",
+		allowHelperEdited: true,
 		v1: func(row map[string]any) string {
 			title, _ := row["title"].(string)
 			return normalizeMemberJobTitle(title)
@@ -225,7 +237,9 @@ func computeMemberDataChanges(fields []memberDataField, member *committeeservice
 			continue
 		}
 		if f.valid != nil {
-			if ok, err := f.valid(v1Value); !ok {
+			// A value is accepted only when valid says ok with no error, so a
+			// validator whose two results disagree never lets a value through.
+			if ok, err := f.valid(v1Value); !ok || err != nil {
 				skips[f.name] = memberDataInvalidReason(err)
 				continue
 			}
@@ -627,7 +641,7 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 	}
 
 	// 3. The v1 row.
-	row, out := memberDataReadV1Row(ctx, recordSFID, paceRead)
+	row, fields, helperSkips, out := memberDataReadV1Row(ctx, recordSFID, opts.fields, paceRead)
 	if out != nil {
 		return *out
 	}
@@ -650,7 +664,10 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 	}
 
 	// 5. Change set.
-	changes, skips := computeMemberDataChanges(opts.fields, member, row, opts.overwrite)
+	changes, skips := computeMemberDataChanges(fields, member, row, opts.overwrite)
+	for name, reason := range helperSkips {
+		skips[name] = reason
+	}
 	if len(skips) == 0 {
 		skips = nil
 	}
@@ -710,14 +727,16 @@ func backfillOneMemberData(parent context.Context, target committeeMemberTarget,
 		}
 		return withFields(*out)
 	}
-	freshRow, out := memberDataReadV1Row(ctx, recordSFID, paceRead)
+	freshRow, freshFields, _, out := memberDataReadV1Row(ctx, recordSFID, opts.fields, paceRead)
 	if out != nil {
 		if out.interrupted {
 			return *out
 		}
 		return withFields(*out)
 	}
-	freshChanges, _ := computeMemberDataChanges(opts.fields, member, freshRow, opts.overwrite)
+	// A row that became helper-edited during the wait drops the fields that
+	// do not allow it, so the change set differs and the member is skipped.
+	freshChanges, _ := computeMemberDataChanges(freshFields, member, freshRow, opts.overwrite)
 	if !sameMemberDataChanges(changes, freshChanges) ||
 		strings.TrimSpace(fmt.Sprint(freshRow["collaboration_name__c"])) != strings.TrimSpace(fmt.Sprint(row["collaboration_name__c"])) {
 		return withFields(memberDataSkip("v1_changed_during_wait"))
@@ -788,13 +807,17 @@ func memberDataInterrupted() memberDataOutcome {
 	return memberDataOutcome{kind: "failed", reason: "interrupted", interrupted: true}
 }
 
-// memberDataReadV1Row reads the member's v1 row, paced by paceRead. A non-nil
-// outcome means the member stops there: v1_read, v1_missing, v1_deleted,
-// v1_edited_by_helper, or an interrupted wait.
-func memberDataReadV1Row(ctx context.Context, recordSFID string, paceRead func() error) (map[string]any, *memberDataOutcome) {
+// memberDataReadV1Row reads the member's v1 row, paced by paceRead, and
+// returns the selected fields that may be copied from it. For a row the helper
+// last edited, those are the fields with allowHelperEdited; each other field
+// is returned in helperSkips as v1_edited_by_helper. A non-nil outcome means
+// the member stops there: v1_read, v1_missing, v1_deleted,
+// v1_edited_by_helper (no selected field allows such a row), or an
+// interrupted wait.
+func memberDataReadV1Row(ctx context.Context, recordSFID string, fields []memberDataField, paceRead func() error) (row map[string]any, usable []memberDataField, helperSkips map[string]string, _ *memberDataOutcome) {
 	if paceRead() != nil {
 		out := memberDataInterrupted()
-		return nil, &out
+		return nil, nil, nil, &out
 	}
 	row, state, err := readV1ObjectState(ctx, "platform-community__c."+recordSFID)
 	var out memberDataOutcome
@@ -805,12 +828,23 @@ func memberDataReadV1Row(ctx context.Context, recordSFID string, paceRead func()
 		out = memberDataSkip("v1_missing")
 	case state == v1ObjectDeleted:
 		out = memberDataSkip("v1_deleted")
-	case shouldSkipSync(ctx, row):
-		out = memberDataSkip("v1_edited_by_helper")
+	case !shouldSkipSync(ctx, row):
+		return row, fields, nil, nil
 	default:
-		return row, nil
+		helperSkips = map[string]string{}
+		for _, f := range fields {
+			if f.allowHelperEdited {
+				usable = append(usable, f)
+			} else {
+				helperSkips[f.name] = "v1_edited_by_helper"
+			}
+		}
+		if len(usable) > 0 {
+			return row, usable, helperSkips, nil
+		}
+		out = memberDataSkip("v1_edited_by_helper")
 	}
-	return nil, &out
+	return nil, nil, nil, &out
 }
 
 // memberDataInFlight checks for a write in flight: a fresh v1→v2 update

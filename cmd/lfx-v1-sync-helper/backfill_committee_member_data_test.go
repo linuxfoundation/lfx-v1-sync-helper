@@ -1158,6 +1158,9 @@ func TestComputeMemberDataChanges_JobTitle(t *testing.T) {
 		{name: "padded v1 written trimmed", v2: nil, v1: "\tTitle A  ", wantChange: "Title A"},
 		{name: "200 characters written", v2: nil, v1: at200, wantChange: at200},
 		{name: "over 200 characters skipped", v2: nil, v1: over200, wantSkip: "v1_too_long"},
+		{name: "201 multibyte characters skipped", v2: nil, v1: strings.Repeat("é", 201), wantSkip: "v1_too_long"},
+		{name: "under 200 characters but over 200 bytes written", v2: nil, v1: strings.Repeat("é", 150), wantChange: strings.Repeat("é", 150)},
+		{name: "padding-only difference, overwrite is noop", v2: strp("Title A  "), v1: "  Title A", overwrite: true},
 		{name: "over 200 characters skipped, overwrite", v2: strp("Title B"), v1: over200, overwrite: true, wantSkip: "v1_too_long"},
 	}
 	for _, tc := range tests {
@@ -1305,4 +1308,130 @@ func TestBackfillMemberData_JobTitleAndVotingStartDate(t *testing.T) {
 			t.Errorf("stored title/date = %q/%q", stringPtrToString(stored.JobTitle), stringPtrToString(stored.Voting.StartDate))
 		}
 	})
+}
+
+// helperEditor is the lastmodifiedbyid the test config treats as the helper.
+const helperEditor = "synthetic-sync-client@clients"
+
+func TestBackfillMemberData_JobTitleFromHelperEditedRow(t *testing.T) {
+	t.Run("job_title copied from a helper-edited row", func(t *testing.T) {
+		mt := setupMemberDataTest(t)
+		m := mdFullMember(1)
+		m.JobTitle = strp("-")
+		mt.addMember(1, m, map[string]any{"title": "Title A", "lastmodifiedbyid": helperEditor})
+		res := mt.run(mt.optsFields("job_title", mdTarget(1)))
+		if res.updated != 1 || res.failures() != 0 {
+			t.Fatalf("result = %+v, want one update", res)
+		}
+		if got := stringPtrToString(mt.members[mdMemberUID(1)].JobTitle); got != "Title A" {
+			t.Errorf("stored title = %q, want the v1 title", got)
+		}
+	})
+	t.Run("equal title on a helper-edited row is noop", func(t *testing.T) {
+		mt := setupMemberDataTest(t)
+		mt.failOnWrite = true
+		m := mdFullMember(1)
+		m.JobTitle = strp("Title A")
+		mt.addMember(1, m, map[string]any{"title": "Title A", "lastmodifiedbyid": helperEditor})
+		res := mt.run(mt.optsFields("job_title", mdTarget(1)))
+		if res.noop != 1 {
+			t.Fatalf("result = %+v, want noop", res)
+		}
+	})
+	t.Run("voting_start_date still skips a helper-edited row", func(t *testing.T) {
+		mt := setupMemberDataTest(t)
+		m := mdFullMember(1)
+		m.JobTitle = nil
+		mt.addMember(1, m, map[string]any{"title": "Title A", "lastmodifiedbyid": helperEditor})
+		res := mt.run(mt.optsFields("job_title,voting_start_date", mdTarget(1)))
+		if res.updated != 1 {
+			t.Fatalf("result = %+v, want one update", res)
+		}
+		stored := mt.members[mdMemberUID(1)]
+		if stringPtrToString(stored.JobTitle) != "Title A" {
+			t.Errorf("stored title = %q, want the v1 title", stringPtrToString(stored.JobTitle))
+		}
+		if stored.Voting.StartDate != nil {
+			t.Errorf("voting start date written from a helper-edited row: %q", stringPtrToString(stored.Voting.StartDate))
+		}
+	})
+	t.Run("pending marker still blocks", func(t *testing.T) {
+		mt := setupMemberDataTest(t)
+		mt.failOnWrite = true
+		m := mdFullMember(1)
+		m.JobTitle = nil
+		mt.addMember(1, m, map[string]any{"title": "Title A", "lastmodifiedbyid": helperEditor})
+		mt.seed(t, pendingMarkerKey(markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, mdMemberUID(1)), strconv.FormatInt(time.Now().Unix(), 10))
+		res := mt.run(mt.optsFields("job_title", mdTarget(1)))
+		if res.skipped["pending_marker"] != 1 {
+			t.Fatalf("result = %+v, want pending_marker", res)
+		}
+	})
+}
+
+func TestBackfillMemberData_JobTitleRecheckHelperEdited(t *testing.T) {
+	tests := []struct {
+		name   string
+		fields string
+		want   string // "" for an update
+	}{
+		{name: "job_title only: still written", fields: "job_title"},
+		{name: "with voting_start_date: change set differs", fields: "job_title,voting_start_date", want: "v1_changed_during_wait"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mt := setupMemberDataTest(t)
+			m := mdFullMember(1)
+			m.JobTitle = nil
+			mt.addMember(1, m, map[string]any{"title": "Title A"})
+			mt.failOnWrite = tc.want != ""
+			opts := mt.optsFields(tc.fields, mdTarget(1))
+			opts.wait = func(context.Context) error {
+				mt.waits++
+				mt.setV1Row(mdRecordSFID(1), mdV1Row(1, map[string]any{"title": "Title A", "lastmodifiedbyid": helperEditor}))
+				return nil
+			}
+			res := mt.run(opts)
+			if tc.want == "" {
+				if res.updated != 1 {
+					t.Fatalf("result = %+v, want one update", res)
+				}
+				return
+			}
+			if res.skipped[tc.want] != 1 || len(mt.updates) != 0 {
+				t.Fatalf("result = %+v, want skipped %s", res, tc.want)
+			}
+		})
+	}
+}
+
+func TestComputeMemberDataChanges_JobTitleWithVotingUnset(t *testing.T) {
+	fields, err := parseMemberDataFields("job_title,voting_start_date")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := mdFullMember(1)
+	m.JobTitle = nil
+	m.Voting.Status = ""
+	changes, skips := computeMemberDataChanges(fields, m, map[string]any{"title": "Title A", "votind_start_date__c": "2020-05-01"}, false)
+	if len(changes) != 1 || changes[0].field.name != "job_title" || changes[0].value != "Title A" {
+		t.Errorf("changes = %+v, want only job_title", changes)
+	}
+	if skips["voting_start_date"] != "voting_status_unset" {
+		t.Errorf("skips = %v, want voting_start_date voting_status_unset", skips)
+	}
+}
+
+func TestComputeMemberDataChanges_ValidResultsMustAgree(t *testing.T) {
+	f := memberDataField{
+		name:  "synthetic",
+		v1:    func(map[string]any) string { return "x" },
+		v2:    func(*committeeservice.CommitteeMemberFullWithReadonlyAttributes) string { return "" },
+		valid: func(string) (bool, error) { return true, errMemberDataV1TooLong },
+		set:   func(*committeeservice.UpdateCommitteeMemberPayload, string) {},
+	}
+	changes, skips := computeMemberDataChanges([]memberDataField{f}, mdFullMember(1), nil, false)
+	if len(changes) != 0 || skips["synthetic"] != "v1_too_long" {
+		t.Errorf("changes = %+v, skips = %v; want v1_too_long and no change", changes, skips)
+	}
 }
