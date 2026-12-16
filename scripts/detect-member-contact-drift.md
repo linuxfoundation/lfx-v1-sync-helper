@@ -109,6 +109,7 @@ reverse mapping:
 | `record_deleted_v1` / `record_missing_v1` | The linked v1 row is deleted or absent. | Out of scope here (see #2100). |
 | `record_unresolved` | There is no companion, unique forward mapping, or unique committee+contact row. | Investigate. |
 | `record_owner_conflict` | The resolved record's `committee_member.sfid.*` forward mapping names another member (for example a stale companion). A PATCH of that row would re-sync the other member. | Repair the mappings by hand. |
+| `forward_mapping_missing` | The row would be `contact_drift_merge`, `contact_drift_other` or `username_drift`, but its `committee_member.sfid.<record>` forward mapping is missing or tombstoned. The sync-helper finds the member only by that key: on a miss it creates a member, and on a tombstone it skips the event, so a re-sync would not update this member. | Repair the forward mapping by hand, then re-run the detector. |
 | `committee_mismatch`, `bad_reverse_mapping`, `legacy_reverse` | Mapping anomalies; `legacy_reverse` rows can't be checked by contact. | Investigate. |
 | `ok` | The mapping and the row agree. | None. |
 
@@ -117,7 +118,8 @@ The `record_source` column says how the script found the record: `companion`,
 the mapped contact SFID (older members) does not name a row, so it is ignored
 and the committee+contact fallback is used instead. Whatever the source, a record
 whose forward mapping belongs to another member is reported as
-`record_owner_conflict`, never as drift.
+`record_owner_conflict`, never as drift. A row that would need a re-sync but has
+no live forward mapping for its record is reported as `forward_mapping_missing`.
 
 `affected_users.csv` lists every merge's final surviving contact, plus the
 current contact of every drifted member. Resolve those SFIDs to usernames into a

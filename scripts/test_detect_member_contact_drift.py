@@ -60,12 +60,15 @@ class DetectMemberContactDriftTests(unittest.TestCase):
         mappings = {
             REVERSE + uid(1): f"{PROJECT}:{COMMITTEE}:{MID}",
             COMPANION + uid(1): rec(1),
+            FORWARD + rec(1): f"{committee_uid}:{uid(1)}",
             REVERSE + uid(2): f"{PROJECT}:{COMMITTEE}:{NEW}",
             FORWARD + rec(2): f"{committee_uid}:{uid(2)}",
             REVERSE + uid(3): f"{PROJECT}:{COMMITTEE}:{OLD}",
             COMPANION + uid(3): rec(3),
+            FORWARD + rec(3): f"{committee_uid}:{uid(3)}",
             REVERSE + uid(4): f"{PROJECT}:{COMMITTEE}:{STRANGER}",
             COMPANION + uid(4): rec(4),
+            FORWARD + rec(4): f"{committee_uid}:{uid(4)}",
             REVERSE + uid(5): f"{PROJECT}:{COMMITTEE}:{NEW}",
             COMPANION + uid(5): rec(5),
             REVERSE + uid(6): f"{PROJECT}:{COMMITTEE}:{NEW}",
@@ -152,12 +155,52 @@ class DetectMemberContactDriftTests(unittest.TestCase):
         self.assertEqual(rows[uid(2)]["status"], "contact_drift_merge")
         self.assertEqual(rows[uid(3)]["status"], "contact_drift_merge")
 
+    def test_missing_forward_mapping_is_not_actionable(self):
+        committee_uid = uid(999)
+        v1_rows = dict([v1(rec(1), NEW), v1(rec(2), NEW), v1(rec(3), NEW)])
+        merges = {OLD: (NEW, "2024-01-01")}
+        mappings = {
+            # Companion only: no forward mapping for the record.
+            REVERSE + uid(1): f"{PROJECT}:{COMMITTEE}:{OLD}",
+            COMPANION + uid(1): rec(1),
+            # Contact differs without a merge, no forward mapping.
+            REVERSE + uid(2): f"{PROJECT}:{COMMITTEE}:{STRANGER}",
+            COMPANION + uid(2): rec(2),
+            # Live forward mapping naming this member stays actionable.
+            REVERSE + uid(3): f"{PROJECT}:{COMMITTEE}:{OLD}",
+            COMPANION + uid(3): rec(3),
+            FORWARD + rec(3): f"{committee_uid}:{uid(3)}",
+        }
+        rows = {r["member_uid"]: r for r in compare(v1_rows, merges, mappings)}
+        self.assertEqual(rows[uid(1)]["status"], "forward_mapping_missing")
+        self.assertEqual(rows[uid(1)]["record_sfid"], rec(1))
+        self.assertEqual(rows[uid(1)]["merge_target_sfid"], NEW)
+        self.assertEqual(rows[uid(2)]["status"], "forward_mapping_missing")
+        self.assertEqual(rows[uid(3)]["status"], "contact_drift_merge")
+
+    def test_tombstoned_forward_mapping_is_not_actionable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mappings.csv"
+            write(
+                path,
+                ["mapping_key", "mapping_value", "tombstoned"],
+                [
+                    [REVERSE + uid(1), f"{PROJECT}:{COMMITTEE}:{OLD}", "f"],
+                    [COMPANION + uid(1), rec(1), "f"],
+                    [FORWARD + rec(1), "", "t"],
+                ],
+            )
+            mappings = load_mappings(path)
+        rows = list(compare(dict([v1(rec(1), NEW)]), {OLD: (NEW, "1")}, mappings))
+        self.assertEqual(rows[0]["status"], "forward_mapping_missing")
+
     def test_username_check(self):
         v1_rows = dict([v1(rec(1), NEW), v1(rec(2), NEW), v1(rec(3), NEW)])
         mappings = {}
         for n in (1, 2, 3):
             mappings[REVERSE + uid(n)] = f"{PROJECT}:{COMMITTEE}:{NEW}"
             mappings[COMPANION + uid(n)] = rec(n)
+            mappings[FORWARD + rec(n)] = uid(n)
         contacts = {NEW: {"isdeleted": "f", "username_sha256": "h-new"}}
         v2_members = {
             uid(1): {"committee_uid": "", "username_sha256": "h-new"},

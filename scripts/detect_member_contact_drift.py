@@ -56,6 +56,9 @@ FIELDS = (
 
 USER_FIELDS = ("contact_sfid", "reason")
 
+# Statuses whose fix is a re-sync of the v1 row.
+RESYNC_STATUSES = {"contact_drift_merge", "contact_drift_other", "username_drift"}
+
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -303,6 +306,12 @@ def compare(v1_rows, merges, mappings, contacts=None, v2_members=None):
             out["status"] = "username_drift"
         else:
             out["status"] = "ok"
+        if out["status"] in RESYNC_STATUSES and record not in owner_by_record:
+            # handleCommitteeMemberUpdate finds the member only by the live
+            # record-keyed forward mapping: on a miss it creates a member, and
+            # on a tombstone it skips the event, so a re-sync would not update
+            # this member.
+            out["status"] = "forward_mapping_missing"
         yield out
 
 
@@ -360,12 +369,7 @@ def affected_users(results, merges):
         reasons[target].add("merge_target")
     for row in results:
         if (
-            row["status"]
-            in {
-                "contact_drift_merge",
-                "contact_drift_other",
-                "username_drift",
-            }
+            row["status"] in RESYNC_STATUSES | {"forward_mapping_missing"}
             and row["v1_contact_sfid"]
         ):
             reasons[row["v1_contact_sfid"]].add(row["status"])
