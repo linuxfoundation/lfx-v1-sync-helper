@@ -171,6 +171,58 @@ func TestSyncCommitteeMemberUpdateToV1SkipsNoopPatch(t *testing.T) {
 	}
 }
 
+// TestSyncCommitteeMemberUpdateToV1SparseTwinOrganization covers a v1
+// member whose account__c is a sparse account and whose v2 organization is
+// the B2B-backed account lookupV1MemberOrg replaced it with: the
+// organization is left out of the PATCH, so a re-index does not PATCH and a
+// real change does not rewrite the v1 account.
+func TestSyncCommitteeMemberUpdateToV1SparseTwinOrganization(t *testing.T) {
+	const sparseID = "lfSparse0000000009"
+	tests := []struct {
+		name      string
+		resolved  string // the id lookupV1MemberOrg returns for sparseID
+		lookupErr error
+		record    func(map[string]any)
+		wantPatch bool
+		wantOrg   bool // OrganizationID in the PATCH body
+	}{
+		{name: "replacement equals the v2 organization", resolved: testMemberOrgSFID},
+		{name: "real change keeps the v1 account", resolved: testMemberOrgSFID, record: func(r map[string]any) { r["title"] = "Manager" }, wantPatch: true},
+		{name: "replacement is another account", resolved: "001000000000002AAA", wantPatch: true, wantOrg: true},
+		{name: "sparse account not replaced", resolved: sparseID, wantPatch: true, wantOrg: true},
+		{name: "lookup error sends the organization", lookupErr: errors.New("connection refused"), wantPatch: true, wantOrg: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := setupSyncTest(t, http.StatusOK, `{}`)
+			lookupV1MemberOrgFn = func(_ context.Context, sfid string) (*V1Organization, error) {
+				if sfid != sparseID {
+					t.Errorf("member org lookup for %q, want %q", sfid, sparseID)
+				}
+				if tt.lookupErr != nil {
+					return nil, tt.lookupErr
+				}
+				return &V1Organization{ID: tt.resolved, Name: "Example Org"}, nil
+			}
+			h.seed(t, committeeMemberRecordSFIDKey(noopMemberUID), noopRecordSFID)
+			record := noopMemberRecord()
+			record["account__c"] = sparseID
+			if tt.record != nil {
+				tt.record(record)
+			}
+			seedNoopMemberRecord(t, h, record)
+			runNoopMemberUpdate(t, h, noopMemberEventData(t))
+			assertNoopRequests(t, h, tt.wantPatch)
+			if tt.wantPatch {
+				_, hasOrg := h.recordedRequests()[0].Body["OrganizationID"]
+				if hasOrg != tt.wantOrg {
+					t.Fatalf("PATCH body has OrganizationID = %v, want %v: %+v", hasOrg, tt.wantOrg, h.recordedRequests()[0].Body)
+				}
+			}
+		})
+	}
+}
+
 // TestSyncCommitteeMemberUpdateToV1NoopVoting covers the voting status
 // equivalences: a v2 member with no voting status (sent as v1NoVotingStatus)
 // equals a v1 "", "None", null or "Observer", while an explicit v2 "Observer"

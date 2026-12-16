@@ -1095,7 +1095,7 @@ func syncCommitteeMemberUpdateToV1(ctx context.Context, memberUID, projectSFID, 
 	if err != nil {
 		return err
 	}
-	if v1CommitteeMemberPatchIsNoop(ctx, log, memberUID, committeeSFID, memberSFID, recordSFID, payload, v2MemberVotingUnset(data)) {
+	if v1CommitteeMemberPatchIsNoop(ctx, log, memberUID, committeeSFID, memberSFID, recordSFID, &payload, v2MemberVotingUnset(data)) {
 		log.DebugContext(ctx, "v1 committee member already matches the v2 update, skipping PATCH")
 		return nil
 	}

@@ -47,7 +47,12 @@ const v1MemberWriteFreshness = v1StaffWriteFreshness
 // votingUnset reports that the v2 member has no voting status, so the
 // v1NoVotingStatus the payload carries may equal a v1 "" or "None". An
 // explicit v2 "Observer" must still be written over a v1 "" or "None".
-func v1CommitteeMemberPatchIsNoop(ctx context.Context, log *slog.Logger, memberUID, committeeSFID, memberSFID, recordSFID string, payload projectServiceCommitteeMemberUpdate, votingUnset bool) bool {
+//
+// When the record is read, an OrganizationID that only stands for the
+// record's sparse account__c is dropped from payload first
+// (dropSparseTwinOrganizationID), so it neither makes the PATCH differ nor
+// rewrites the v1 account when another field does.
+func v1CommitteeMemberPatchIsNoop(ctx context.Context, log *slog.Logger, memberUID, committeeSFID, memberSFID, recordSFID string, payload *projectServiceCommitteeMemberUpdate, votingUnset bool) bool {
 	if recentV1CommitteeMemberWrite(ctx, log, memberUID) {
 		return false
 	}
@@ -78,12 +83,47 @@ func v1CommitteeMemberPatchIsNoop(ctx context.Context, log *slog.Logger, memberU
 		return false
 	}
 
-	diffs := committeeMemberPatchDiffs(payload, record, votingUnset)
+	dropSparseTwinOrganizationID(ctx, log, record, payload)
+	diffs := committeeMemberPatchDiffs(*payload, record, votingUnset)
 	if len(diffs) > 0 {
 		log.With("differing_fields", diffs).DebugContext(ctx, "v1 committee member differs from the PATCH payload")
 		return false
 	}
 	return true
+}
+
+// lookupV1MemberOrgFn is lookupV1MemberOrg. Tests may replace it.
+var lookupV1MemberOrgFn = lookupV1MemberOrg
+
+// dropSparseTwinOrganizationID clears payload.OrganizationID when the v1
+// record's account__c is a sparse account (no B2B account) that
+// lookupV1MemberOrg replaces with exactly that organization. v1→v2 stores the
+// replacement in v2, so every later v2 update of the member, re-index events
+// included, would otherwise PATCH v1 from the sparse account to the B2B one,
+// and project-management copies a member's account to all of that person's
+// rows in the project. OrganizationID is omitempty, so the v1 account is left
+// as it is; sparse v1 accounts are fixed by data repair, not by this sync. A
+// lookup error leaves the payload unchanged (the PATCH is sent as before).
+func dropSparseTwinOrganizationID(ctx context.Context, log *slog.Logger, record map[string]any, payload *projectServiceCommitteeMemberUpdate) {
+	if payload.OrganizationID == "" {
+		return
+	}
+	v1Account, ok := v1RecordString(record, "account__c")
+	if !ok || v1Account == "" || sfidsEqual(v1Account, payload.OrganizationID) {
+		return
+	}
+	org, err := lookupV1MemberOrgFn(ctx, v1Account)
+	if err != nil {
+		log.With(errKey, err, "account_sfid", v1Account).
+			DebugContext(ctx, "could not resolve v1 member account, keeping organization in PATCH")
+		return
+	}
+	if org.ID == v1Account || !sfidsEqual(org.ID, payload.OrganizationID) {
+		return
+	}
+	log.With("account_sfid", v1Account, "organization_id", payload.OrganizationID).
+		InfoContext(ctx, "v2 organization is the B2B-backed account for the v1 member's sparse account, leaving the v1 account unchanged")
+	payload.OrganizationID = ""
 }
 
 // v1CommitteeMemberWriteKey is the v1-mappings key recording when this

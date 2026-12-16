@@ -74,7 +74,11 @@ func setupSyncTest(t *testing.T, status int, response string) *syncTestHarness {
 	origCreatePayload := checkCommitteeCreatePayload
 	origFetchMember, origMemberData := fetchMemberForCreate, readMemberCreateData
 	origMemberCleanup := readMemberCleanupState
-	origLookupAccount := lookupLiveV1B2CAccountSFIDFn
+	origLookupAccount, origMemberOrg := lookupLiveV1B2CAccountSFIDFn, lookupV1MemberOrgFn
+	// Every account resolves to itself unless a test stubs a replacement.
+	lookupV1MemberOrgFn = func(_ context.Context, sfid string) (*V1Organization, error) {
+		return &V1Organization{ID: sfid, Name: "Example Org"}, nil
+	}
 	lookupLiveV1B2CAccountSFIDFn = func(_ context.Context, accountSFID string) (*liveV1Account, error) {
 		return &liveV1Account{SFID: accountSFID, B2BBacked: true}, nil
 	}
@@ -101,7 +105,7 @@ func setupSyncTest(t *testing.T, status int, response string) *syncTestHarness {
 		checkCommitteeCreatePayload = origCreatePayload
 		fetchMemberForCreate, readMemberCreateData = origFetchMember, origMemberData
 		readMemberCleanupState = origMemberCleanup
-		lookupLiveV1B2CAccountSFIDFn = origLookupAccount
+		lookupLiveV1B2CAccountSFIDFn, lookupV1MemberOrgFn = origLookupAccount, origMemberOrg
 		mappingGetInitialBackoff, mappingPutInitialBackoff = origGetBackoff, origPutBackoff
 	})
 	return h
