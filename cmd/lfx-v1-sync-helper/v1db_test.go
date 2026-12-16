@@ -5,7 +5,13 @@ package main
 
 import (
 	"database/sql"
+	"strconv"
+	"strings"
 	"testing"
+	"unicode/utf8"
+
+	"github.com/uptrace/bun"
+	"github.com/uptrace/bun/dialect/pgdialect"
 )
 
 // boolPtr and stringPtr help build sql.NullBool/sql.NullString literals
@@ -237,4 +243,77 @@ func TestCountQualifyingAlternateEmails(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestNormalizedWebsiteSQLBindsOnlyItsPlaceholder guards against "?" in the
+// normalization expression: bun binds every "?" in a fragment, so a regex
+// quantifier there would swallow the domain argument and break the query.
+func TestNormalizedWebsiteSQLBindsOnlyItsPlaceholder(t *testing.T) {
+	sqlDB, err := sql.Open("pgx", "postgres://localhost/unused")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sqlDB.Close() }()
+	db := bun.NewDB(sqlDB, pgdialect.New())
+
+	got := db.NewSelect().ColumnExpr(normalizedWebsiteSQL("a.website")+" = ?", "acme.io").String()
+	want := `SELECT split_part(regexp_replace(lower(btrim(a.website, E'\t\n\x0b\f\r \u0085\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000')), '^(https://){0,1}(http://){0,1}(www\.){0,1}', ''), '/', 1) = 'acme.io'`
+	if got != want {
+		t.Errorf("query =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestWhitespaceTrimSetMatchesTrimSpace checks that the set the SQL btrim
+// strips is exactly the set strings.TrimSpace strips in normalizeDomain, so
+// a website padded with any Go whitespace (such as a no-break space) still
+// matches in SQL.
+func TestWhitespaceTrimSetMatchesTrimSpace(t *testing.T) {
+	var want strings.Builder
+	for r := rune(0); r <= utf8.MaxRune; r++ {
+		if !utf8.ValidRune(r) {
+			continue
+		}
+		if s := string(r); strings.TrimSpace(s) == "" {
+			want.WriteRune(r)
+		}
+	}
+	if whitespaceTrimSet != want.String() {
+		t.Errorf("whitespaceTrimSet = %+q, want %+q", whitespaceTrimSet, want.String())
+	}
+
+	// The SQL literal must decode to the same set. Its escapes (\t, \n,
+	// \x0b, \f, \r, \uXXXX) are also valid Go escapes, so strconv decodes
+	// it the way Postgres decodes an E'...' string.
+	body, ok := strings.CutPrefix(whitespaceTrimSetSQL, "E'")
+	if !ok || !strings.HasSuffix(body, "'") {
+		t.Fatalf("whitespaceTrimSetSQL = %s, want an E'...' literal", whitespaceTrimSetSQL)
+	}
+	body = strings.TrimSuffix(body, "'")
+	if strings.ContainsAny(body, "?'") || strings.Contains(body, `\v`) {
+		t.Fatalf("whitespaceTrimSetSQL = %s contains ?, ' or \\v", whitespaceTrimSetSQL)
+	}
+	decoded, err := strconv.Unquote(`"` + body + `"`)
+	if err != nil {
+		t.Fatalf("decode %s: %v", whitespaceTrimSetSQL, err)
+	}
+	if decoded != whitespaceTrimSet {
+		t.Errorf("whitespaceTrimSetSQL decodes to %+q, want %+q", decoded, whitespaceTrimSet)
+	}
+
+	for _, website := range []string{"\u00a0https://www.example.com/", "\u3000example.com\u2028", "\u0085\texample.com "} {
+		if got := normalizeDomain(website); got != "example.com" {
+			t.Errorf("normalizeDomain(%+q) = %q, want example.com", website, got)
+		}
+	}
+}
+
+// testBunDB returns a bun handle that formats queries without connecting.
+func testBunDB(t *testing.T) *bun.DB {
+	t.Helper()
+	sqlDB, err := sql.Open("pgx", "postgres://localhost/unused")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	return bun.NewDB(sqlDB, pgdialect.New())
 }
