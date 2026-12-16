@@ -782,6 +782,29 @@ var resolveV1UserSFIDByEmailFn = ResolveV1UserSFIDByEmail
 // v1EmailHeldByAnyRowFn is injectable for tests.
 var v1EmailHeldByAnyRowFn = dbEmailHeldByAnyRow
 
+// resolveCommitteeMemberCreateContact returns an existing contact ID or an
+// empty ID when v1 can create a new contact without relinking the email.
+// Without MemberID, v1 looks at all alternate email rows, including those
+// that cannot resolve a contact here. Fail closed if any such row holds
+// the address or more than one live contact qualifies.
+func resolveCommitteeMemberCreateContact(ctx context.Context, email string) (string, error) {
+	userSFID, err := resolveV1UserSFIDByEmailFn(ctx, email)
+	if errors.Is(err, errAmbiguousV1Contact) {
+		return "", fmt.Errorf("%w: committee member email matches more than one v1 contact; not created in v1", errCommitteeCreateManual)
+	}
+	if err != nil || userSFID != "" {
+		return userSFID, err
+	}
+	held, err := v1EmailHeldByAnyRowFn(ctx, email)
+	if err != nil {
+		return "", err
+	}
+	if held {
+		return "", fmt.Errorf("%w: committee member email is held only by v1 alternate email rows that cannot resolve it; not created in v1", errCommitteeCreateManual)
+	}
+	return "", nil
+}
+
 // v1NoRole is the v1 role sent for a structured v2 role with an empty name.
 // It is the "no role" value v1 project-service accepts on write.
 const v1NoRole = "None"
@@ -943,32 +966,13 @@ func syncCommitteeMemberCreateToV1(ctx context.Context, memberUID, committeeUID,
 		payload.VotingEndDate = ved
 	}
 
-	// Attempt to resolve the v1 user SFID by email to populate MemberID.
-	// This links the committee member to an existing v1 platform user if one
-	// exists. Only a verified or primary address of exactly one live contact
-	// resolves (lfx-self-serve-ops#1937). Without MemberID, v1 resolves the
-	// email itself through every alternate email row, unverified, inactive and
-	// deleted ones included: one match becomes the member's contact and several
-	// reject the POST. So the member is POSTed without MemberID only when no
-	// row holds the address, and v1 then creates a new contact. An address that
-	// more than one live contact holds, or that only rows unable to resolve it
-	// hold, is left for manual linking: errCommitteeCreateManual (ERROR, ACK),
-	// before any create attempt fence or v1 organization is written. The
-	// manual-linking errors carry no email or contact SFID.
-	userSFID, err := resolveV1UserSFIDByEmailFn(ctx, email)
-	if errors.Is(err, errAmbiguousV1Contact) {
-		return fmt.Errorf("%w: committee member email matches more than one v1 contact; not created in v1", errCommitteeCreateManual)
-	}
+	userSFID, err := resolveCommitteeMemberCreateContact(ctx, email)
 	if err != nil {
-		return err // transient: database unavailable, redeliver
+		return err
 	}
 	if userSFID != "" {
 		payload.MemberID = userSFID
 		log.With("member_id", userSFID, "email", email).DebugContext(ctx, "resolved user SFID for committee member")
-	} else if held, err := v1EmailHeldByAnyRowFn(ctx, email); err != nil {
-		return err // transient: database unavailable, redeliver
-	} else if held {
-		return fmt.Errorf("%w: committee member email is held only by v1 alternate email rows that cannot resolve it; not created in v1", errCommitteeCreateManual)
 	}
 	// Organization resolution can create a v1 organization, so it runs after
 	// the email checks: a member left for manual linking creates none.

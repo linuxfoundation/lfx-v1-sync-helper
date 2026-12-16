@@ -525,9 +525,10 @@ func TestSyncCommitteeMemberCreateToV1OrgCreateConflict(t *testing.T) {
 			h := setupSyncTest(t, http.StatusOK, `{"ID":"11111111-2222-3333-4444-555555555556","MemberID":"lfContactSFID00002"}`)
 			logs := captureLogs(t)
 			stubOrgResolution(t, createStatusErr(http.StatusConflict, conflictBodyName), nil, nil)
-			origResolve := resolveV1UserSFIDByEmailFn
-			t.Cleanup(func() { resolveV1UserSFIDByEmailFn = origResolve })
+			origResolve, origHeld := resolveV1UserSFIDByEmailFn, v1EmailHeldByAnyRowFn
+			t.Cleanup(func() { resolveV1UserSFIDByEmailFn, v1EmailHeldByAnyRowFn = origResolve, origHeld })
 			resolveV1UserSFIDByEmailFn = func(context.Context, string) (string, error) { return "", nil }
+			v1EmailHeldByAnyRowFn = func(context.Context, string) (bool, error) { return false, nil }
 			stubConflictTestMember(t)
 
 			ctx := t.Context()
