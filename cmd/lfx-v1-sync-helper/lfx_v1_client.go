@@ -656,8 +656,11 @@ func v1OrgFromAccountRow(ctx context.Context, sfid string, row *accountRow) (*V1
 // clears its id, so it would leave a member of a committee that requires an
 // organization with none. Such an account is replaced by the B2B-backed
 // account whose website or primary domain matches its domain
-// (account_domain__c, else website; see findB2BBackedAccountsByDomain) and
-// that lookupV1Org resolves, and with none, resolves to its own id, name
+// (account_domain__c, else website; see findB2BBackedAccountsByDomain), that
+// lookupV1Org resolves, and whose name equals the sparse account's (trimmed,
+// case-insensitive): anyone can create a sparse account with another
+// company's domain through POST /v1/orgs, so the domain alone does not show
+// they are the same organization. With none, it resolves to its own id, name
 // and that domain (normalized, like V1Organization.Domain a bare domain)
 // whatever its record type, so the name and website still satisfy the
 // committee's requirement. Database
@@ -687,6 +690,13 @@ func lookupV1MemberOrg(ctx context.Context, sfid string) (*V1Organization, error
 		for _, b2bSFID := range b2bSFIDs {
 			org, err := lookupV1Org(ctx, b2bSFID)
 			switch {
+			case err == nil && !strings.EqualFold(strings.TrimSpace(org.Name), strings.TrimSpace(row.Name.String)):
+				// Anyone can create a sparse account with another
+				// company's domain (POST /v1/orgs), so the domain alone
+				// does not prove they are the same organization.
+				log.With("replacement_account_sfid", b2bSFID).
+					InfoContext(ctx, "B2B-backed account with the same domain has another name; trying the next")
+				continue
 			case err == nil:
 				// The replacement may match through its website with no
 				// account_domain__c. Keep the matched domain as its website,

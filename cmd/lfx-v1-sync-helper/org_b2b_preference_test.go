@@ -349,7 +349,7 @@ func TestResolveOrgIDPrefersB2BBackedAccount(t *testing.T) {
 // whose account__c is a sparse account.
 func TestLookupV1MemberOrg(t *testing.T) {
 	errDB := errors.New("connection refused")
-	b2bRow := withWebsite(testAccountRow(b2bOrgID1, "Example Org Inc", "example.com", accountLive), "https://example.com")
+	b2bRow := withWebsite(testAccountRow(b2bOrgID1, "Example Org", "example.com", accountLive), "https://example.com")
 	tests := []struct {
 		name           string
 		sfid           string
@@ -366,7 +366,7 @@ func TestLookupV1MemberOrg(t *testing.T) {
 			name: "B2B-backed account resolves as lookupV1Org",
 			sfid: b2bOrgID1,
 			rows: map[string]*accountRow{b2bOrgID1: b2bRow},
-			want: &V1Organization{ID: b2bOrgID1, Name: "Example Org Inc", Domain: "example.com"},
+			want: &V1Organization{ID: b2bOrgID1, Name: "Example Org", Domain: "example.com"},
 		},
 		{
 			name:           "B2B-backed account of another record type is still unresolved",
@@ -394,7 +394,7 @@ func TestLookupV1MemberOrg(t *testing.T) {
 			},
 			b2b:        []string{b2bOrgID1},
 			wantSearch: "example.com",
-			want:       &V1Organization{ID: b2bOrgID1, Name: "Example Org Inc", Domain: "example.com"},
+			want:       &V1Organization{ID: b2bOrgID1, Name: "Example Org", Domain: "example.com"},
 		},
 		{
 			name: "sparse account is replaced through its website",
@@ -405,7 +405,41 @@ func TestLookupV1MemberOrg(t *testing.T) {
 			},
 			b2b:        []string{b2bOrgID1},
 			wantSearch: "example.com",
-			want:       &V1Organization{ID: b2bOrgID1, Name: "Example Org Inc", Domain: "example.com"},
+			want:       &V1Organization{ID: b2bOrgID1, Name: "Example Org", Domain: "example.com"},
+		},
+		{
+			name: "a B2B match with another name keeps the sparse account",
+			sfid: sparseOrgID1,
+			rows: map[string]*accountRow{
+				sparseOrgID1: sparseAccount(testAccountRow(sparseOrgID1, "Other Org", "example.com", accountLive)),
+				b2bOrgID1:    b2bRow,
+			},
+			b2b:        []string{b2bOrgID1},
+			wantSearch: "example.com",
+			want:       &V1Organization{ID: sparseOrgID1, Name: "Other Org", Domain: "example.com"},
+		},
+		{
+			name: "a name that differs only in case and whitespace is replaced",
+			sfid: sparseOrgID1,
+			rows: map[string]*accountRow{
+				sparseOrgID1: sparseAccount(testAccountRow(sparseOrgID1, "  example ORG ", "example.com", accountLive)),
+				b2bOrgID1:    b2bRow,
+			},
+			b2b:        []string{b2bOrgID1},
+			wantSearch: "example.com",
+			want:       &V1Organization{ID: b2bOrgID1, Name: "Example Org", Domain: "example.com"},
+		},
+		{
+			name: "a B2B match with another name is skipped for the next",
+			sfid: sparseOrgID1,
+			rows: map[string]*accountRow{
+				sparseOrgID1: sparseAccount(testAccountRow(sparseOrgID1, "Example Org", "example.com", accountLive)),
+				b2bOrgID2:    testAccountRow(b2bOrgID2, "Victim Corp", "example.com", accountLive),
+				b2bOrgID1:    b2bRow,
+			},
+			b2b:        []string{b2bOrgID2, b2bOrgID1},
+			wantSearch: "example.com",
+			want:       &V1Organization{ID: b2bOrgID1, Name: "Example Org", Domain: "example.com"},
 		},
 		{
 			name: "no B2B match keeps the sparse account's id, name and website, whatever its record type",
@@ -432,11 +466,11 @@ func TestLookupV1MemberOrg(t *testing.T) {
 			sfid: sparseOrgID1,
 			rows: map[string]*accountRow{
 				sparseOrgID1: sparseAccount(testAccountRow(sparseOrgID1, "Example Org", "example.com", accountLive)),
-				b2bOrgID1:    withWebsite(testAccountRow(b2bOrgID1, "Example Org Inc", "", accountLive), "https://www.example.com"),
+				b2bOrgID1:    withWebsite(testAccountRow(b2bOrgID1, "Example Org", "", accountLive), "https://www.example.com"),
 			},
 			b2b:        []string{b2bOrgID1},
 			wantSearch: "example.com",
-			want:       &V1Organization{ID: b2bOrgID1, Name: "Example Org Inc", Domain: "example.com"},
+			want:       &V1Organization{ID: b2bOrgID1, Name: "Example Org", Domain: "example.com"},
 		},
 		{
 			name: "a B2B match of another record type is skipped for the next",
@@ -448,7 +482,7 @@ func TestLookupV1MemberOrg(t *testing.T) {
 			},
 			b2b:        []string{b2bOrgID2, b2bOrgID1},
 			wantSearch: "example.com",
-			want:       &V1Organization{ID: b2bOrgID1, Name: "Example Org Inc", Domain: "example.com"},
+			want:       &V1Organization{ID: b2bOrgID1, Name: "Example Org", Domain: "example.com"},
 		},
 		{
 			name: "sparse account without a domain keeps its name",
@@ -526,13 +560,13 @@ func TestLookupV1MemberOrg(t *testing.T) {
 // that requires an organization accepts the member.
 func TestMapV1CommitteeMemberSparseOrganization(t *testing.T) {
 	sparse := sparseAccount(withWebsite(testAccountRow(sparseOrgID1, "Example Org", "", accountLive), "https://example.com"))
-	b2b := withWebsite(testAccountRow(b2bOrgID1, "Example Org Inc", "example.com", accountLive), "example.com")
+	b2b := withWebsite(testAccountRow(b2bOrgID1, "Example Org", "example.com", accountLive), "example.com")
 	tests := []struct {
 		name                          string
 		b2b                           []string
 		wantID, wantName, wantWebsite string
 	}{
-		{name: "B2B-backed account with the same domain", b2b: []string{b2bOrgID1}, wantID: b2bOrgID1, wantName: "Example Org Inc", wantWebsite: "http://example.com"},
+		{name: "B2B-backed account with the same domain", b2b: []string{b2bOrgID1}, wantID: b2bOrgID1, wantName: "Example Org", wantWebsite: "http://example.com"},
 		{name: "no B2B-backed account", wantID: sparseOrgID1, wantName: "Example Org", wantWebsite: "http://example.com"},
 	}
 	for _, tt := range tests {
