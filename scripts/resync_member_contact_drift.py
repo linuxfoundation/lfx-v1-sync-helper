@@ -188,28 +188,52 @@ def members_path(item):
     )
 
 
+def contact_forms(contact):
+    """The stored forms a contact SFID may have: itself, plus its 15-char form
+    when it is the checksummed expansion of one (the detector writes 18-char).
+    """
+    forms = [contact]
+    if len(contact) == 18 and normalize_sfid(contact[:15]) == contact:
+        forms.append(contact[:15])
+    return forms
+
+
 def read_member(client, item):
-    """Returns (status, member, detail); status None means usable."""
-    rows, offset = [], 0
-    while True:
-        st, d = client.request(
-            "GET",
-            members_path(item),
-            {
-                "pageSize": 200,
-                "offset": offset,
-                "$filter": f"memberid eq {item['contact_sfid']}",
-            },
-        )
-        if st != 200 or not isinstance(d, dict):
-            return "skipped_read_failed", None, f"member list GET -> HTTP {st}"
-        data = d.get("Data") or []
-        rows.extend(data)
-        offset += len(data)
-        total = (d.get("Metadata") or {}).get("TotalSize")
-        if not data or total is None or offset >= total:
-            break
-    mine = [r for r in rows if same_sfid(r.get("MemberID"), item["contact_sfid"])]
+    """Returns (status, member, detail); status None means usable.
+
+    The member filter and the PATCH path match contact_name__c exactly, so
+    every stored form of the contact is queried.
+    """
+    rows, ids = [], set()
+    for contact in contact_forms(item["contact_sfid"]):
+        offset = 0
+        while True:
+            st, d = client.request(
+                "GET",
+                members_path(item),
+                {
+                    "pageSize": 200,
+                    "offset": offset,
+                    "$filter": f"memberid eq {contact}",
+                },
+            )
+            if st != 200 or not isinstance(d, dict):
+                return "skipped_read_failed", None, f"member list GET -> HTTP {st}"
+            data = d.get("Data") or []
+            for r in data:
+                key = r.get("ID") if isinstance(r, dict) else None
+                if key is None or key not in ids:
+                    ids.add(key)
+                    rows.append(r)
+            offset += len(data)
+            total = (d.get("Metadata") or {}).get("TotalSize")
+            if not data or total is None or offset >= total:
+                break
+    mine = [
+        r
+        for r in rows
+        if isinstance(r, dict) and same_sfid(r.get("MemberID"), item["contact_sfid"])
+    ]
     if not mine:
         return "skipped_member_gone", None, "contact not on committee"
     if len(mine) > 1:
@@ -274,7 +298,8 @@ def resync_one(client, item, apply):
         return "skipped_no_body", str(e)
     if not apply:
         return "would_patch", "fields=" + ",".join(sorted(body))
-    path = f"{members_path(item)}/{urllib.parse.quote(item['contact_sfid'], safe='')}"
+    # The live row's MemberID is the contact as stored; PATCH matches it exactly.
+    path = f"{members_path(item)}/{urllib.parse.quote(member['MemberID'], safe='')}"
     st, _ = client.request("PATCH", path, body=body)
     if 200 <= st < 300:
         return "patched", "fields=" + ",".join(sorted(body))

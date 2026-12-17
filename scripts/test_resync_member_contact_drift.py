@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from detect_member_contact_drift import normalize_sfid
 from resync_member_contact_drift import (
@@ -49,7 +50,11 @@ class FakeTransport:
     def __call__(self, method, url, headers, data, timeout):
         self.calls.append((method, url, json.loads(data) if data else None))
         if method == "GET":
-            body = {"Data": self.members, "Metadata": {"TotalSize": len(self.members)}}
+            # The v1 API matches the memberid filter exactly, like contact_name__c.
+            query = parse_qs(urlparse(url).query)
+            wanted = query["$filter"][0].removeprefix("memberid eq ")
+            rows = [m for m in self.members if m.get("MemberID") == wanted]
+            body = {"Data": rows, "Metadata": {"TotalSize": len(rows)}}
             return 200, json.dumps(body).encode()
         return self.patch_status, b"{}"
 
@@ -71,7 +76,8 @@ class ResyncTests(unittest.TestCase):
         )
         results = list(run(client(t, False), [item()], apply=False))
         self.assertEqual(results[0]["status"], "would_patch")
-        self.assertEqual([c[0] for c in t.calls], ["GET"])
+        # The 18-char contact and its 15-char form are each queried once.
+        self.assertEqual([c[0] for c in t.calls], ["GET", "GET"])
 
     def test_apply_sends_same_dates(self):
         member = {
@@ -127,6 +133,36 @@ class ResyncTests(unittest.TestCase):
         self.assertEqual(
             next(run(client(t, False), work, False))["status"], "would_patch"
         )
+
+    def test_15_char_stored_contact_is_patched_by_stored_form(self):
+        t = FakeTransport(
+            [{"ID": RECORD, "MemberID": CONTACT[:15], "RoleStartDate": "2024-01-02"}]
+        )
+        result = next(run(client(t, True), [item()], True))
+        self.assertEqual(result["status"], "patched")
+        method, url, _ = t.calls[-1]
+        self.assertEqual(method, "PATCH")
+        self.assertTrue(url.endswith(f"/members/{CONTACT[:15]}"))
+
+    def test_contact_in_both_stored_forms_is_duplicate(self):
+        t = FakeTransport(
+            [
+                {"ID": RECORD, "MemberID": CONTACT, "Title": "Chair"},
+                {"ID": "other", "MemberID": CONTACT[:15], "Title": "Chair"},
+            ]
+        )
+        result = next(run(client(t, True), [item()], True))
+        self.assertEqual(result["status"], "skipped_duplicate_contact")
+        self.assertNotIn("PATCH", [c[0] for c in t.calls])
+
+    def test_unchecksummed_contact_is_queried_once(self):
+        contact = "lf0000000000000ABC"
+        t = FakeTransport(
+            [{"ID": RECORD, "MemberID": contact, "RoleStartDate": "2024-01-02"}]
+        )
+        result = next(run(client(t, False), [item(contact_sfid=contact)], False))
+        self.assertEqual(result["status"], "would_patch")
+        self.assertEqual([c[0] for c in t.calls], ["GET"])
 
     def test_missing_project_is_skipped(self):
         t = FakeTransport([{"ID": RECORD, "MemberID": CONTACT, "Title": "Chair"}])

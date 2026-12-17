@@ -177,6 +177,25 @@ class DetectMemberContactDriftTests(unittest.TestCase):
         self.assertEqual(rows[uid(2)]["status"], "contact_drift_merge")
         self.assertEqual(rows[uid(3)]["status"], "contact_drift_merge")
 
+    def test_conflicting_15_and_18_char_forward_owners(self):
+        short = "a0B410000005555"
+        full = normalize_sfid(short)
+        v1_rows = dict([v1(full, NEW)])
+        merges = {OLD: (NEW, "2024-01-01")}
+        forwards = [(FORWARD + full, uid(2)), (FORWARD + short, uid(1))]
+        # Neither key order may let the last owner win.
+        for order in (forwards, forwards[::-1]):
+            mappings = {
+                REVERSE + uid(1): f"{PROJECT}:{COMMITTEE}:{OLD}",
+                COMPANION + uid(1): short,
+                REVERSE + uid(2): f"{PROJECT}:{COMMITTEE}:{OLD}",
+                COMPANION + uid(2): full,
+                **{key: f"{uid(999)}:{member}" for key, member in order},
+            }
+            rows = {r["member_uid"]: r for r in compare(v1_rows, merges, mappings)}
+            self.assertEqual(rows[uid(1)]["status"], "record_owner_conflict")
+            self.assertEqual(rows[uid(2)]["status"], "record_owner_conflict")
+
     def test_missing_forward_mapping_is_not_actionable(self):
         committee_uid = uid(999)
         v1_rows = dict([v1(rec(1), NEW), v1(rec(2), NEW), v1(rec(3), NEW)])

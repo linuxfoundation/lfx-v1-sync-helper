@@ -57,6 +57,8 @@ FIELDS = (
 USER_FIELDS = ("contact_sfid", "reason")
 
 # Statuses whose fix is a re-sync of the v1 row.
+# Never a member UID: marks a record whose forward keys name different members.
+OWNER_CONFLICT = "\x00conflict"
 RESYNC_STATUSES = {"contact_drift_merge", "contact_drift_other", "username_drift"}
 
 UUID_RE = re.compile(
@@ -218,7 +220,14 @@ def compare(v1_rows, merges, mappings, contacts=None, v2_members=None):
             # the key does not name an owner (forward_mapping_missing).
             continue
         forward_by_member[member_uid].append(record)
-        owner_by_record[record] = member_uid
+        if owner_by_record.get(record, member_uid) != member_uid:
+            # A 15-char and an 18-char key for one record name different
+            # members. handleCommitteeMemberUpdate reads the exact key the WAL
+            # sends, which the export does not show, so neither owner is
+            # trusted: OWNER_CONFLICT matches no member (record_owner_conflict).
+            owner_by_record[record] = OWNER_CONFLICT
+        else:
+            owner_by_record[record] = member_uid
         if committee_uid:
             committee_by_member[member_uid] = committee_uid
 
