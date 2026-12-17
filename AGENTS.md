@@ -464,11 +464,12 @@ Boot ordering (`main.go`): NATS + `v1-objects` KV handle (the `v1-mappings` buck
    - **release-helm-chart**: Helm chart publishing (depends on both containers)
    - **create-ghcr-helm-provenance**: SLSA provenance for Helm chart
    - **create-meltano-provenance**: SLSA provenance for Meltano container
+   - **notify-argocd-version-bump**: after every other job succeeds, dispatches `create-version-bump-pr.yml` in `lfx-v2-argocd` (`service=lfx-v1-sync-helper`), which opens a PR bumping the prod chart `targetRevision`. Every image defaults to the chart's `appVersion`, so the chart pin moves them all. Needs the `lfx-v2-github-actions` AWS role (OIDC trust for this repo, in `lfx-common-terraform`) to read the `lfx-self-serve-release-triggerer-app` secret, and the `lfx-v1-sync-helper` entry in the argocd version-bump allowlist (lfx-self-serve-ops#2493)
    - Multi-architecture support for v1-sync-helper (linux/amd64, linux/arm64)
    - Single architecture for Meltano (linux/amd64)
    - Artifact signing with Cosign
    - Complete SLSA provenance generation
-   - Sequential execution: v1-sync-helper → meltano → helm-chart
+   - Sequential execution: v1-sync-helper → meltano → helm-chart → argocd version-bump dispatch
 
 3. **mega-linter.yml**: Code quality enforcement
    - Cupcake flavor (Go + Python)
