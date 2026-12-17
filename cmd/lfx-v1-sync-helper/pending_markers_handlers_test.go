@@ -78,9 +78,9 @@ func TestHandleProjectUpdate_MarkerCleanedOnFetchBaseError(t *testing.T) {
 	if _, err := fake.Put(context.Background(), "project.sfid."+sfid, []byte(uid)); err != nil {
 		t.Fatalf("seed sfid mapping: %v", err)
 	}
-	// Reverse mapping used by mapV1DataToProjectUpdateBasePayload for
-	// parent lookups (safe to leave empty for this test — no parent
-	// specified in v1Data).
+	if _, err := fake.Put(t.Context(), "project.uid."+uid, []byte(sfid)); err != nil {
+		t.Fatal(err)
+	}
 
 	// Patch fetchProjectBase to fail synchronously — this is the
 	// exact "updateProject errored before mutating" failure mode T4
@@ -153,6 +153,9 @@ func TestHandleProjectUpdate_RefreshBeforeMapping(t *testing.T) {
 			// Each ordering case needs an independent marker baseline.
 			mappingStore = newFakeMappingStore()
 			if _, err := mappingStore.Put(t.Context(), "project.sfid."+sfid, []byte("00000000-0000-4000-8000-000000000001")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mappingStore.Put(t.Context(), "project.uid.00000000-0000-4000-8000-000000000001", []byte(sfid)); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := mappingStore.Put(t.Context(), "project.sfid.parent", []byte("00000000-0000-4000-8000-0000000000c2")); err != nil {
@@ -245,6 +248,9 @@ func TestHandleProjectUpdate_ContactMaskWithoutPendingWrite(t *testing.T) {
 	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("00000000-0000-4000-8000-000000000001")); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.Put(t.Context(), "project.uid.00000000-0000-4000-8000-000000000001", []byte(sfid)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("00000000-0000-4000-8000-0000000000c2")); err != nil {
 		t.Fatal(err)
 	}
@@ -315,6 +321,9 @@ func TestHandleProjectUpdate_FailedContactSurvivesBaseOnlySave(t *testing.T) {
 	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("00000000-0000-4000-8000-000000000001")); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.Put(t.Context(), "project.uid.00000000-0000-4000-8000-000000000001", []byte(sfid)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("00000000-0000-4000-8000-0000000000c2")); err != nil {
 		t.Fatal(err)
 	}
@@ -358,6 +367,9 @@ func TestHandleProjectUpdate_QueuedContactInReverseSnapshot(t *testing.T) {
 	recentV1StaffWrites = newV1StaffWriteLog()
 	const sfid = "a000000000AAA"
 	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("00000000-0000-4000-8000-000000000001")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(t.Context(), "project.uid.00000000-0000-4000-8000-000000000001", []byte(sfid)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("00000000-0000-4000-8000-0000000000c2")); err != nil {
@@ -457,6 +469,9 @@ func TestHandleProjectUpdate_TwoQueuedFieldsBeforeFirstMarker(t *testing.T) {
 	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("00000000-0000-4000-8000-000000000001")); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.Put(t.Context(), "project.uid.00000000-0000-4000-8000-000000000001", []byte(sfid)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("00000000-0000-4000-8000-0000000000c2")); err != nil {
 		t.Fatal(err)
 	}
@@ -488,6 +503,9 @@ func TestHandleProjectUpdate_LegacyContactDoesNotCreateUnrepairableMarker(t *tes
 	t.Cleanup(func() { updateProjectFromV1 = origUpdate })
 	const sfid = "a000000000AAA"
 	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("00000000-0000-4000-8000-000000000001")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(t.Context(), "project.uid.00000000-0000-4000-8000-000000000001", []byte(sfid)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("00000000-0000-4000-8000-0000000000c2")); err != nil {
@@ -529,6 +547,9 @@ func TestHandleProjectUpdate_RecoveredDeliveryKeepsItsGenerations(t *testing.T) 
 	recentV1StaffWrites = newV1StaffWriteLog()
 	const sfid = "a000000000AAA"
 	if _, err := store.Put(t.Context(), "project.sfid."+sfid, []byte("00000000-0000-4000-8000-000000000001")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put(t.Context(), "project.uid.00000000-0000-4000-8000-000000000001", []byte(sfid)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Put(t.Context(), "project.sfid.parent", []byte("00000000-0000-4000-8000-0000000000c2")); err != nil {
@@ -600,6 +621,9 @@ func TestHandleProjectDelete_MarkerCleanedOnDeleteError(t *testing.T) {
 	// Seed the SFID→UID mapping.
 	if _, err := fake.Put(context.Background(), "project.sfid."+sfid, []byte(uid)); err != nil {
 		t.Fatalf("seed sfid mapping: %v", err)
+	}
+	if _, err := fake.Put(t.Context(), "project.uid."+uid, []byte(sfid)); err != nil {
+		t.Fatal(err)
 	}
 
 	// Patch fetchProjectBase to fail — deleteProject calls it first
@@ -756,6 +780,9 @@ func TestHandleCommitteeUpdate_MarkerCleanedOnFetchBaseError(t *testing.T) {
 	// takes the update branch.
 	if _, err := fake.Put(context.Background(), "committee.sfid."+committeeSFID, []byte(uid)); err != nil {
 		t.Fatalf("seed committee sfid mapping: %v", err)
+	}
+	if _, err := fake.Put(t.Context(), "committee.uid."+uid, []byte(projectSFID+":"+committeeSFID)); err != nil {
+		t.Fatal(err)
 	}
 	// Seed the parent project SFID→UID mapping so
 	// mapV1DataToCommitteeUpdateBasePayload can resolve the parent.
@@ -1039,6 +1066,11 @@ func TestHandleCommitteeUpdate_InvalidatesConfirmedV1Write(t *testing.T) {
 			ctx := context.Background()
 			if tt.mapping != "" {
 				if _, err := fake.Put(ctx, "committee.sfid."+committeeSFID, []byte(tt.mapping)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tt.mapping == uid {
+				if _, err := fake.Put(ctx, "committee.uid."+uid, []byte(projectSFID+":"+committeeSFID)); err != nil {
 					t.Fatal(err)
 				}
 			}

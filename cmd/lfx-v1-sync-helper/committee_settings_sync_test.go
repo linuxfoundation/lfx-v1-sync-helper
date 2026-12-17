@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -471,6 +472,65 @@ func TestCommitteeSettingsV1CreateEcho(t *testing.T) {
 	}
 }
 
+func TestCommitteeNoopUpdateRetriesSSONameWriteback(t *testing.T) {
+	h := setupSyncTest(t, 200, `{}`)
+	const (
+		committeeUID  = "00000000-0000-4000-8000-0000000000c1"
+		committeeSFID = "a0a000000000002AAA"
+		projectUID    = "00000000-0000-4000-8000-0000000000a1"
+		projectSFID   = "a0a000000000001AAA"
+		groupName     = "fixture-committee-sso"
+	)
+	h.seed(t, "committee.sfid."+committeeSFID, committeeUID)
+	h.seed(t, "committee.uid."+committeeUID, projectSFID+":"+committeeSFID)
+	h.seed(t, "project.sfid."+projectSFID, projectUID)
+	row := map[string]any{"sfid": committeeSFID, "project_name__c": projectSFID, "mailing_list__c": "Committee", "type__c": "Other"}
+	fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) { return row, true, nil }
+	oldFetch := fetchCommitteeBase
+	t.Cleanup(func() { fetchCommitteeBase = oldFetch })
+	reads := 0
+	fetchCommitteeBase = func(context.Context, string) (*committeeservice.CommitteeBaseWithReadonlyAttributes, string, error) {
+		reads++
+		if reads == 1 {
+			return nil, "", context.DeadlineExceeded
+		}
+		return &committeeservice.CommitteeBaseWithReadonlyAttributes{
+			UID: sptr(committeeUID), ProjectUID: sptr(projectUID), Name: sptr("Committee"), Category: sptr("Other"), SsoGroupName: sptr(groupName),
+		}, "base-etag", nil
+	}
+	var patches atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload projectServiceCommitteeUpdate
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || r.Method != http.MethodPatch || stringPtrToString(payload.SSOGroupName) != groupName {
+			t.Errorf("unexpected v1 writeback: %s %+v, error %v", r.Method, payload, err)
+		}
+		if patches.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	t.Cleanup(server.Close)
+	gateway, err := url.Parse(server.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.LFXAPIGateway = gateway
+	v1HTTPClient = server.Client()
+	key := "platform-collaboration__c." + committeeSFID
+	if !handleCommitteeUpdate(t.Context(), key, row) {
+		t.Fatal("an unavailable committee read should redeliver")
+	}
+	if !handleCommitteeUpdate(t.Context(), key, row) {
+		t.Fatal("an unavailable SSO writeback should redeliver")
+	}
+	if handleCommitteeUpdate(t.Context(), key, row) {
+		t.Fatal("a successful SSO writeback should ACK")
+	}
+	row["sso_group_name"] = groupName
+	if handleCommitteeUpdate(t.Context(), key, row) || patches.Load() != 2 {
+		t.Fatalf("an already-synced group name should not send another PATCH; got %d calls", patches.Load())
+	}
+}
+
 func TestCommitteeCreateImportsV1ReviewAfterMapping(t *testing.T) {
 	h := setupSyncTest(t, 200, `{}`)
 	cfg.CommitteeReviewSyncEnabled = true
@@ -499,25 +559,26 @@ func TestCommitteeCreateImportsV1ReviewAfterMapping(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(response)
 	})
 	var creates int
+	const committeeUID = "00000000-0000-4000-8000-0000000000c1"
 	committeeClient.CreateCommitteeEndpoint = func(context.Context, any) (any, error) {
 		creates++
-		return &committeeservice.CommitteeFullWithReadonlyAttributes{UID: sptr("committee-uid")}, nil
+		return &committeeservice.CommitteeFullWithReadonlyAttributes{UID: sptr(committeeUID)}, nil
 	}
 	committeeClient.GetCommitteeBaseEndpoint = func(context.Context, any) (any, error) {
 		return &committeeservice.GetCommitteeBaseResult{
-			CommitteeBase: &committeeservice.CommitteeBaseWithReadonlyAttributes{UID: sptr("committee-uid"), ProjectUID: sptr("project-uid"), Name: sptr("Committee"), Category: sptr("Other")},
+			CommitteeBase: &committeeservice.CommitteeBaseWithReadonlyAttributes{UID: sptr(committeeUID), ProjectUID: sptr("project-uid"), Name: sptr("Committee"), Category: sptr("Other")},
 			Etag:          sptr("1"),
 		}, nil
 	}
 	committeeClient.UpdateCommitteeBaseEndpoint = func(context.Context, any) (any, error) {
-		return &committeeservice.CommitteeBaseWithReadonlyAttributes{UID: sptr("committee-uid")}, nil
+		return &committeeservice.CommitteeBaseWithReadonlyAttributes{UID: sptr(committeeUID)}, nil
 	}
 	v1Data := map[string]any{"sfid": "committee-sfid", "project_name__c": "project-sfid", "mailing_list__c": "Committee", "type__c": "Other"}
 	fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) { return v1Data, true, nil }
 	if !handleCommitteeUpdate(t.Context(), "platform-collaboration__c.committee-sfid", v1Data) {
 		t.Fatal("failed review import for a newly mapped committee should redeliver")
 	}
-	h.assertMapping(t, "committee.sfid.committee-sfid", "committee-uid")
+	h.assertMapping(t, "committee.sfid.committee-sfid", committeeUID)
 	failPut = false
 	if handleCommitteeUpdate(t.Context(), "platform-collaboration__c.committee-sfid", v1Data) {
 		t.Fatal("redelivered committee event should ACK after importing the review")
@@ -569,7 +630,7 @@ func TestCommitteeCreateImportsV1ReviewWhenObligationWriteFails(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(response)
 	})
 	committeeClient.CreateCommitteeEndpoint = func(context.Context, any) (any, error) {
-		return &committeeservice.CommitteeFullWithReadonlyAttributes{UID: sptr("committee-uid")}, nil
+		return &committeeservice.CommitteeFullWithReadonlyAttributes{UID: sptr("00000000-0000-4000-8000-0000000000c1")}, nil
 	}
 	if handleCommitteeUpdate(t.Context(), "platform-collaboration__c.committee-sfid", map[string]any{
 		"sfid": "committee-sfid", "project_name__c": "project-sfid", "mailing_list__c": "Committee", "type__c": "Other",

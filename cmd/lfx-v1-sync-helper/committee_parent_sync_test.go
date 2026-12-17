@@ -134,6 +134,9 @@ func TestHandleCommitteeUpdateRetriesUnmappedParent(t *testing.T) {
 	if _, err := fake.Put(t.Context(), "committee.sfid."+childSFID, []byte("00000000-0000-4000-8000-0000000000c4")); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := fake.Put(t.Context(), "committee.uid.00000000-0000-4000-8000-0000000000c4", []byte("project-a:"+childSFID)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := fake.Put(t.Context(), "project.sfid.project-a", []byte("00000000-0000-4000-8000-0000000000a1")); err != nil {
 		t.Fatal(err)
 	}

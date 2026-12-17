@@ -126,16 +126,15 @@ func TestMemberDeleteIgnoresExpiredClaim(t *testing.T) {
 // its claim read.
 type createFinishesOnClaimRead struct {
 	*fakeMappingStore
-	claimKey, forwardKey, forwardValue string
-	done                               bool
+	claimKey string
+	finish   func()
+	done     bool
 }
 
 func (s *createFinishesOnClaimRead) Get(ctx context.Context, key string) (MappingEntry, error) {
 	if key == s.claimKey && !s.done {
 		s.done = true
-		if _, err := s.Put(ctx, s.forwardKey, []byte(s.forwardValue)); err != nil {
-			return MappingEntry{}, err
-		}
+		s.finish()
 	}
 	return s.fakeMappingStore.Get(ctx, key)
 }
@@ -145,7 +144,11 @@ func TestMemberDeleteRereadsForwardAfterClaimRelease(t *testing.T) {
 	forward := claimTestCommitteeUID + ":" + claimTestMemberUID
 	store := &createFinishesOnClaimRead{
 		fakeMappingStore: ct.store, claimKey: ct.claimKey(),
-		forwardKey: "committee_member.sfid." + claimTestRecordSFID, forwardValue: forward,
+		finish: func() {
+			ct.seed(t, "committee_member.sfid."+claimTestRecordSFID, forward)
+			ct.seed(t, committeeMemberRecordSFIDKey(claimTestMemberUID), claimTestRecordSFID)
+			ct.seed(t, "committee_member.uid."+claimTestMemberUID, claimTestProjectSFID+":"+claimTestCommitteeSFID+":"+claimTestContactSFID)
+		},
 	}
 	mappingStore = store
 	deletes := 0
@@ -231,4 +234,68 @@ func TestMemberDeleteRedeliveryDeletesRacedCreate(t *testing.T) {
 		t.Errorf("v2 member DELETE calls = %d; want 1", deletes)
 	}
 	ct.assertMapping(t, "committee_member.uid."+claimTestMemberUID, tombstoneMarker)
+}
+
+func TestMemberDeleteRecoversInterruptedMappingPublication(t *testing.T) {
+	for _, key := range []string{committeeMemberRecordSFIDKey(claimTestMemberUID), "committee_member.uid." + claimTestMemberUID} {
+		t.Run(key, func(t *testing.T) {
+			ct := setupClaimTest(t)
+			failing := &failingStore{fakeMappingStore: ct.store, putKey: key}
+			mappingStore = failing
+			if !ct.handle(t, claimTestRecordSFID) || ct.createCalls != 1 {
+				t.Fatalf("failed publication must redeliver after exactly one create; creates=%d", ct.createCalls)
+			}
+			forward := "committee_member.sfid." + claimTestRecordSFID
+			if ct.hasKey(t, forward) {
+				t.Fatal("forward mapping was published before its companion and reverse entries")
+			}
+			deletes := 0
+			committeeClient.GetCommitteeMemberEndpoint = func(context.Context, any) (any, error) {
+				return &committeeservice.GetCommitteeMemberResult{Member: &committeeservice.CommitteeMemberFullWithReadonlyAttributes{}, Etag: sptr("1")}, nil
+			}
+			committeeClient.DeleteCommitteeMemberEndpoint = func(context.Context, any) (any, error) {
+				deletes++
+				return nil, nil
+			}
+			failing.putKey = ""
+			if ct.deleteRow(t) || deletes != 1 || ct.createCalls != 1 {
+				t.Fatalf("expected cleanup after one POST and one DELETE; creates=%d deletes=%d", ct.createCalls, deletes)
+			}
+			ct.assertMapping(t, forward, tombstoneMarker)
+			ct.assertMapping(t, "committee_member.uid."+claimTestMemberUID, tombstoneMarker)
+			ct.assertMapping(t, committeeMemberRecordSFIDKey(claimTestMemberUID), tombstoneMarker)
+		})
+	}
+}
+
+func TestContactlessMemberDeleteFinishesCleanupWithoutReverseMapping(t *testing.T) {
+	ct := setupClaimTest(t)
+	data := claimTestV1Data(claimTestRecordSFID)
+	delete(data, "contact_name__c")
+	key := v1CommitteeMemberObjectKeyPrefix + claimTestRecordSFID
+	if handleCommitteeMemberUpdate(t.Context(), key, data) || ct.createCalls != 1 {
+		t.Fatal("expected the member to be created without a contact")
+	}
+	if ct.hasKey(t, "committee_member.uid."+claimTestMemberUID) {
+		t.Fatal("created a v2-to-v1 reverse entry without a contact")
+	}
+	deletes := 0
+	committeeClient.GetCommitteeMemberEndpoint = func(context.Context, any) (any, error) {
+		return &committeeservice.GetCommitteeMemberResult{Member: &committeeservice.CommitteeMemberFullWithReadonlyAttributes{}, Etag: sptr("1")}, nil
+	}
+	committeeClient.DeleteCommitteeMemberEndpoint = func(context.Context, any) (any, error) {
+		deletes++
+		return nil, nil
+	}
+	forward := "committee_member.sfid." + claimTestRecordSFID
+	failing := &failingStore{fakeMappingStore: ct.store, updateKey: forward}
+	mappingStore = failing
+	if !handleCommitteeMemberDelete(t.Context(), key, claimTestRecordSFID, "", data) || deletes != 1 {
+		t.Fatal("expected redelivery after deleting the member and failing the forward tombstone")
+	}
+	failing.updateKey = ""
+	if handleCommitteeMemberDelete(t.Context(), key, claimTestRecordSFID, "", data) || deletes != 1 {
+		t.Fatal("expected redelivery to finish cleanup without repeating the DELETE")
+	}
+	ct.assertMapping(t, forward, tombstoneMarker)
 }
