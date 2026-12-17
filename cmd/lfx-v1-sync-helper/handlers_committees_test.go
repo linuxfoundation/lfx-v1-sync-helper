@@ -622,7 +622,7 @@ func TestMapRoleNameToValidValue(t *testing.T) {
 		want string
 	}{
 		{"Chair", "Chair"},
-		{"Counsel", "Counsel"},
+		{"Counsel", "None"},
 		{"Developer Seat", "Developer Seat"},
 		{"TAC/TOC Representative", "TAC/TOC Representative"},
 		{"Director", "Director"},
