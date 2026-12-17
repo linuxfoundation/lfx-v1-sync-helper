@@ -62,9 +62,10 @@ import (
 // per-run scratch table without a shadow copy of the queries.
 // Production callers use v1MappingsTableName via newPGMappingStore.
 type pgMappingStore struct {
-	pool    *pgxpool.Pool
-	table   string
-	timeout time.Duration
+	pool        *pgxpool.Pool
+	table       string
+	timeout     time.Duration
+	bookkeeping bool
 }
 
 // defaultPGMappingStoreTimeout is the per-op deadline the store
@@ -113,6 +114,12 @@ func (s *pgMappingStore) Get(ctx context.Context, key string) (MappingEntry, err
 	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
+	if record, handled, err := s.bookkeepingRecord(key); handled {
+		if err != nil {
+			return MappingEntry{}, err
+		}
+		return record.get(ctx, s.pool)
+	}
 	q := `SELECT mapping_value, tombstoned, version FROM ` + s.table + ` WHERE mapping_key = $1`
 	var (
 		val        string
@@ -150,6 +157,15 @@ func (s *pgMappingStore) Get(ctx context.Context, key string) (MappingEntry, err
 // table. A one-shot lists a few key families per run, so that is accepted
 // rather than detecting the collation to pick an index-friendly query.
 func (s *pgMappingStore) ListPrefix(ctx context.Context, prefix string) (map[string][]byte, error) {
+	if s.bookkeeping && (prefix == formationReconcilePrefix || prefix == committeeSettingsHoldKeyPrefix) {
+		for _, family := range bookkeepingFamilies {
+			if family.prefix == prefix {
+				qCtx, cancel := s.withTimeout(ctx)
+				defer cancel()
+				return family.list(qCtx, s.pool)
+			}
+		}
+	}
 	q := `SELECT mapping_key, mapping_value, tombstoned FROM ` + s.table + ` WHERE mapping_key COLLATE "C" >= $1 AND mapping_key COLLATE "C" < $2`
 	args := []any{prefix}
 	if upper, ok := prefixUpperBound(prefix); ok {
@@ -215,6 +231,12 @@ func (s *pgMappingStore) Put(ctx context.Context, key string, value []byte) (uin
 	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
+	if record, handled, err := s.bookkeepingRecord(key); handled {
+		if err != nil {
+			return 0, err
+		}
+		return record.write(ctx, s.pool, bookkeepingPut, value, 0)
+	}
 	storedVal, tombstoned := encodeValueForPG(value)
 	q := `
 		INSERT INTO ` + s.table + ` (mapping_key, mapping_value, tombstoned, updated_at)
@@ -248,6 +270,12 @@ func (s *pgMappingStore) Update(ctx context.Context, key string, value []byte, e
 	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
+	if record, handled, err := s.bookkeepingRecord(key); handled {
+		if err != nil {
+			return 0, err
+		}
+		return record.write(ctx, s.pool, bookkeepingUpdate, value, expectedRevision)
+	}
 	storedVal, tombstoned := encodeValueForPG(value)
 	q := `
 		UPDATE ` + s.table + `
@@ -284,6 +312,12 @@ func (s *pgMappingStore) Create(ctx context.Context, key string, value []byte) (
 	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
+	if record, handled, err := s.bookkeepingRecord(key); handled {
+		if err != nil {
+			return 0, err
+		}
+		return record.write(ctx, s.pool, bookkeepingCreate, value, 0)
+	}
 	storedVal, tombstoned := encodeValueForPG(value)
 	q := `
 		INSERT INTO ` + s.table + ` (mapping_key, mapping_value, tombstoned, updated_at)
@@ -312,11 +346,28 @@ func (s *pgMappingStore) Delete(ctx context.Context, key string) error {
 	}
 	ctx, cancel := s.withTimeout(ctx)
 	defer cancel()
+	if record, handled, err := s.bookkeepingRecord(key); handled {
+		if err != nil {
+			return err
+		}
+		return record.delete(ctx, s.pool)
+	}
 	q := `DELETE FROM ` + s.table + ` WHERE mapping_key = $1`
 	if _, err := s.pool.Exec(ctx, q, key); err != nil {
 		return fmt.Errorf("pgMappingStore.Delete %q: %w", redactMappingKey(key), err)
 	}
 	return nil
+}
+
+func (s *pgMappingStore) bookkeepingRecord(key string) (bookkeepingRecord, bool, error) {
+	if !s.bookkeeping {
+		return bookkeepingRecord{}, false, nil
+	}
+	record, known, err := bookkeepingRecordForKey(key)
+	if !known && bookkeepingSourceNamespace(key) {
+		return bookkeepingRecord{}, true, errors.New("unsupported sync-helper bookkeeping key")
+	}
+	return record, known, err
 }
 
 // encodeValueForPG splits a raw value into the (mapping_value,

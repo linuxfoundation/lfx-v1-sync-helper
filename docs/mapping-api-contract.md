@@ -73,7 +73,7 @@ use Heimdall's response format instead.
 Raw store errors are never returned over HTTP. A missing or tombstoned mapping
 does not prove a resource never existed or is still deleted. Never use a failed
 lookup to authorize creation, restore a mapping, or grant access. The existing
-NATS contract and consumers are unchanged.
+NATS contract for the project and committee translation families is unchanged.
 
 ## Authentication and authorization boundary
 

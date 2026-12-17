@@ -20,6 +20,24 @@ const lookupTombstonedResponse = "error: mapping_tombstoned"
 // mapping key. The store is never consulted for such a request.
 const lookupInvalidKeyResponse = "error: invalid mapping key"
 
+const lookupUnsupportedFamilyResponse = "error: unsupported mapping key family"
+
+func lookupTranslationFamily(key string) bool {
+	resource, rest, _ := strings.Cut(key, ".")
+	field, id, found := strings.Cut(rest, ".")
+	if !found || id == "" || strings.Contains(id, ".") {
+		return false
+	}
+	switch resource {
+	case "project", "committee":
+		return field == "uid" || field == "sfid"
+	case "committee_member":
+		return field == "uid" || field == "sfid" || field == "record_sfid"
+	default:
+		return false
+	}
+}
+
 // Fixed error replies of the meeting-invite e-mail lookup. They are codes, not
 // messages: the text of a Go or database error is never put in a reply.
 const (
@@ -49,6 +67,12 @@ func lookupHandler(msg *nats.Msg) {
 	if err := validateMappingKey(mappingKey); err != nil {
 		logger.With(errKey, err, "key_length", len(mappingKey), "subject", msg.Subject).WarnContext(ctx, "rejecting invalid mapping lookup key")
 		if err := msg.Respond([]byte(lookupInvalidKeyResponse)); err != nil {
+			logger.With(errKey, err).ErrorContext(ctx, "failed to respond to lookup request")
+		}
+		return
+	}
+	if !lookupTranslationFamily(mappingKey) {
+		if err := msg.Respond([]byte(lookupUnsupportedFamilyResponse)); err != nil {
 			logger.With(errKey, err).ErrorContext(ctx, "failed to respond to lookup request")
 		}
 		return

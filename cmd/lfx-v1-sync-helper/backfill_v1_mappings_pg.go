@@ -17,6 +17,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/linuxfoundation/lfx-v1-sync-helper/internal/schema"
 )
 
 // backfillV1MappingsToPostgresResult summarises a run of
@@ -76,6 +78,10 @@ const (
 	// per-run scratch table by the build-tagged integration test without
 	// duplicating the production SQL.
 	v1MappingsTableName = "v1_mappings"
+
+	// Shared with the bookkeeping cutover so a KV import cannot publish a
+	// stale snapshot across activation. "V1MAPBKF" in ASCII.
+	v1MappingsBackfillLockKey int64 = 0x5631_4D41_5042_4B46
 
 	// stagingChanPerWorker sizes the scanner→writer channel proportional to
 	// worker count so fast scanners can stay ahead of a Postgres COPY flush
@@ -182,6 +188,61 @@ func backfillV1MappingsToPostgres(ctx context.Context, pool *pgxpool.Pool, dryRu
 	// and the summary log loses the run duration.
 	defer func() { res.elapsed = time.Since(start) }()
 
+	// Serialise the whole backfill with a database-wide advisory lock so
+	// two concurrent invocations against the same target database cannot
+	// interleave their upserts and let an earlier snapshot overwrite a
+	// later one. The advisory lock key is a fixed 64-bit hash of the
+	// target table name and is held for the duration of the run.
+	// Skipped in dry-run since dry-run does not upsert.
+	//
+	// Behaviour:
+	//   - session-level lock (pg_advisory_lock) tied to the connection
+	//     acquired below; automatically released if the connection dies
+	//     mid-run so a crashed backfill does not permanently wedge the
+	//     next attempt.
+	//   - blocking acquire is intentional: a concurrent run *waits*
+	//     rather than failing, so operators re-applying the Job manifest
+	//     (kubectl apply -f) get sequential runs instead of a race.
+	//   - the lock is released explicitly before we return so the
+	//     acquired connection is not held past the upsert. If the caller
+	//     ctx is cancelled mid-run, the acquired connection returns to
+	//     the pool via defer conn.Release() and the lock is released
+	//     with it (session-scoped).
+	if !dryRun {
+		lockConn, lockErr := pool.Acquire(ctx)
+		if lockErr != nil {
+			return res, fmt.Errorf("acquire connection for advisory lock: %w", lockErr)
+		}
+		if _, err := lockConn.Exec(ctx, "SELECT pg_advisory_lock($1)", v1MappingsBackfillLockKey); err != nil {
+			lockConn.Release()
+			return res, fmt.Errorf("acquire v1-mappings backfill advisory lock: %w", err)
+		}
+		defer func() {
+			// Best-effort release with a fresh context so we still
+			// release when the caller ctx has been cancelled.
+			relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer relCancel()
+			if _, err := lockConn.Exec(relCtx, "SELECT pg_advisory_unlock($1)", v1MappingsBackfillLockKey); err != nil {
+				logger.With(errKey, err).Warn("failed to release v1-mappings backfill advisory lock; will auto-release when the connection is closed")
+			}
+			lockConn.Release()
+		}()
+		checkCtx, cancel := context.WithTimeout(ctx, defaultPGMappingStoreTimeout)
+		active, err := bookkeepingActive(checkCtx, lockConn)
+		cancel()
+		if err != nil {
+			return res, fmt.Errorf("check sync-helper bookkeeping activation: %w", err)
+		}
+		if active {
+			return res, errors.New("cannot import legacy KV after the Postgres bookkeeping cutover")
+		}
+		// Bootstrap only after the guard, on the connection holding the
+		// shared lock. Recreating a missing activated table loses its fences.
+		if err := schema.Apply(ctx, lockConn); err != nil {
+			return res, fmt.Errorf("apply schema: %w", err)
+		}
+	}
+
 	// Read stream info once to partition the sequence space and log the
 	// scan-time upper bound for reconciliation.
 	infoCtx, cancelInfo := context.WithTimeout(ctx, opTimeout)
@@ -211,57 +272,6 @@ func backfillV1MappingsToPostgres(ctx context.Context, pool *pgxpool.Pool, dryRu
 	if maxSeq == 0 {
 		logger.Info("v1-mappings stream is empty; nothing to backfill")
 		return res, nil
-	}
-
-	// Serialise the whole backfill with a database-wide advisory lock so
-	// two concurrent invocations against the same target database cannot
-	// interleave their upserts and let an earlier snapshot overwrite a
-	// later one. The advisory lock key is a fixed 64-bit hash of the
-	// target table name and is held for the duration of the run.
-	// Skipped in dry-run since dry-run does not upsert.
-	//
-	// Behaviour:
-	//   - session-level lock (pg_advisory_lock) tied to the connection
-	//     acquired below; automatically released if the connection dies
-	//     mid-run so a crashed backfill does not permanently wedge the
-	//     next attempt.
-	//   - blocking acquire is intentional: a concurrent run *waits*
-	//     rather than failing, so operators re-applying the Job manifest
-	//     (kubectl apply -f) get sequential runs instead of a race.
-	//   - the lock is released explicitly before we return so the
-	//     acquired connection is not held past the upsert. If the caller
-	//     ctx is cancelled mid-run, the acquired connection returns to
-	//     the pool via defer conn.Release() and the lock is released
-	//     with it (session-scoped).
-	if !dryRun {
-		lockConn, lockErr := pool.Acquire(ctx)
-		if lockErr != nil {
-			return res, fmt.Errorf("acquire connection for advisory lock: %w", lockErr)
-		}
-		// v1MappingsBackfillLockKey is the advisory lock id used for
-		// serialising the online backfill. The literal spells
-		// "V1MAPBKF" in ASCII (V1 MAPpings BacKFill), chosen to be
-		// unique to this backfill and to be recognisable at a glance
-		// in pg_locks output, matching the mnemonic convention used
-		// by internal/schema/schema.go's schema-bootstrap lock
-		// ("V1SYNCHL"). Using an unstructured magic number here would
-		// invite silent collisions with lock keys chosen by other
-		// services sharing the same Postgres cluster.
-		const v1MappingsBackfillLockKey int64 = 0x5631_4D41_5042_4B46 // "V1MAPBKF"
-		if _, err := lockConn.Exec(ctx, "SELECT pg_advisory_lock($1)", v1MappingsBackfillLockKey); err != nil {
-			lockConn.Release()
-			return res, fmt.Errorf("acquire v1-mappings backfill advisory lock: %w", err)
-		}
-		defer func() {
-			// Best-effort release with a fresh context so we still
-			// release when the caller ctx has been cancelled.
-			relCtx, relCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer relCancel()
-			if _, err := lockConn.Exec(relCtx, "SELECT pg_advisory_unlock($1)", v1MappingsBackfillLockKey); err != nil {
-				logger.With(errKey, err).Warn("failed to release v1-mappings backfill advisory lock; will auto-release when the connection is closed")
-			}
-			lockConn.Release()
-		}()
 	}
 
 	// Prepare per-run staging table (drop-and-recreate for a clean run,

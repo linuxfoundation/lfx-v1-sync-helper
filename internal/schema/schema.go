@@ -16,7 +16,7 @@ import (
 	"fmt"
 	"log/slog"
 
-	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5"
 )
 
 //go:embed schema.sql
@@ -36,8 +36,10 @@ const advisoryLockKey int64 = 0x5631_5359_4E43_484C // "V1SYNCHL"
 // SET LOCAL statement_timeout = '60s' bounds the lock acquisition so a
 // hung peer pod cannot stall subsequent rollouts — the wait surfaces as
 // a query timeout instead of blocking indefinitely.
-func Apply(ctx context.Context, pool *pgxpool.Pool) error {
-	tx, err := pool.Begin(ctx)
+func Apply(ctx context.Context, db interface {
+	Begin(context.Context) (pgx.Tx, error)
+}) error {
+	tx, err := db.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin schema tx: %w", err)
 	}

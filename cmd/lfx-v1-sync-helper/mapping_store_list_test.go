@@ -229,7 +229,14 @@ func TestReconcileCommitteeMemberVotingReadsMappingsFromStore(t *testing.T) {
 
 func TestOpenOneShotMappingStore(t *testing.T) {
 	origOpen, origCheck, origLogger := oneShotOpenPGPool, oneShotCheckPGTable, logger
-	t.Cleanup(func() { oneShotOpenPGPool, oneShotCheckPGTable, logger = origOpen, origCheck, origLogger })
+	origStore := oneShotOpenPGStore
+	t.Cleanup(func() {
+		oneShotOpenPGPool, oneShotCheckPGTable, logger = origOpen, origCheck, origLogger
+		oneShotOpenPGStore = origStore
+	})
+	oneShotOpenPGStore = func(_ context.Context, pool *pgxpool.Pool, _ V1MappingsStoreMode) (*pgMappingStore, error) {
+		return newPGMappingStore(pool), nil
+	}
 	reconcileTestLogger(t)
 
 	var opened, checked int

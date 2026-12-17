@@ -104,6 +104,12 @@ exempted. Durable mapping/create/cleanup fences and formation-reconcile records
 are checked. Every unknown family requires review even when the values match;
 extend policy only after inspecting its owning code and deployed usage.
 
+After the [helper bookkeeping cutover](../docs/bookkeeping-migration.md) and
+cleanup, moved helper rows can be missing from `v1_mappings` by design. This
+audit does not read the new tables. Retain the pre-cleanup audit and link
+the verified copy and cleanup summaries when accounting for those findings;
+do not treat unrelated missing keys or unknown owners as migrated.
+
 Before final reporting, findings requiring investigation are re-read from
 Postgres in bounded batches. `changed_during_recheck` flags concurrent changes;
 the initial classification is retained and still requires review/rerun. This

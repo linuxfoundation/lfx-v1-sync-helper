@@ -332,13 +332,17 @@ func TestPGMappingStore_ListPrefix(t *testing.T) {
 		"committee_member.sfid.m1": "c:m1",
 		"committee_member.sfid.m2": tombstoneMarker,
 		"committeeXmember.sfid.m3": "c:m3",
-		"committee%member.sfid.m4": "c:m4",
 		"committee_member.sfid/":   "past the upper bound",
 		"committee.sfid.c1":        "c",
 	} {
 		if _, err := store.Put(ctx, key, []byte(value)); err != nil {
 			t.Fatalf("Put %s: %v", key, err)
 		}
+	}
+	// Legacy data can predate today's key guard. Seed the wildcard directly
+	// so this tests SQL prefix matching without asking Put to accept it.
+	if _, err := pool.Exec(ctx, `INSERT INTO `+store.table+` (mapping_key, mapping_value) VALUES ($1, $2)`, "committee%member.sfid.m4", "c:m4"); err != nil {
+		t.Fatal(err)
 	}
 	got, err := store.ListPrefix(ctx, "committee_member.sfid.")
 	if err != nil {

@@ -745,7 +745,7 @@ func formatDuplicateSlugs(duplicateSlugs map[string][]string) string {
 // candidate at any level, i.e. a cycle or a dependency excluded by stage
 // filtering) are returned as unresolved.
 func orderCandidatesByDepth(candidates []projectCandidate, liveMappings map[string]string) (levels [][]projectCandidate, unresolved []projectCandidate) {
-	resolved := make(map[string]bool, len(liveMappings)+len(candidates))
+	resolved := make(map[string]bool, len(liveMappings))
 	for sfid := range liveMappings {
 		resolved[sfid] = true
 	}
