@@ -1055,7 +1055,7 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 		writePendingMarker(ctx, markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, existingMemberUID)
 
 		var memberMutated bool
-		memberMutated, err = updateCommitteeMember(ctx, payload, v1Principal)
+		memberMutated, err = updateCommitteeMember(ctx, payload, v1Principal, memberOrgIDReplaced(payload, v1Data))
 		if !memberMutated {
 			deletePendingMarker(ctx, markerV1ToV2, markerOpUpdate, markerResourceCommitteeMember, existingMemberUID)
 		}
@@ -1330,7 +1330,7 @@ func mapV1DataToCommitteeMemberCreatePayload(ctx context.Context, committeeUID s
 	// Map organization information.
 	if accountSFID, ok := v1Data["account__c"].(string); ok && accountSFID != "" {
 		// Look up organization information from the v1 platform database.
-		org, err := lookupV1Org(ctx, accountSFID)
+		org, err := lookupV1MemberOrg(ctx, accountSFID)
 		if err != nil {
 			if retryErr := memberOrgLookupRetry(ctx, committeeUID, err); retryErr != nil {
 				return nil, retryErr
@@ -1343,7 +1343,9 @@ func mapV1DataToCommitteeMemberCreatePayload(ctx context.Context, committeeUID s
 			logger.With("account_sfid", accountSFID).WarnContext(ctx, "organization lookup returned no name (cached lookup failure), leaving empty")
 		} else {
 			// Successfully fetched organization data.
-			orgName := org.Name
+			// org.ID is account__c, or for a sparse account the B2B-backed
+			// account lookupV1MemberOrg replaced it with.
+			orgName, orgID := org.Name, org.ID
 			orgStruct := &struct {
 				ID      *string
 				Name    *string
@@ -1362,7 +1364,7 @@ func mapV1DataToCommitteeMemberCreatePayload(ctx context.Context, committeeUID s
 				// terms of functionality. However, principally-B2C engagements
 				// like committee membership will be expected to use something
 				// like "domain" or "Clearbit ID" as the unique identifier.
-				ID:   &accountSFID,
+				ID:   &orgID,
 				Name: &orgName,
 			}
 
@@ -1390,6 +1392,17 @@ func applyRowNames(row *mergedUserRow, firstName, lastName **string) {
 		ln := row.LastName.String
 		*lastName = &ln
 	}
+}
+
+// memberOrgIDReplaced reports whether the update payload's organization id
+// is not the record's account__c, i.e. lookupV1MemberOrg replaced a sparse
+// account with its B2B-backed twin.
+func memberOrgIDReplaced(payload *committeeservice.UpdateCommitteeMemberPayload, v1Data map[string]any) bool {
+	if payload == nil || payload.Organization == nil || payload.Organization.ID == nil {
+		return false
+	}
+	accountSFID, _ := v1Data["account__c"].(string)
+	return normalizeAccountSFID(*payload.Organization.ID) != normalizeAccountSFID(accountSFID)
 }
 
 // mapV1DataToCommitteeMemberUpdatePayload converts v1 platform-community__c data to an UpdateCommitteeMemberPayload.
@@ -1524,7 +1537,7 @@ func mapV1DataToCommitteeMemberUpdatePayload(ctx context.Context, committeeUID s
 	// Map organization information.
 	if accountSFID, ok := v1Data["account__c"].(string); ok && accountSFID != "" {
 		// Look up organization information from the v1 platform database.
-		org, err := lookupV1Org(ctx, accountSFID)
+		org, err := lookupV1MemberOrg(ctx, accountSFID)
 		if err != nil {
 			if retryErr := memberOrgLookupRetry(ctx, committeeUID, err); retryErr != nil {
 				return nil, retryErr
@@ -1537,7 +1550,9 @@ func mapV1DataToCommitteeMemberUpdatePayload(ctx context.Context, committeeUID s
 			logger.With("account_sfid", accountSFID).WarnContext(ctx, "organization lookup returned no name (cached lookup failure), leaving empty")
 		} else {
 			// Successfully fetched organization data.
-			orgName := org.Name
+			// org.ID is account__c, or for a sparse account the B2B-backed
+			// account lookupV1MemberOrg replaced it with.
+			orgName, orgID := org.Name, org.ID
 			orgStruct := &struct {
 				ID      *string
 				Name    *string
@@ -1546,7 +1561,7 @@ func mapV1DataToCommitteeMemberUpdatePayload(ctx context.Context, committeeUID s
 				// NOTE: This is highly irregular - we are adding v1 identifiers into v2.
 				// (Please see additional commentary in the corresponding code in
 				// the above mapping function for the member "create" payload.)
-				ID:   &accountSFID,
+				ID:   &orgID,
 				Name: &orgName,
 			}
 

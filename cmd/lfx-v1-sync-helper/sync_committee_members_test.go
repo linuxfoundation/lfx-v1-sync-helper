@@ -446,6 +446,31 @@ func TestSyncCommitteeMembersOutcomes(t *testing.T) {
 			},
 		},
 		{
+			// v1 holds a sparse account whose B2B twin is the v2 org: a PATCH
+			// for another field must not rewrite the v1 account.
+			name: "mapped member that differs while v1 holds the sparse twin keeps the v1 account", want: "updated", wantMethod: http.MethodPatch,
+			setup: func(t *testing.T, h *syncMembersHarness) {
+				const sparseID = "lfSparse0000000009"
+				lookupV1MemberOrgFn = func(_ context.Context, sfid string) (*V1Organization, error) {
+					if sfid == sparseID {
+						return &V1Organization{ID: testMemberOrgSFID, Name: "Example Org"}, nil
+					}
+					return &V1Organization{ID: sfid, Name: "Example Org"}, nil
+				}
+				h.mapMember(t)
+				record := syncMembersV1Record()
+				record["title"] = "Former Title"
+				record["account__c"] = sparseID
+				h.seedV1Record(t, record)
+			},
+			check: func(t *testing.T, h *syncMembersHarness) {
+				req := h.recordedRequests()[0]
+				if _, hasOrg := req.Body["OrganizationID"]; hasOrg || req.Body["Title"] != "Engineer" {
+					t.Errorf("PATCH = %+v; want the title and no OrganizationID", req)
+				}
+			},
+		},
+		{
 			name: "mapped member with a 15-char committee SFID in its reverse mapping", want: "noop",
 			setup: func(t *testing.T, h *syncMembersHarness) {
 				full, err := sfid.Normalize18(syncMembersCommitteeSFID[:15])

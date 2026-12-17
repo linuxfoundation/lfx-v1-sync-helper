@@ -225,7 +225,7 @@ func (r *backfillCommitteeMembersResult) recordSkip(reason string) {
 
 // Seams for tests: every network-dependent step goes through one of these.
 var (
-	memberBackfillLookupOrgFn       = lookupV1Org
+	memberBackfillLookupOrgFn       = lookupV1MemberOrg
 	memberBackfillIsB2BOrgFn        = isB2BOrgAccount
 	reEmitCommitteeMemberV1ObjectFn = reEmitCommitteeMemberV1Object
 	lookupCommitteeMemberMappingFn  = lookupCommitteeMemberMapping
@@ -901,7 +901,13 @@ func classifyMemberOrg(ctx context.Context, row memberRow, requiresOrg bool, res
 	if parseWebsiteURL(org.Domain) != "" {
 		return memberCauseNotBlocked
 	}
-	isB2B, err := memberBackfillIsB2BOrgFn(ctx, row.accountSFID)
+	// The live mapper sends org.ID, which lookupV1MemberOrg may have
+	// replaced with a B2B-backed account.
+	orgID := org.ID
+	if orgID == "" {
+		orgID = row.accountSFID
+	}
+	isB2B, err := memberBackfillIsB2BOrgFn(ctx, orgID)
 	if err != nil {
 		if ctx.Err() != nil {
 			return memberCauseOrgLookupError
