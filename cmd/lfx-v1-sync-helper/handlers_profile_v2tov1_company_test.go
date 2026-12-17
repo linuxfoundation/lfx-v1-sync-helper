@@ -121,6 +121,19 @@ func companyAccountRow(id, name, domain string) *accountRow {
 	}
 }
 
+// withAccountFields sets row's website and domain aliases.
+func withAccountFields(row *accountRow, website, aliases string) *accountRow {
+	row.Website = sql.NullString{String: website, Valid: website != ""}
+	row.DomainAlias = sql.NullString{String: aliases, Valid: aliases != ""}
+	return row
+}
+
+// withDeleted marks row soft-deleted.
+func withDeleted(row *accountRow) *accountRow {
+	row.IsDeleted = accountDeleted
+	return row
+}
+
 func TestSyncV1Company(t *testing.T) {
 	const sfid = "003SYNTHETICUSR001"
 	createErr := errors.New("org service returned status 409")
@@ -167,6 +180,33 @@ func TestSyncV1Company(t *testing.T) {
 			name: "same account domain", metadata: map[string]any{"organization": "Acme Incorporated", "organization_domain": " https://www.ACME.com/about "},
 			current: testCompanyCurrentAccount, account: companyAccountRow(testCompanyCurrentAccount, "Acme Corp", "acme.com"),
 			wantRead: true, wantLookup: true,
+		},
+		{
+			name: "same website, no account domain, another account ranks first", metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},
+			current: testCompanyCurrentAccount, account: withAccountFields(companyAccountRow(testCompanyCurrentAccount, "Acme Corporation", ""), "https://www.acme.com/", ""),
+			resolved: testCompanyNewAccount, wantRead: true, wantLookup: true,
+		},
+		{
+			name: "domain alias matches", metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.io"},
+			current: testCompanyCurrentAccount, account: withAccountFields(companyAccountRow(testCompanyCurrentAccount, "Acme Corporation", "acme.com"), "acme.com", "acme.net, acme.io"),
+			resolved: testCompanyNewAccount, wantRead: true, wantLookup: true,
+		},
+		{
+			name: "domain matches an account of another record type", metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},
+			current: testCompanyCurrentAccount, account: withRecordType(withAccountFields(companyAccountRow(testCompanyCurrentAccount, "Acme Corporation", ""), "acme.com", ""), "012SYNTHETICOTHER1"),
+			resolved: testCompanyNewAccount, wantRead: true, wantLookup: true,
+		},
+		{
+			name: "soft-deleted current account with a matching domain resolves", metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},
+			current: testCompanyCurrentAccount, account: withDeleted(companyAccountRow(testCompanyCurrentAccount, "Acme", "acme.com")),
+			resolved: testCompanyNewAccount, wantRead: true, wantLookup: true, wantResolve: true, wantPatch: testCompanyNewAccount,
+			wantResolved: [2]string{"Acme", "acme.com"},
+		},
+		{
+			name: "same name on another record type resolves", metadata: map[string]any{"organization": "Acme", "organization_domain": "acme-new.com"},
+			current: testCompanyCurrentAccount, account: withRecordType(companyAccountRow(testCompanyCurrentAccount, "Acme", "acme.com"), "012SYNTHETICOTHER1"),
+			resolved: testCompanyNewAccount, wantRead: true, wantLookup: true, wantResolve: true, wantPatch: testCompanyNewAccount,
+			wantResolved: [2]string{"Acme", "acme-new.com"},
 		},
 		{
 			name: "current account lookup error", metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},

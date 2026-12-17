@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 )
@@ -43,8 +44,9 @@ var syncV1CompanyFn = syncV1Company
 //     "Individual - No Account" placeholder (v1NoAccountSFID), unless the user
 //     has no account or already has a placeholder (AC-2).
 //   - Otherwise, when the current account already is this company (same name,
-//     trimmed and case-insensitive, or same account domain as
-//     organization_domain), nothing is done. Else the company is resolved with
+//     trimmed and case-insensitive, or a website, primary domain or domain
+//     alias matching organization_domain, as the domain search matches),
+//     nothing is done. Else the company is resolved with
 //     resolveV1OrgID, the committee member org resolution: a B2C account
 //     domain search, then an Organization Service create when none matches,
 //     then a search for the account a create conflict names (AC-1).
@@ -60,9 +62,10 @@ var syncV1CompanyFn = syncV1Company
 // profile PATCH: user-service rejects a whole PATCH whose AccountID is not an
 // existing 18-char account, which must not block job title, bio and the other
 // fields (AC-3). user-service records our client identity in
-// lastmodifiedbyid, so the WAL echo of the row is dropped by shouldSkipSync
-// and the v1->Auth0 sync never replaces the user's company name with the v1
-// account name.
+// lastmodifiedbyid, so the WAL echo of this write is dropped by
+// shouldSkipSync and does not replace the user's company name with the v1
+// account name. A later v1-originated edit of the row still syncs the account
+// name to Auth0 (the v1->Auth0 direction is unchanged).
 //
 // Nothing is retried: the subscription has no redelivery, so a failure is
 // logged and the user's next profile save tries again.
@@ -163,23 +166,27 @@ func v1CompanyTarget(ctx context.Context, log *slog.Logger, current, organizatio
 	return target, true
 }
 
-// v1AccountIsCompany reports whether the v1 account accountSFID already is
-// the v2 company: its name equals organization (trimmed, case-insensitive),
-// or its account domain equals organization_domain (normalizeDomain). This
-// keeps a profile save that did not change the company from searching for it
-// again. An account lookupV1Org does not resolve is not the company; any
-// other lookup error is returned.
+// v1AccountIsCompany reports whether the live v1 account accountSFID already
+// is the v2 company. It is when its website, primary domain or a domain alias
+// matches organization_domain (accountMatchesDomain), the rule the domain
+// search in resolveV1OrgID matches candidates by, on any record type; or when
+// it is an account lookupV1Org returns (a Company or Project Account) whose
+// name equals organization (trimmed, case-insensitive). This keeps a profile
+// save that did not change the company from searching for it again, and from
+// switching the user to another account the search ranks first for the same
+// domain. A missing or soft-deleted account is not the company; a database
+// error is returned.
 func v1AccountIsCompany(ctx context.Context, accountSFID, organization, domain string) (bool, error) {
-	account, err := lookupV1Org(ctx, accountSFID)
-	if errors.Is(err, errV1OrgUnresolved) {
-		return false, nil
-	}
+	row, err := lookupB2CAccountBySFIDFn(ctx, accountSFID)
 	if err != nil {
 		return false, err
 	}
-	if strings.EqualFold(strings.TrimSpace(account.Name), organization) {
+	if row == nil || row.IsDeleted.Bool {
+		return false, nil
+	}
+	if wantDomain := normalizeDomain(domain); wantDomain != "" && accountMatchesDomain(row, wantDomain) {
 		return true, nil
 	}
-	wantDomain := normalizeDomain(domain)
-	return wantDomain != "" && normalizeDomain(account.Domain) == wantDomain, nil
+	return row.IsDeleted.Valid && slices.Contains(v1OrgServiceRecordTypeIDs, row.RecordTypeID.String) &&
+		strings.EqualFold(strings.TrimSpace(row.Name.String), organization), nil
 }
