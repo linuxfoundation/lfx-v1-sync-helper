@@ -674,6 +674,35 @@ func TestMapV1DataToCommitteeMemberTechnicalLead(t *testing.T) {
 	}
 }
 
+// TestMapV1DataToCommitteeMemberCounsel verifies that both member mappers map
+// a v1 role__c of "Counsel", which committee-service no longer accepts, to
+// None.
+func TestMapV1DataToCommitteeMemberCounsel(t *testing.T) {
+	origLogger := logger
+	defer func() { logger = origLogger }()
+	logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := context.Background()
+
+	v1Data := map[string]any{
+		"contactemail__c": "first.last@example.com",
+		"role__c":         "Counsel",
+	}
+	create, err := mapV1DataToCommitteeMemberCreatePayload(ctx, "00000000-0000-4000-8000-0000000000c1", v1Data)
+	if err != nil {
+		t.Fatalf("create mapper: %v", err)
+	}
+	update, err := mapV1DataToCommitteeMemberUpdatePayload(ctx, "00000000-0000-4000-8000-0000000000c1", "00000000-0000-4000-8000-0000000000e1", v1Data)
+	if err != nil {
+		t.Fatalf("update mapper: %v", err)
+	}
+	if create.Role == nil || create.Role.Name != "None" {
+		t.Errorf("create: expected Role.Name %q, got %+v", "None", create.Role)
+	}
+	if update.Role == nil || update.Role.Name != "None" {
+		t.Errorf("update: expected Role.Name %q, got %+v", "None", update.Role)
+	}
+}
+
 // TestMapV1DataToCommitteeMemberVotingStartDate verifies that both member
 // mappers read the voting start date from v1's misspelled
 // "votind_start_date__c" column, falling back to "voting_start_date__c".
