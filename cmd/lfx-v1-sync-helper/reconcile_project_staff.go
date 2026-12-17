@@ -504,6 +504,7 @@ type projectStaffMappingReader = mappingReader
 var (
 	readOnlyMappingOpenPGPool   = initPGPool
 	readOnlyMappingCheckPGTable = checkV1MappingsTableExists
+	readOnlyMappingOpenPGStore  = openPGMappingStore
 )
 
 // openReadOnlyMappingReader returns a read-only mapping reader for the
@@ -533,7 +534,12 @@ func openReadOnlyMappingReader(ctx context.Context, cfg *Config, kv jetstream.Ke
 			closePool()
 			return nil, nil, err
 		}
-		return newPGMappingStore(pool), closePool, nil
+		store, err := readOnlyMappingOpenPGStore(ctx, pool, cfg.V1MappingsStoreMode)
+		if err != nil {
+			closePool()
+			return nil, nil, err
+		}
+		return store, closePool, nil
 	default:
 		return nil, nil, fmt.Errorf("invalid v1-mappings store mode %q", cfg.V1MappingsStoreMode)
 	}

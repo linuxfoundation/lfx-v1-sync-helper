@@ -66,6 +66,7 @@ func listMappingsWithPrefix(ctx context.Context, prefix string) (map[string][]by
 var (
 	oneShotOpenPGPool   = initPGPool
 	oneShotCheckPGTable = checkV1MappingsTableExists
+	oneShotOpenPGStore  = openPGMappingStore
 )
 
 // openOneShotMappingStore returns the v1-mappings store a one-shot job reads
@@ -101,7 +102,11 @@ func openOneShotMappingStore(ctx context.Context, cfg *Config, kv jetstream.KeyV
 			closePool()
 			return nil, nil, err
 		}
-		pgStore := newPGMappingStore(pool)
+		pgStore, err := oneShotOpenPGStore(ctx, pool, cfg.V1MappingsStoreMode)
+		if err != nil {
+			closePool()
+			return nil, nil, err
+		}
 		if cfg.V1MappingsStoreMode == V1MappingsStoreModePostgres {
 			return pgStore, closePool, nil
 		}

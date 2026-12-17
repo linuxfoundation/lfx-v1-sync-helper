@@ -596,7 +596,7 @@ func reconcileProjects(
 		for _, p := range removedProjects {
 			removedSlugs[p.Slug] = struct{}{}
 		}
-		newProjects := make([]workspaceCacheProject, 0, len(currentProjects)+len(addedProjects))
+		newProjects := make([]workspaceCacheProject, 0, len(currentProjects))
 		for _, p := range currentProjects {
 			if _, gone := removedSlugs[p.Slug]; gone {
 				continue

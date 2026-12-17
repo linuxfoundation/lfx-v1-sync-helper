@@ -47,6 +47,10 @@ func TestLookupHandlerMappingStates(t *testing.T) {
 		{name: "wrapped missing", key: "committee.sfid.absent", getErr: fmt.Errorf("lookup: %w", ErrKeyNotFound), want: ""},
 		{name: "tombstoned", key: "committee.sfid.deleted", value: new(tombstoneMarker), want: "error: mapping_tombstoned"},
 		{name: "reverse tombstoned", key: "committee.uid.deleted", value: new(tombstoneMarker), want: "error: mapping_tombstoned"},
+		{name: "member companion", key: "committee_member.record_sfid.member-1", value: new("record-1"), want: "record-1"},
+		{name: "blocked bookkeeping", key: "create_attempt.committee.committee-1", value: new("private"), want: lookupUnsupportedFamilyResponse},
+		{name: "blocked meeting snapshot", key: "meeting.uid.meeting-1", value: new("historical"), want: lookupUnsupportedFamilyResponse},
+		{name: "blocked extra token", key: "committee.uid.committee-1.extra", value: new("unrelated"), want: lookupUnsupportedFamilyResponse},
 		{name: "store failure", key: "committee.sfid.unavailable", getErr: errors.New("store unavailable"), want: "error: store unavailable"},
 		{name: "store deadline", key: "committee.sfid.unavailable", getErr: context.DeadlineExceeded, want: "error: context deadline exceeded"},
 		{name: "store canceled", key: "committee.sfid.unavailable", getErr: context.Canceled, want: "error: context canceled"},
@@ -70,8 +74,12 @@ func TestLookupHandlerMappingStates(t *testing.T) {
 			if tt.want == "error: mapping_tombstoned" && !strings.HasPrefix(string(msg.Data), "error: ") {
 				t.Fatal("legacy clients must recognize the tombstone reply as an error")
 			}
-			if store.getCalls != 1 || store.putCalls != putsBefore || store.createCalls != 0 || store.updateCalls != 0 || store.deleteCalls != 0 {
-				t.Fatal("lookup must perform exactly one read and no mapping mutations")
+			wantGets := 1
+			if tt.want == lookupUnsupportedFamilyResponse {
+				wantGets = 0
+			}
+			if store.getCalls != wantGets || store.putCalls != putsBefore || store.createCalls != 0 || store.updateCalls != 0 || store.deleteCalls != 0 {
+				t.Fatalf("lookup must perform %d reads and no mapping mutations", wantGets)
 			}
 		})
 	}

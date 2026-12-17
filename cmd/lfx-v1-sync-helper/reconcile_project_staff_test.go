@@ -789,7 +789,14 @@ func TestReconcileProjectStaff(t *testing.T) {
 
 	t.Run("mapping reader follows the store mode without DDL", func(t *testing.T) {
 		origOpen, origCheck := readOnlyMappingOpenPGPool, readOnlyMappingCheckPGTable
-		t.Cleanup(func() { readOnlyMappingOpenPGPool, readOnlyMappingCheckPGTable = origOpen, origCheck })
+		origStore := readOnlyMappingOpenPGStore
+		t.Cleanup(func() {
+			readOnlyMappingOpenPGPool, readOnlyMappingCheckPGTable = origOpen, origCheck
+			readOnlyMappingOpenPGStore = origStore
+		})
+		readOnlyMappingOpenPGStore = func(_ context.Context, pool *pgxpool.Pool, _ V1MappingsStoreMode) (*pgMappingStore, error) {
+			return newPGMappingStore(pool), nil
+		}
 		var opened, checked int
 		tableErr := error(nil)
 		readOnlyMappingOpenPGPool = func(context.Context, *Config) (*pgxpool.Pool, error) { opened++; return nil, nil }

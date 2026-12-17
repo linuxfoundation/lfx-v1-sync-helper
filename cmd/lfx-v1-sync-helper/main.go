@@ -18,7 +18,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	nats "github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"golang.org/x/time/rate"
@@ -101,6 +100,7 @@ func main() {
 	var doRepairCommitteeMemberDeletes = flag.Bool("repair-committee-member-deletes", false, "list live v1 committee members whose forward mapping is tombstoned (v2 delete lost, lfx-self-serve-ops#2153) and, on a live run, delete the --records listed in v1, then exit")
 	var repairRecords = flag.String("records", "", "comma-separated platform-community__c record SFIDs to delete in v1 (required on a live --repair-committee-member-deletes run)")
 	var doBackfillV1MappingsToPG = flag.Bool("backfill-v1-mappings-to-postgres", false, "copy the v1-mappings NATS KV bucket into the Postgres v1_mappings table, then exit (LFXV2-2985)")
+	var bookkeepingMigration = flag.String("migrate-bookkeeping", "", "Postgres bookkeeping migration: dry-run, apply, verify, or cleanup (lfx-self-serve-ops#2461)")
 	var doBackfillProjects = flag.Bool("backfill-projects", false, "re-emit v1 projects that have no v2 mapping so the running deployment creates them, then exit")
 	var doBackfillFormationLeads = flag.Bool("backfill-formation-leads", false, "reconcile Formation Lead in v2 settings for mapped v1 projects, then exit")
 	var doBackfillProjectClassifications = flag.Bool("backfill-project-classifications", false, "reconcile v1 industry, technology and technical activity type on mapped v2 projects, then exit")
@@ -188,6 +188,10 @@ func main() {
 
 	// Enforce mutual exclusion across all one-shot flags.
 	oneShotCount := 0
+	bookkeepingRequested := len(setFlagsAmong([]string{"migrate-bookkeeping"})) != 0
+	if bookkeepingRequested {
+		oneShotCount++
+	}
 	staffOpts := projectStaffReconcileOptions{
 		selectionPath:    *reconcileProjectStaffFile,
 		reportPath:       *projectStaffReportPath,
@@ -202,7 +206,7 @@ func main() {
 		}
 	}
 	if oneShotCount > 1 {
-		fmt.Fprintln(os.Stderr, "error: one-shot --backfill-*, --reconcile-*, --sync-user, --sync-users-file, --migrate-meeting-email-file, --sync-committee, and --sync-committee-members modes are mutually exclusive")
+		fmt.Fprintln(os.Stderr, "error: one-shot command modes are mutually exclusive")
 		os.Exit(2)
 	}
 	if *repairRecords != "" && !*doRepairCommitteeMemberDeletes {
@@ -306,6 +310,26 @@ func main() {
 	// Initialize a default logger early so init functions can log errors.
 	logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{}))
 	slog.SetDefault(logger)
+	if bookkeepingRequested {
+		switch *bookkeepingMigration {
+		case "dry-run", "apply", "verify", "cleanup":
+		default:
+			fmt.Fprintln(os.Stderr, "error: --migrate-bookkeeping requires dry-run, apply, verify, or cleanup")
+			os.Exit(2)
+		}
+		// In particular, --dry-run combined with apply must never write.
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name != "migrate-bookkeeping" {
+				fmt.Fprintf(os.Stderr, "error: --%s cannot be combined with --migrate-bookkeeping\n", f.Name)
+				os.Exit(2)
+			}
+		})
+		if err := runBookkeepingMigration(*bookkeepingMigration); err != nil {
+			logger.Error("bookkeeping migration failed", errKey, err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	// --backfill-committee-member-mappings, --backfill-v1-mappings-to-postgres,
 	// --backfill-projects, and --backfill-committees only need NATS KV and the
@@ -926,19 +950,9 @@ func main() {
 	// KV bucket into the Postgres v1_mappings table, then exit (LFXV2-2985).
 	if *doBackfillV1MappingsToPG {
 		logger.With("dry_run", *dryRun).Info("starting v1-mappings Postgres backfill")
-		// --dry-run needs Postgres credentials only when it will
-		// actually connect; the backfill itself no-ops COPY/upsert
-		// in dry-run mode, so open a pool WITHOUT running schema DDL
-		// (that would fail on a read-only replica or without a
-		// working DSN, which is exactly the case a dry-run should
-		// tolerate). Non-dry-run uses initPGPoolWithSchema so the
-		// v1_mappings table is created before the first COPY.
-		var pool *pgxpool.Pool
-		if *dryRun {
-			pool, err = initPGPool(ctx, cfg)
-		} else {
-			pool, err = initPGPoolWithSchema(ctx, cfg)
-		}
+		// The live import checks activation under its advisory lock before
+		// applying schema. Dry runs never execute Postgres DDL.
+		pool, err := initPGPool(ctx, cfg)
 		if err != nil {
 			logger.With(errKey, err).Error("error initializing Postgres pool for v1-mappings backfill")
 			os.Exit(1)

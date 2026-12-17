@@ -75,6 +75,7 @@ Payload: <mapping_key>
 - **Success**: The mapped value as a string
 - **Not Found**: Empty string (`""`)
 - **Tombstoned mapping**: Exactly `"error: mapping_tombstoned"`
+- **Unsupported key family**: Exactly `"error: unsupported mapping key family"`; no store lookup is made
 - **Error**: String prefixed with `"error: "` (e.g., `"error: connection timeout"`)
 
 An absent entry and a retained deletion marker are different: `not found` does
@@ -91,7 +92,7 @@ missing or tombstoned mappings. Never interpret any error response as a mapped I
 or use it to grant access, recreate a resource, or restore a mapping.
 
 The subject, request payload, successful replies (including compound committee
-IDs), and missing-key replies are unchanged. Existing clients that recognize the
+IDs), and missing-key replies are unchanged for the supported families. Existing clients that recognize the
 `error: ` prefix continue to fail closed, but may classify tombstones as service
 failures until upgraded. Deploy the distinct-error consumers before the helper
 change when avoiding that temporary classification change is required. No
@@ -102,6 +103,10 @@ versioned subject or JSON envelope is introduced.
 **Note**: While called "sfid", v1 committees and committee members actually store UUIDs in their "sfid" column, so references to `{*_sfid}` for these entities will contain UUIDs.
 
 The following table shows the supported mapping key patterns and their expected response formats:
+
+Each key has exactly one ID token after its family prefix. The RPC does not expose
+helper bookkeeping, historical meeting state, or retired user/org indexes. See
+the [bookkeeping migration runbook](docs/bookkeeping-migration.md) for the store cutover.
 
 | Direction | Lookup Key Pattern | Example Key | Response Format | Description |
 | ----------- | ------------------- | ------------- | ----------------- | ------------- |
@@ -114,6 +119,7 @@ The following table shows the supported mapping key patterns and their expected 
 | **Committee Members** |
 | v1→v2 | `committee_member.sfid.{v1_sfid}` | `committee_member.sfid.123e4567-e89b-12d3-a456-426614174004` | `{committee_uuid}:{member_uuid}` | Member SFID to compound UUID |
 | v2→v1 | `committee_member.uid.{v2_member_uuid}` | `committee_member.uid.123e4567-e89b-12d3-a456-426614174002` | `{project_sfid}:{committee_sfid}:{member_sfid}` | Member UUID to compound SFID |
+| v2→v1 | `committee_member.record_sfid.{v2_member_uuid}` | `committee_member.record_sfid.123e4567-e89b-12d3-a456-426614174002` | `{member_record_sfid}` | Member UUID to v1 membership record ID |
 
 ### User SFID Lookup API
 
