@@ -197,6 +197,27 @@ backfill to reconcile a stale NATS bucket with the active Postgres store.
 
 ## Backfill / Reindex
 
+**Meeting-invitation preference migration (`--migrate-meeting-email-file`):**
+
+Copies each listed user's v1 meeting-invitation e-mail preference into Auth0 `user_metadata.meeting_email` (lfx-self-serve-ops#2368). Run it, including every live re-run, in each environment **before** the auth-service user replica (#2278) is enabled there. The replica's backfill loads users silently (its `--silent` default), but once the replica holds a user, an Auth0 write that adds `meeting_email` is a change and emits a `meeting_email_changed` event, which leads to a v1 write and ITX re-registration for that user. Only addresses that are active in v1 and verified on the Auth0 account are written; an existing different value is never overwritten (checked against the Auth0 read made just before the write; Auth0 has no conditional update, so a value the user sets in between is replaced). Requires full service credentials (v1 platform database and Auth0 Management API).
+
+1. Build the username list (one per line; blank and `#` lines are ignored), then create its ConfigMap:
+
+   ```sh
+   kubectl --context <ctx> -n v1-sync-helper create configmap migrate-meeting-email-input --from-file=users.txt=./users.txt
+   ```
+
+2. Adapt `manifests/migrate-meeting-email-job.yaml` for the environment: pin the image containing this command by digest, set the Auth0 tenant and gateway, verify the existing Secret references, and match the deployment's mapping-store mode. Verify the namespace's NetworkPolicy, ResourceQuota and LimitRange before applying; this standalone Job does not provision them. Apply the Job with `--dry-run` as shipped:
+
+   ```sh
+   kubectl --context <ctx> -n v1-sync-helper apply -f manifests/migrate-meeting-email-job.yaml
+   kubectl --context <ctx> -n v1-sync-helper logs -f job/migrate-meeting-email
+   ```
+
+3. Review the Job's logs with operations stakeholders. Each actionable skip (`unverified_in_auth0`, `differs_in_auth0`, `v1_user_not_found`, `v1_user_ambiguous`, `auth0_user_not_found`) includes `username`, `auth0_user_id`, `outcome`, `v1_meeting_email` and `auth0_meeting_email` (empty when unavailable). Each `would_write` (dry run) and `written` line includes `v1_meeting_email`, the lower-cased value written to Auth0, so the dry-run review shows what each write sets. The summary counts every outcome and failure. These address fields enter centralized logs; restrict access and handle exports under the environment's personal-data policy. Auth0 update errors retain only the HTTP status.
+4. After review and confirming the replica is still disabled, delete the completed Job, remove `--dry-run` from the manifest, and reapply. Pacing follows `--auth0-rate` (default 2 users/s). The run exits 1 if any user failed; inspect those failures and rerun the same list. Jobs use `backoffLimit: 0` to leave reruns to the operator.
+5. Delete the completed Job and reapply with `--dry-run`: written users now count as `already_set` and `would_write` should be 0. Complete all live reruns before enabling the replica. Job logs are also available through the environment's centralized logging system; no pod-local report file is created.
+
 **ACS grant backfill (`--backfill-acs-project` / `--backfill-acs-org`):**
 
 Two independent flags are available:
@@ -235,6 +256,37 @@ Locally (with NATS port-forwarded):
 
 ```sh
 lfx-v1-sync-helper --backfill-committee-member-mappings [--dry-run]
+```
+
+**Mapped committee member data backfill (`--backfill-committee-member-data`):**
+
+Copies selected v1 field values (`--fields`: `voting_start_date`, `job_title`) onto committee members that are already mapped in v2. A v1→v2 mapper fix only reaches a member when its v1 row changes, so members whose rows were last edited before #256 still have no v2 voting start date. For `job_title` v1 wins (an empty v2 title is filled; a differing one is replaced with `--overwrite`): a title v1 copied onto a person's other rows in the same project never reaches v2 when the helper last edited those rows (the loop guard drops them), so `job_title`, unlike other fields, is copied from rows the helper last edited. The v1 row's `title` is copied; `"-"` counts as empty on both sides, so a v1 `"-"` is never copied and a v2 `"-"` is filled without `--overwrite`; a case-only difference is replaced only with `--overwrite`; a title over 200 characters is skipped (`v1_too_long`), never truncated. Freeze all committee member edits in PCC and Self Serve for the targeted projects during a live `job_title` run, not only title edits: v1 copies an edited title onto the person's other rows, and a lagging `v1-objects` copy of such a row can give the backfill the old title; and any Self Serve member edit (a role or status change, for example) sends the member's whole v2 record to v1, including a v2 title the backfill has not corrected yet, which v1 then copies onto the person's other rows. Start the run only after queued sync events and `v1-objects` replication have caught up with the freeze. After the run and replication catch up, a dry run with the same targets and `--overwrite` lists any member left with an old title as `would_update`; it also compares the members the live run skipped as `pending_marker`, whose titles that run never compared. That dry run still skips a member as `pending_marker` for up to 5 minutes after any v2→v1 PATCH of it, whether or not replication has caught up, so start it at least 5 minutes after the last member edit and repeat it until it reports no `pending_marker` skips; until then, zero `would_update` does not mean every title was compared. A title-only write relies on committee-service applying its organization and voting rules only when an update changes those fields. Against a committee-service without that exemption, a member whose organization does not meet the committee's current settings (for example one imported while `--backfill-committee-members --relax-committee-settings` had them relaxed) shows as `would_update` in a dry run but fails live as `failed:update`; re-run those members once committee-service is upgraded. By default only an empty v2 value is filled. `--overwrite` also replaces a v2 value that differs from v1, so use it only after reviewing those members. A v1 value that is empty never clears v2. Each write sends the member's current v2 record with only the selected fields changed, conditional on its ETag, made by the helper's own service client (not the v1 row's last editor). committee-service audits every write: expect one audit event, a new ETag and `updated_at`, and a member-updated event per updated member. See `AGENTS.md` for the guards and log fields.
+
+```sh
+lfx-v1-sync-helper --backfill-committee-member-data --fields voting_start_date \
+  --committee-members-file targets.jsonl [--overwrite] [--limit N] [--emit-rate 1] [--dry-run]
+lfx-v1-sync-helper --backfill-committee-member-data --fields voting_start_date --committee <v2 committee uid> --dry-run
+lfx-v1-sync-helper --backfill-committee-member-data --fields job_title --committee-members-file targets.jsonl [--overwrite] --dry-run
+```
+
+Rollout runbook for `voting_start_date` (each step is the operator's call; the input is the research `targets.jsonl`, which has no emails; never load `members.jsonl` or any file with emails into a ConfigMap):
+
+1. **Dry run** of every `category == "target"` row. Check that `would_update` is close to the target count and review each `skipped_*` reason.
+2. **Pilot: 1 member.** Run live with a single pair. Check the member in v2 (voting start date set; enrichment may re-resolve the username or fill an empty first or last name; no other field changed; the avatar is still present, since a failed profile lookup during enrichment leaves it empty), the committee-service audit event (actor is the helper client), and that the helper logged no v1 PATCH for the member.
+3. **One small committee** (5 members or fewer), using `--committee <uid>` or its pairs.
+4. **Batches.** Do the non-UEPF committees first, then the UEPF committees one at a time, smallest first. Between batches, watch the helper's "failed to sync" logs, committee-service 4xx/5xx, and audit outbox dispatch lag.
+5. **The 18 `hold_conflicting_fields` members last,** one at a time, after confirming echo suppression on the earlier batches. Leave out the `skip_no_v2_voting_status` (4) and `already_filled` (1) rows; the one future-dated (2027) value needs confirmation first.
+6. **Recheck** with `compare_committee_members` (`run --recheck latest`, then `diff`). The `voting-start-not-backfilled` known gap should be gone for the updated members.
+
+If the pending marker does not suppress an echo, the v2→v1 path PATCHes v1 with v2's values for every field that differs, which is why members with other v1/v2 differences go last. A member that fails (`failed_*`, for example an `etag_conflict` from a concurrent edit) can be re-run: the command is idempotent, and members that already have the value are reported as `noop`.
+
+**Committee-member v2 → v1 re-sync (`--sync-committee-members`):**
+
+One-shot repair that re-runs the v2 → v1 sync for listed committee members whose indexer event was lost (lfx-self-serve-ops#386). An unmapped member is created in v1 through the live create path; a mapped member is updated through the live update path, skipping a PATCH that would change nothing. An organization whose create conflicts with an account the search cannot find syncs the member without one, logs a WARN and is counted as `without_org`; any other organization error fails the member so it can be re-run. Members are processed one at a time, and SIGTERM stops the run after the member in flight; the run exits 1 if any member failed or it was interrupted. Safe to re-run: synced members are skipped or reported as no-ops. A live run pushes the current v2 state and can revert a v1 edit that has not synced yet, so run `--dry-run` first and review it; it writes nothing, makes no v1 call and reports the planned action per member. See `AGENTS.md` for the guards, skip reasons and summary fields.
+
+```sh
+lfx-v1-sync-helper --sync-committee-members <committee_uid>:<member_uid>[,...] [--dry-run]
+lfx-v1-sync-helper --sync-committee-members-file targets.jsonl [--dry-run]   # one pair or {"committee_uid","member_uid"} per line
 ```
 
 **Unmapped-project backfill (`--backfill-projects`):**
