@@ -608,9 +608,9 @@ func TestMapV1DataToCommitteeMemberVotingNone(t *testing.T) {
 	}
 }
 
-// TestMapRoleNameToValidValue verifies that every role committee-service
-// accepts, including "Technical Lead", maps to itself, and that anything else
-// maps to "None".
+// TestMapRoleNameToValidValue verifies that every role in allowedRoleNames,
+// including "Technical Lead", maps to itself, and that anything else maps to
+// "None".
 func TestMapRoleNameToValidValue(t *testing.T) {
 	origLogger := logger
 	defer func() { logger = origLogger }()
@@ -622,6 +622,7 @@ func TestMapRoleNameToValidValue(t *testing.T) {
 		want string
 	}{
 		{"Chair", "Chair"},
+		{"Counsel", "Counsel"},
 		{"Developer Seat", "Developer Seat"},
 		{"TAC/TOC Representative", "TAC/TOC Representative"},
 		{"Director", "Director"},

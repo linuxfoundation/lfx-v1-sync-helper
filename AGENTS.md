@@ -231,8 +231,8 @@ Boot ordering (`main.go`): NATS + `v1-objects` KV handle (the `v1-mappings` buck
 
 #### Committee member role names
 
-- **v1 → v2** (`mapV1DataToCommitteeMember{Create,Update}Payload` → `mapRoleNameToValidValue`, `handlers_committees.go`): `role__c` is kept only when it is in `allowedRoleNames` (exact, case-sensitive match); an empty value or anything else maps to `"None"` with a WARN (`role name value not in allowed list, using fallback`).
-- `allowedRoleNames` mirrors committee-service's `committeeRoleNameEnum` (`cmd/committee-api/design/type.go`). Keep the two in step: a v1 role missing from the list reaches v2 as `"None"`, and the next v2 edit of that member PATCHes v1 with `"None"`, erasing the v1 role. `"Technical Lead"` was missing until it was added here. `"Counsel"` is in the list but not in the v2 enum (open question; no prod member uses it).
+- **v1 → v2** (`mapV1DataToCommitteeMember{Create,Update}Payload` → `mapRoleNameToValidValue`, `handlers_committees.go`): `role__c` is kept only when it is in `allowedRoleNames` (exact, case-sensitive match); an empty value maps to `"None"`, and any other value outside the list maps to `"None"` with a WARN (`role name value not in allowed list, using fallback`).
+- `allowedRoleNames` mirrors `committeeRoleNameEnum` in `linuxfoundation/lfx-v2-committee-service` (`cmd/committee-api/design/type.go`). Keep the two in step: a v1 role missing from the list reaches v2 as `"None"`, and the next v2 edit of that member PATCHes v1 with `"None"`, erasing the v1 role. `"Technical Lead"` was missing until it was added here; members already synced as `"None"` keep that value until their v1 row is edited again (no backfill repairs them yet). `"Counsel"` is in the list but not in the v2 enum (open question; no prod member uses it).
 - **v2 → v1** (`v1RoleFromV2EventData`, `ingest_indexer.go`): the v2 role name is sent trimmed, with no allowlist; an empty structured name is sent as `"None"`.
 
 #### Committee member voting status — lfx-self-serve#4079
