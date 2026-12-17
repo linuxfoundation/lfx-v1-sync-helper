@@ -165,10 +165,9 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 	// Check if we have an existing mapping using SFID. On a transient
 	// store error we MUST NACK — treating it as "no mapping" would send
 	// the create-path below and produce a duplicate v2 committee.
-	mappingKey := fmt.Sprintf("committee.sfid.%s", sfid)
 	existingUID := ""
 
-	entry, mapErr := mappingStore.Get(ctx, mappingKey)
+	entry, recoveredMapping, mapErr := readV1ForwardMapping(ctx, "committee", sfid)
 	switch {
 	case mapErr == nil:
 		if isTombstonedMapping(entry.Value) {
@@ -176,8 +175,15 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 			return false
 		}
 		existingUID = string(entry.Value)
+		if existingUID == "" {
+			logger.With("sfid", sfid).ErrorContext(ctx, "refusing to sync committee with an empty forward mapping")
+			return false
+		}
 	case errors.Is(mapErr, ErrKeyNotFound):
 		// Genuine miss — fall through to create path.
+	case errors.Is(mapErr, errV2CreateMappingConflict):
+		logger.With(errKey, mapErr, "sfid", sfid).ErrorContext(ctx, "committee mapping conflict requires reconciliation")
+		return false
 	default:
 		logger.With(errKey, mapErr, "sfid", sfid).
 			ErrorContext(ctx, "transient mapping-store failure resolving committee SFID; redelivering to avoid duplicate v2 create")
@@ -204,6 +210,9 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 			v1Principal = extractV1Principal(ctx, latest)
 		}
 		projectSFID, _ = latest["project_name__c"].(string)
+		if verified, retry := verifyMappedTarget(ctx, "committee", existingUID, sfid, projectSFID); !verified {
+			return retry
+		}
 		// A settings-only PATCH can make the latest row service-authored without
 		// syncing its pending human rename. Only the original message's editor
 		// (checked above) identifies an echo; normal base comparison below
@@ -251,8 +260,12 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 		if !mutated {
 			deletePendingMarker(ctx, markerV1ToV2, markerOpUpdate, markerResourceCommittee, existingUID)
 		}
-		if updateResult != nil && updateResult.SsoGroupName != nil {
+		v1SSOGroupName, _ := v1Data["sso_group_name"].(string)
+		if updateResult != nil && updateResult.SsoGroupName != nil && (mutated || strings.TrimSpace(v1SSOGroupName) == "") {
 			v2SSOGroupName = *updateResult.SsoGroupName
+			if v2SSOGroupName == v1SSOGroupName {
+				v2SSOGroupName = ""
+			}
 		}
 		uid = existingUID
 	} else {
@@ -289,6 +302,11 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 			return isTransientStoreErr(err)
 		}
 
+		reservation, reserveErr := reserveV2CreateMapping(ctx, "committee", sfid)
+		if reserveErr != nil {
+			logger.With(errKey, reserveErr, "sfid", sfid).WarnContext(ctx, "could not reserve v2 committee create; redelivering")
+			return true
+		}
 		var response *committeeservice.CommitteeFullWithReadonlyAttributes
 		response, err = createCommittee(ctx, payload, v1Principal)
 		if response != nil && response.UID != nil {
@@ -296,6 +314,18 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 		}
 		if response != nil && response.SsoGroupName != nil {
 			v2SSOGroupName = *response.SsoGroupName
+		}
+		if err == nil && isUUID(uid) {
+			// Mark the settings-created echo before a recovery delivery can
+			// expose the new reverse mapping.
+			writePendingMarker(ctx, markerV1ToV2, markerOpCreate, markerResourceCommitteeSettings, uid)
+			if markErr := markCommitteeReviewReconcile(ctx, sfid, uid); markErr != nil {
+				logger.With(errKey, markErr, "sfid", sfid, "uid", uid).WarnContext(ctx, "failed to record committee review reconcile obligation")
+			}
+		}
+		if recordErr := recordV2CreateMapping(ctx, "committee", sfid, v2CreateResult{UID: uid, ProjectSFID: projectSFID}, reservation, err); recordErr != nil {
+			logger.With(errKey, recordErr, "sfid", sfid, "committee_uid", uid).ErrorContext(ctx, "could not record v2 committee create outcome")
+			return !errors.Is(recordErr, errV2CreateMappingConflict)
 		}
 	}
 
@@ -310,32 +340,11 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 		return isTransientStoreErr(err)
 	}
 
-	if existingUID == "" && uid != "" {
-		// CreateCommittee already copied the setting. Its separate settings-created
-		// event is an echo; mark it before exposing the new reverse mapping.
-		writePendingMarker(ctx, markerV1ToV2, markerOpCreate, markerResourceCommitteeSettings, uid)
-		if err := markCommitteeReviewReconcile(ctx, sfid, uid); err != nil {
-			logger.With(errKey, err, "sfid", sfid, "uid", uid).WarnContext(ctx, "failed to record committee review reconcile obligation")
-		}
-	}
-
 	// Store the SFID mapping and reverse mapping before the writeback PATCH.
-	// This must happen first: the PATCH can trigger a v1 WAL event, and without
-	// the reverse mapping the indexer would see no committee.uid.* entry and
-	// attempt a duplicate v2 create.
-	mappingStored := existingUID != ""
-	if uid != "" {
-		if _, err := mappingStore.Put(ctx, mappingKey, []byte(uid)); err != nil {
-			logger.With(errKey, err, "sfid", sfid, "uid", uid).WarnContext(ctx, "failed to store committee mapping")
-		} else {
-			mappingStored = true
-		}
-
-		// Store reverse mapping (v2 UID -> v1 project:committee SFID).
-		reverseMappingKey := fmt.Sprintf("committee.uid.%s", uid)
-		reverseMappingValue := fmt.Sprintf("%s:%s", projectSFID, sfid)
-		if _, err := mappingStore.Put(ctx, reverseMappingKey, []byte(reverseMappingValue)); err != nil {
-			logger.With(errKey, err, "committee_uid", uid, "sfid", sfid).WarnContext(ctx, "failed to store committee reverse mapping")
+	if existingUID == "" {
+		if err := publishV2CreateMapping(ctx, "committee", sfid, v2CreateResult{UID: uid, ProjectSFID: projectSFID}); err != nil {
+			logger.With(errKey, err, "sfid", sfid, "committee_uid", uid).ErrorContext(ctx, "could not publish recorded committee mappings")
+			return !errors.Is(err, errV2CreateMappingConflict)
 		}
 	}
 
@@ -344,7 +353,8 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 		if writeErr := updateV1Committee(ctx, projectSFID, sfid, projectServiceCommitteeUpdate{
 			SSOGroupName: &v2SSOGroupName,
 		}); writeErr != nil {
-			logger.With(errKey, writeErr, "sfid", sfid, "sso_group_name", v2SSOGroupName).WarnContext(ctx, "failed to write SSOGroupName back to v1")
+			logger.With(errKey, writeErr, "sfid", sfid, "sso_group_name", v2SSOGroupName).WarnContext(ctx, "failed to write SSOGroupName back to v1; redelivering")
+			return true
 		} else {
 			logger.With("sfid", sfid, "sso_group_name", v2SSOGroupName).InfoContext(ctx, "wrote SSOGroupName back to v1")
 		}
@@ -360,20 +370,16 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 		}
 	}
 
-	// Redelivery is safe only once the forward mapping exists; without it a
-	// retry would take the create path again.
-	if mappingStored {
-		created := existingUID == ""
-		if reviewErr := runCommitteeReviewReconcile(ctx, sfid, created); reviewErr != nil {
-			if created {
-				// The first obligation write may have failed; the retry takes the update path.
-				if err := markCommitteeReviewReconcile(ctx, sfid, uid); err != nil {
-					logger.With(errKey, err, "sfid", sfid, "uid", uid).ErrorContext(ctx, "failed to record committee review reconcile obligation")
-				}
+	created := existingUID == "" || recoveredMapping
+	if reviewErr := runCommitteeReviewReconcile(ctx, sfid, created); reviewErr != nil {
+		if created {
+			// The first obligation write may have failed; the retry takes the update path.
+			if err := markCommitteeReviewReconcile(ctx, sfid, uid); err != nil {
+				logger.With(errKey, err, "sfid", sfid, "uid", uid).ErrorContext(ctx, "failed to record committee review reconcile obligation")
 			}
-			logger.With(errKey, reviewErr, "sfid", sfid).ErrorContext(ctx, "failed to import v1 committee review for newly mapped committee; redelivering")
-			return true
 		}
+		logger.With(errKey, reviewErr, "sfid", sfid).ErrorContext(ctx, "failed to import v1 committee review for newly mapped committee; redelivering")
+		return true
 	}
 
 	logger.With("committee_uid", uid, "sfid", sfid).InfoContext(ctx, "successfully synced committee")
@@ -410,11 +416,11 @@ func handleCommitteeMemberDelete(ctx context.Context, key string, sfid string, v
 
 	// Check if we have an existing mapping using SFID.
 	mappingKey := fmt.Sprintf("committee_member.sfid.%s", sfid)
-	entry, err := mappingStore.Get(ctx, mappingKey)
+	entry, _, err := readV1ForwardMapping(ctx, "committee_member", sfid)
 	if err != nil {
 		if !errors.Is(err, ErrKeyNotFound) {
 			logger.With(errKey, err, "sfid", sfid, "key", key).ErrorContext(ctx, "failed to get committee member mapping for deletion")
-			return true // Retry on error.
+			return !errors.Is(err, errV2CreateMappingConflict)
 		}
 		// PCC writes a member delete as an UPDATE then a DELETE. On an
 		// unmapped row the UPDATE half can be creating a v2 member right now,
@@ -436,41 +442,71 @@ func handleCommitteeMemberDelete(ctx context.Context, key string, sfid string, v
 		return false
 	}
 
-	// Parse the mapping format: "{committee_uuid}:{member_uuid}", or the
-	// legacy bare "{member_uuid}".
-	var committeeUID, memberUID string
-	parts := strings.Split(mappingValue, ":")
-	switch len(parts) {
-	case 2:
-		committeeUID, memberUID = parts[0], parts[1]
-	case 1:
+	mappedCommitteeUID, memberUID, composite := strings.Cut(mappingValue, ":")
+	if !composite {
 		memberUID = mappingValue
-		log := logger.With("member_uid", memberUID, "sfid", sfid, "key", key)
-		resolvedUID, state, resolveErr := resolveLegacyMemberCommittee(ctx, memberUID)
-		switch {
-		case resolveErr != nil:
-			log.With(errKey, resolveErr).ErrorContext(ctx, "failed to resolve committee of legacy committee member mapping; redelivering")
-			return true
-		case state == legacyCommitteeDeleted:
-			log.InfoContext(ctx, "committee of legacy committee member mapping is deleted, tombstoning member mappings")
-			return tombstoneGoneCommitteeMemberMappings(ctx, log, mappingKey, entry, memberUID)
-		case state == legacyCommitteeLive:
-			committeeUID = resolvedUID
-		}
 	}
-	if committeeUID == "" {
-		// No committee ID and none recoverable from the reverse mapping, so
-		// the v2 delete cannot be sent. Tombstone the forward mapping anyhow,
-		// revision-checked against the entry read above. This is also the
-		// redelivery of a gone-in-v2 legacy delete whose reverse mapping was
-		// already tombstoned, so a failure redelivers instead of leaving the
-		// forward mapping live.
-		logger.With("member_uid", mappingValue, "sfid", sfid, "key", key).WarnContext(ctx, "committee member deletion with old mapping format, deletion cannot be synced")
-		if _, err := mappingStore.Update(ctx, mappingKey, []byte(tombstoneMarker), entry.Revision); err != nil {
-			logger.With(errKey, err, "sfid", sfid).ErrorContext(ctx, "failed to tombstone old format committee member mapping; redelivering")
+	log := logger.With("sfid", sfid, "key", key)
+	if !isUUID(memberUID) || (composite && !isUUID(mappedCommitteeUID)) {
+		log.ErrorContext(ctx, "refusing member delete: invalid forward mapping")
+		return false
+	}
+	log = log.With("member_uid", memberUID)
+	reverse, recorded, err := readV1MemberReverse(ctx, memberUID, sfid, mappedCommitteeUID)
+	if errors.Is(err, ErrKeyNotFound) && !composite {
+		// An incomplete legacy forward mapping cannot drive a v2 delete.
+		return tombstoneVerifiedMapping(ctx, log, mappingKey, entry)
+	}
+	if err != nil {
+		log.With(errKey, err).WarnContext(ctx, "cannot read member reverse mapping; redelivering")
+		return !errors.Is(err, errV2CreateMappingConflict)
+	}
+	if isTombstonedMapping(reverse.Value) {
+		// Resume mapping cleanup without a v2 call. Only a companion that
+		// still points to this row can be changed.
+		companion, err := mappingStore.Get(ctx, committeeMemberRecordSFIDKey(memberUID))
+		if err != nil && !errors.Is(err, ErrKeyNotFound) {
+			log.With(errKey, err).WarnContext(ctx, "cannot read member record companion; redelivering")
 			return true
 		}
-		return false
+		if err == nil && !isTombstonedMapping(companion.Value) && !sfidsEqual(string(companion.Value), sfid) {
+			log.ErrorContext(ctx, "refusing member cleanup: record companion belongs to another row")
+			return false
+		}
+		return tombstoneGoneCommitteeMemberMappings(ctx, log, mappingKey, entry, memberUID, reverse, companion)
+	}
+	committeeSFID, _ := v1Data["collaboration_name__c"].(string)
+	projectSFID, _ := v1Data["project_name__c"].(string)
+	committeeSFID, companion, verified, retry := verifyMemberSource(ctx, memberUID, sfid, committeeSFID, projectSFID, reverse, recorded)
+	if !verified {
+		if recorded.UID != "" && isTombstonedMapping(companion.Value) {
+			// Contactless members have no reverse entry; a tombstoned companion
+			// indicates cleanup already passed the v2 delete.
+			return tombstoneVerifiedMapping(ctx, log, mappingKey, entry)
+		}
+		return retry
+	}
+	committeeUID := mappedCommitteeUID
+	if !composite {
+		committee, err := mappingStore.Get(ctx, "committee.sfid."+committeeSFID)
+		if err != nil {
+			log.With(errKey, err).WarnContext(ctx, "cannot read legacy member's parent committee mapping; redelivering")
+			return true
+		}
+		if isTombstonedMapping(committee.Value) {
+			return tombstoneGoneCommitteeMemberMappings(ctx, log, mappingKey, entry, memberUID, reverse, companion)
+		}
+		committeeUID = string(committee.Value)
+	}
+	if projectSFID == "" {
+		projectSFID, _, _, _ = splitThreeParts(string(reverse.Value))
+	}
+	parent, verified, retry := readMappedTarget(ctx, "committee", committeeUID, committeeSFID, projectSFID)
+	if isTombstonedMapping(parent.Value) {
+		return tombstoneGoneCommitteeMemberMappings(ctx, log, mappingKey, entry, memberUID, reverse, companion)
+	}
+	if !verified {
+		return retry
 	}
 
 	// Delete the committee member using the API.
@@ -498,33 +534,14 @@ func handleCommitteeMemberDelete(ctx context.Context, key string, sfid string, v
 			// mode). Retrying cannot succeed; finish the delete by
 			// tombstoning (lfx-self-serve#6250).
 			log.With(errKey, err).InfoContext(ctx, "v2 committee member already gone, tombstoning mappings")
-			return tombstoneGoneCommitteeMemberMappings(ctx, log, mappingKey, entry, memberUID)
+			return tombstoneGoneCommitteeMemberMappings(ctx, log, mappingKey, entry, memberUID, reverse, companion)
 		}
 		log.With(errKey, err).ErrorContext(ctx, "failed to delete committee member")
 		return true // Retry on error.
 	}
 
-	// Tombstone mappings after successful deletion.
-	if err := tombstoneMapping(ctx, mappingKey); err != nil {
-		logger.With(errKey, err, "sfid", sfid).WarnContext(ctx, "failed to tombstone committee member SFID mapping")
-	}
-
-	// Tombstone reverse mapping (member UID -> v1 project:committee:member SFID).
-	reverseMappingKey := fmt.Sprintf("committee_member.uid.%s", memberUID)
-	if err := tombstoneMapping(ctx, reverseMappingKey); err != nil {
-		logger.With(errKey, err, "committee_uid", committeeUID, "member_uid", memberUID).WarnContext(ctx, "failed to tombstone committee member UID mapping")
-	}
-
-	// Tombstone the record-sfid companion too, or it is left as a permanent live key:
-	// the v2-side delete indexer event that would otherwise clean it up either finds
-	// the reverse mapping already tombstoned above, or its own v1 delete call 404s
-	// since this v1-originated deletion already removed the member.
-	if err := tombstoneMapping(ctx, committeeMemberRecordSFIDKey(memberUID)); err != nil {
-		logger.With(errKey, err, "committee_uid", committeeUID, "member_uid", memberUID).WarnContext(ctx, "failed to tombstone committee member record sfid mapping")
-	}
-
-	logger.With("committee_uid", committeeUID, "member_uid", memberUID, "sfid", sfid, "key", key).InfoContext(ctx, "successfully deleted committee member")
-	return false
+	log.With("committee_uid", committeeUID).InfoContext(ctx, "successfully deleted committee member in v2")
+	return tombstoneGoneCommitteeMemberMappings(ctx, log, mappingKey, entry, memberUID, reverse, companion)
 }
 
 // handleCommitteeDelete processes a committee deletion.
@@ -548,20 +565,30 @@ func handleCommitteeDelete(ctx context.Context, key string, sfid string, v1Princ
 
 	// Check if we have an existing mapping using SFID.
 	mappingKey := fmt.Sprintf("committee.sfid.%s", sfid)
-	entry, err := mappingStore.Get(ctx, mappingKey)
+	entry, _, err := readV1ForwardMapping(ctx, "committee", sfid)
 	if err != nil {
 		if errors.Is(err, ErrKeyNotFound) {
 			logger.With("sfid", sfid, "key", key).WarnContext(ctx, "committee mapping not found, nothing to delete")
 			return false
 		}
 		logger.With(errKey, err, "sfid", sfid, "key", key).ErrorContext(ctx, "failed to get committee mapping for deletion")
-		return true // Retry on error.
+		return !errors.Is(err, errV2CreateMappingConflict)
 	}
 
 	existingUID := string(entry.Value)
 	if existingUID == "" || isTombstonedMapping(entry.Value) {
 		logger.With("sfid", sfid, "key", key).InfoContext(ctx, "committee mapping empty or tombstoned, nothing to delete")
 		return false
+	}
+	log := logger.With("committee_uid", existingUID, "sfid", sfid, "key", key)
+	reverse, verified, retry := readMappedTarget(ctx, "committee", existingUID, sfid, "")
+	if isTombstonedMapping(reverse.Value) {
+		// A previous cleanup may have tombstoned the reverse entry before
+		// failing to update the forward entry. Resume without using the v2 API.
+		return tombstoneGoneCommitteeMappings(ctx, log, mappingKey, entry, existingUID, reverse)
+	}
+	if !verified {
+		return retry
 	}
 
 	// Delete the committee using provided v1Principal or v1-sync-helper service credentials.
@@ -580,29 +607,17 @@ func handleCommitteeDelete(ctx context.Context, key string, sfid string, v1Princ
 		// event for the same UID within the freshness window. See
 		// handleProjectDelete for the equivalent block.
 		deletePendingMarker(ctx, markerV1ToV2, markerOpDelete, markerResourceCommittee, existingUID)
-		log := logger.With("committee_uid", existingUID, "sfid", sfid, "key", key)
 		if isCommitteeServiceNotFound(err) {
 			// Already gone in v2: retrying cannot succeed (lfx-self-serve#5759).
 			log.With(errKey, err).InfoContext(ctx, "v2 committee already gone, tombstoning mappings")
-			return tombstoneGoneCommitteeMappings(ctx, log, mappingKey, entry, existingUID)
+			return tombstoneGoneCommitteeMappings(ctx, log, mappingKey, entry, existingUID, reverse)
 		}
 		log.With(errKey, err).ErrorContext(ctx, "failed to delete committee")
 		return true // Retry on error.
 	}
 
-	// Tombstone mappings after successful deletion.
-	if err := tombstoneMapping(ctx, mappingKey); err != nil {
-		logger.With(errKey, err, "sfid", sfid, "committee_uid", existingUID).WarnContext(ctx, "failed to tombstone committee SFID mapping")
-	}
-
-	// Also tombstone reverse mapping (v2 UID -> v1 SFID).
-	reverseMappingKey := fmt.Sprintf("committee.uid.%s", existingUID)
-	if err := tombstoneMapping(ctx, reverseMappingKey); err != nil {
-		logger.With(errKey, err, "committee_uid", existingUID, "sfid", sfid).WarnContext(ctx, "failed to tombstone committee UID mapping")
-	}
-
-	logger.With("committee_uid", existingUID, "sfid", sfid, "key", key).InfoContext(ctx, "successfully deleted committee")
-	return false
+	log.InfoContext(ctx, "successfully deleted committee in v2")
+	return tombstoneGoneCommitteeMappings(ctx, log, mappingKey, entry, existingUID, reverse)
 }
 
 // mapV1DataToCommitteeCreatePayload converts v1 committee data to a CreateCommitteePayload.
@@ -981,6 +996,13 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 	// Look up committee UID from collaboration_name__c mapping.
 	// Note: collaboration_name__c points to the v1 SFID of the committee.
 	committeeUID := string(committeeEntry.Value)
+	if isTombstonedMapping(committeeEntry.Value) {
+		return false
+	}
+	projectSFID, _ := v1Data["project_name__c"].(string)
+	if verified, retry := verifyMappedTarget(ctx, "committee", committeeUID, collaborationNameV1, projectSFID); !verified {
+		return retry
+	}
 	logger.With("collaboration_sfid", collaborationNameV1, "committee_uid", committeeUID).DebugContext(ctx, "found committee UID from committee SFID mapping")
 
 	// Check if we have an existing mapping. On transient error we
@@ -990,28 +1012,35 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 	existingMemberUID := ""
 	needsFormatUpgrade := false
 
-	entry, memErr := mappingStore.Get(ctx, memberMappingKey)
+	entry, _, memErr := readV1ForwardMapping(ctx, "committee_member", sfid)
 	switch {
 	case memErr == nil:
 		if isTombstonedMapping(entry.Value) {
 			logger.With("sfid", sfid).WarnContext(ctx, "skipping committee member upsert - mapping is tombstoned (previously deleted)")
 			return false
 		}
-		mappingValue := string(entry.Value)
-		// Check if it's new format (committee:member) or old format (just member).
-		if strings.Contains(mappingValue, ":") {
-			// New format: "{committee_uuid}:{member_uuid}".
-			parts := strings.Split(mappingValue, ":")
-			if len(parts) == 2 {
-				existingMemberUID = parts[1]
+		if mappedCommittee, memberUID, composite := strings.Cut(string(entry.Value), ":"); composite {
+			if mappedCommittee != committeeUID || !isUUID(memberUID) {
+				logger.With("sfid", sfid).ErrorContext(ctx, "refusing member sync: invalid forward mapping or committee mismatch")
+				return false
 			}
+			existingMemberUID = memberUID
 		} else {
-			// Old format: just member UID - needs upgrade.
-			existingMemberUID = mappingValue
+			existingMemberUID = string(entry.Value)
+			if !isUUID(existingMemberUID) {
+				logger.With("sfid", sfid).ErrorContext(ctx, "refusing member sync: invalid legacy forward mapping")
+				return false
+			}
 			needsFormatUpgrade = true
+		}
+		if verified, retry := memberMappingOwnership(ctx, existingMemberUID, sfid, committeeUID, collaborationNameV1, projectSFID); !verified {
+			return retry
 		}
 	case errors.Is(memErr, ErrKeyNotFound):
 		// Genuine miss — fall through to create path.
+	case errors.Is(memErr, errV2CreateMappingConflict):
+		logger.With(errKey, memErr, "sfid", sfid).ErrorContext(ctx, "member mapping conflict requires reconciliation")
+		return false
 	default:
 		logger.With(errKey, memErr, "sfid", sfid).
 			ErrorContext(ctx, "transient mapping-store failure resolving committee member SFID; redelivering to avoid duplicate v2 create")
@@ -1020,9 +1049,6 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 
 	var memberUID string
 	var err error
-	// claimToken is set on the create path once this invocation holds the
-	// pre-create claim (member_create_claim.go).
-	claimToken := ""
 
 	if existingMemberUID != "" {
 		// Update existing committee member.
@@ -1076,8 +1102,8 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 		// lfx.committee_member.created echo, which can arrive before the
 		// mappings below are written, is not POSTed back to v1
 		// (lfx-self-serve-ops#2152). Never create without a claim.
-		var claimErr error
-		if claimToken, claimErr = claimMemberCreate(ctx, committeeUID, email, sfid); claimErr != nil {
+		claimToken, claimErr := claimMemberCreate(ctx, committeeUID, email, sfid)
+		if claimErr != nil {
 			logger.With(errKey, claimErr, "sfid", sfid, "committee_uid", committeeUID).
 				ErrorContext(ctx, "failed to write committee member create claim; redelivering")
 			return true
@@ -1101,19 +1127,44 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 			return false
 		}
 
-		var response *committeeservice.CommitteeMemberFullWithReadonlyAttributes
-		response, err = createCommitteeMember(ctx, payload, v1Principal)
+		reservation, reserveErr := reserveV2CreateMapping(ctx, "committee_member", sfid)
+		if reserveErr != nil {
+			releaseMemberCreateClaim(ctx, committeeUID, email, sfid, claimToken)
+			logger.With(errKey, reserveErr, "sfid", sfid).WarnContext(ctx, "could not reserve v2 committee member create; redelivering")
+			return true
+		}
+		response, createErr := createCommitteeMember(ctx, payload, v1Principal)
 		if response != nil && response.UID != nil {
 			memberUID = *response.UID
 		}
-		if err != nil {
-			if isDefinitiveMemberCreateFailure(err) {
-				releaseMemberCreateClaim(ctx, committeeUID, email, sfid, claimToken)
-			} else {
-				logger.With(errKey, err, "sfid", sfid, "committee_uid", committeeUID).
-					WarnContext(ctx, "committee member create outcome ambiguous; keeping create claim so its echo is not POSTed to v1")
-			}
+		result := v2CreateResult{
+			UID: memberUID, ProjectSFID: projectSFID,
+			CommitteeUID: committeeUID, CommitteeSFID: collaborationNameV1, ContactSFID: contactSFID,
 		}
+		recordErr := recordV2CreateMapping(ctx, "committee_member", sfid, result, reservation, createErr)
+		if createErr != nil {
+			if isDefinitiveMemberCreateFailure(createErr) {
+				releaseMemberCreateClaim(ctx, committeeUID, email, sfid, claimToken)
+			}
+			logger.With(errKey, createErr, "sfid", sfid).ErrorContext(ctx, "failed to create v2 committee member")
+		}
+		if recordErr != nil {
+			logger.With(errKey, recordErr, "sfid", sfid, "member_uid", memberUID).ErrorContext(ctx, "could not record v2 member create outcome")
+			return !errors.Is(recordErr, errV2CreateMappingConflict)
+		}
+		if createErr != nil {
+			return isTransientStoreErr(createErr)
+		}
+		if err := publishV2CreateMapping(ctx, "committee_member", sfid, result); err != nil {
+			logger.With(errKey, err, "sfid", sfid, "member_uid", memberUID).ErrorContext(ctx, "could not publish recorded member mappings")
+			return !errors.Is(err, errV2CreateMappingConflict)
+		}
+		if contactSFID != "" {
+			// With a reverse entry, the mapping can take over echo suppression.
+			releaseMemberCreateClaim(ctx, committeeUID, email, sfid, claimToken)
+		}
+		logger.With("member_uid", memberUID, "sfid", sfid, "committee_uid", committeeUID).InfoContext(ctx, "successfully synced committee member")
+		return false
 	}
 
 	if err != nil {
@@ -1121,16 +1172,10 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 		return isTransientStoreErr(err)
 	}
 
-	// Store the member mapping.
-	// Store the mapping in new format: "{committee_uuid}:{member_uuid}".
-	// mappingsComplete is cleared when any mapping write below fails or is
-	// skipped; the create claim is released only once the reverse mapping
-	// can take over echo suppression.
-	mappingsComplete := memberUID != ""
+	// Refresh existing mappings for contact changes and upgrade legacy forward values.
 	if memberUID != "" {
 		newMappingValue := fmt.Sprintf("%s:%s", committeeUID, memberUID)
 		if _, err := mappingStore.Put(ctx, memberMappingKey, []byte(newMappingValue)); err != nil {
-			mappingsComplete = false
 			logger.With(errKey, err, "sfid", sfid, "member_uid", memberUID).WarnContext(ctx, "failed to store committee member mapping")
 		} else if needsFormatUpgrade {
 			logger.With("sfid", sfid, "member_uid", memberUID, "committee_uid", committeeUID).InfoContext(ctx, "upgraded committee member mapping to new format")
@@ -1156,7 +1201,6 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 		// separate committeeMemberRecordSFIDKey — see parseCommitteeMemberReverseMapping
 		// in ingest_indexer.go.
 		if contactSFID == "" {
-			mappingsComplete = false
 			logger.With("sfid", sfid, "member_uid", memberUID).
 				WarnContext(ctx, "not storing committee member reverse mapping: missing contact_name__c")
 		} else {
@@ -1167,26 +1211,15 @@ func handleCommitteeMemberUpdate(ctx context.Context, key string, v1Data map[str
 			// skip the reverse mapping write too so it isn't left inconsistent —
 			// the next update event for this v1 record will retry both.
 			if _, err := mappingStore.Put(ctx, committeeMemberRecordSFIDKey(memberUID), []byte(sfid)); err != nil {
-				mappingsComplete = false
 				logger.With(errKey, err, "committee_uid", committeeUID, "member_uid", memberUID).
 					WarnContext(ctx, "failed to store committee member record sfid mapping, skipping reverse mapping write to avoid publishing it without a companion")
 			} else {
 				reverseMappingKey := fmt.Sprintf("committee_member.uid.%s", memberUID)
 				reverseMappingValue := fmt.Sprintf("%s:%s:%s", projectSFID, collaborationNameV1, contactSFID)
 				if _, err := mappingStore.Put(ctx, reverseMappingKey, []byte(reverseMappingValue)); err != nil {
-					mappingsComplete = false
 					logger.With(errKey, err, "committee_uid", committeeUID, "member_uid", memberUID).WarnContext(ctx, "failed to store committee member reverse mapping")
 				}
 			}
-		}
-	}
-
-	if claimToken != "" {
-		if mappingsComplete {
-			releaseMemberCreateClaim(ctx, committeeUID, email, sfid, claimToken)
-		} else {
-			logger.With("member_uid", memberUID, "sfid", sfid, "committee_uid", committeeUID).
-				WarnContext(ctx, "committee member mappings incomplete; keeping create claim until it expires")
 		}
 	}
 

@@ -946,6 +946,24 @@ The service requires two NATS KV buckets:
 
 These are automatically created by the Helm chart.
 
+### Mapping verification and rollout
+
+Before enabling reverse-mapping checks, audit the **authoritative** mapping store
+for live project, committee, and member forward mappings that lack a matching live
+reverse entry. For members, verify the record ID from the legacy reverse mapping
+or the record-SFID companion. A KV-to-Postgres comparison alone does not establish
+that either copy has a complete mapping pair. Reconcile mismatches using verified
+source and target records, then re-emit any events that exhausted delivery.
+
+For new v1-originated projects, committees, and members, `v2_create_result.*`
+records reserve the create and retain the successful API result before the
+mappings are published. Project results also retain the original Formation Lead
+field generations so recovery restores the watermark before publishing.
+Redelivery can finish publishing a recorded result without repeating the POST.
+Keep these records during mapping-store migrations. If a call's outcome is unknown
+or its result could not be persisted, reconcile the v2 resource before clearing
+the reservation. A legacy forward mapping alone cannot authorize recovery.
+
 ## API Integration
 
 ### JWT Token Generation

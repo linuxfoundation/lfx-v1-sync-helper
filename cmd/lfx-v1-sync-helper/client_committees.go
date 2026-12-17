@@ -107,7 +107,7 @@ func updateCommittee(ctx context.Context, committeeUID string, v1Data map[string
 
 	// Skip the call if no synced field has changed.
 	if committeeBasesEqual(currentBase, updatedBase) {
-		return false, nil, nil
+		return false, currentBase, nil
 	}
 
 	token, err := generateCachedJWTToken(ctx, committeeServiceAudience, v1Principal)

@@ -118,10 +118,9 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 	// Check if we have an existing mapping using SFID. On a transient
 	// store error we MUST NACK — treating it as "no mapping" would
 	// send the create-path below and produce a duplicate v2 project.
-	mappingKey := fmt.Sprintf("project.sfid.%s", sfid)
 	existingUID := ""
 
-	entry, mapErr := mappingStore.Get(ctx, mappingKey)
+	entry, _, mapErr := readV1ForwardMapping(ctx, "project", sfid)
 	switch {
 	case mapErr == nil:
 		if isTombstonedMapping(entry.Value) {
@@ -129,8 +128,14 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 			return false
 		}
 		existingUID = string(entry.Value)
+		if verified, retry := verifyMappedTarget(ctx, "project", existingUID, sfid, ""); !verified {
+			return retry
+		}
 	case errors.Is(mapErr, ErrKeyNotFound):
 		// Genuine miss — fall through to create path.
+	case errors.Is(mapErr, errV2CreateMappingConflict):
+		logger.With(errKey, mapErr, "sfid", sfid).ErrorContext(ctx, "project mapping conflict requires reconciliation")
+		return false
 	default:
 		logger.With(errKey, mapErr, "sfid", sfid, "slug", slug).
 			ErrorContext(ctx, "transient mapping-store failure resolving project SFID; redelivering to avoid duplicate v2 create")
@@ -375,6 +380,7 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 	v1Data = latest
 
 	var uid string
+	var createResult v2CreateResult
 
 	if existingUID != "" {
 		// Update existing project - always allow updates for mapped projects.
@@ -528,10 +534,21 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 			return isTransientStoreErr(err)
 		}
 
+		reservation, reserveErr := reserveV2CreateMapping(ctx, "project", sfid)
+		if reserveErr != nil {
+			logger.With(errKey, reserveErr, "sfid", sfid).WarnContext(ctx, "could not reserve v2 project create; redelivering")
+			return true
+		}
 		var response *projectservice.ProjectFull
 		response, err = createProjectFromV1(ctx, payload, v1Principal)
 		if response != nil && response.UID != nil {
 			uid = *response.UID
+		}
+		versions, _ := formationLeadFieldVersions(v1Data)
+		createResult = v2CreateResult{UID: uid, FormationLeadRevision: sourceRev, FormationLeadVersions: versions}
+		if recordErr := recordV2CreateMapping(ctx, "project", sfid, createResult, reservation, err); recordErr != nil {
+			logger.With(errKey, recordErr, "sfid", sfid, "project_uid", uid).ErrorContext(ctx, "could not record v2 project create outcome")
+			return !errors.Is(recordErr, errV2CreateMappingConflict)
 		}
 	}
 
@@ -543,27 +560,10 @@ func handleProjectUpdateAtRevision(ctx context.Context, key string, v1Data map[s
 		return isTransientStoreErr(err)
 	}
 
-	// Store the SFID mapping and reverse mapping.
-	if uid != "" {
-		if _, err := mappingStore.Put(ctx, mappingKey, []byte(uid)); err != nil {
-			logger.With(errKey, err, "sfid", sfid, "uid", uid).WarnContext(ctx, "failed to store project mapping")
-		}
-
-		// Store reverse mapping (v2 UID -> v1 SFID).
-		reverseMappingKey := fmt.Sprintf("project.uid.%s", uid)
-		if _, err := mappingStore.Put(ctx, reverseMappingKey, []byte(sfid)); err != nil {
-			logger.With(errKey, err, "project_uid", uid, "sfid", sfid).WarnContext(ctx, "failed to store project reverse mapping")
-		}
-		if existingUID == "" {
-			// The create payload included the full v1 contact (or its
-			// absence). Every valid WAL generation in that snapshot has
-			// reached v2; seed the processed watermark before partial edits.
-			if versions, ok := formationLeadFieldVersions(v1Data); ok {
-				if markErr := markFormationLeadReconcile(ctx, uid, sfid, sourceRev, versions); markErr != nil {
-					logger.With(errKey, markErr, "sfid", sfid).ErrorContext(ctx, "failed to retain initial Formation Lead processing history; redelivering")
-					return true
-				}
-			}
+	if existingUID == "" {
+		if err := publishV2CreateMapping(ctx, "project", sfid, createResult); err != nil {
+			logger.With(errKey, err, "sfid", sfid, "project_uid", uid).ErrorContext(ctx, "could not publish recorded project mappings")
+			return !errors.Is(err, errV2CreateMappingConflict)
 		}
 	}
 
@@ -603,20 +603,24 @@ func handleProjectDelete(ctx context.Context, key string, sfid string, v1Princip
 
 	// Check if we have an existing mapping using SFID.
 	mappingKey := fmt.Sprintf("project.sfid.%s", sfid)
-	entry, err := mappingStore.Get(ctx, mappingKey)
+	entry, _, err := readV1ForwardMapping(ctx, "project", sfid)
 	if err != nil {
 		if errors.Is(err, ErrKeyNotFound) {
 			logger.With("sfid", sfid, "key", key).InfoContext(ctx, "project mapping not found, nothing to delete")
 			return false
 		}
 		logger.With(errKey, err, "sfid", sfid, "key", key).ErrorContext(ctx, "failed to get project mapping for deletion")
-		return true // Retry on error.
+		return !errors.Is(err, errV2CreateMappingConflict)
 	}
 
 	existingUID := string(entry.Value)
 	if existingUID == "" || isTombstonedMapping(entry.Value) {
 		logger.With("sfid", sfid, "key", key).InfoContext(ctx, "project mapping empty or tombstoned, nothing to delete")
 		return false
+	}
+
+	if verified, retry := verifyMappedTarget(ctx, "project", existingUID, sfid, ""); !verified {
+		return retry
 	}
 
 	// Delete the project using provided v1Principal or v1-sync-helper service credentials.

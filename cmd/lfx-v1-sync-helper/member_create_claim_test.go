@@ -22,13 +22,13 @@ import (
 // Tests for the pre-create member claim (lfx-self-serve-ops#2152).
 
 const (
-	claimTestCommitteeUID  = "committee-uid"
+	claimTestCommitteeUID  = "00000000-0000-4000-8000-0000000000c1"
 	claimTestCommitteeSFID = "committee-sfid"
 	claimTestProjectSFID   = "project-sfid"
 	claimTestRecordSFID    = "a0B000000000001AAA"
 	claimTestOtherRecord   = "a0B000000000002AAA"
 	claimTestContactSFID   = "lfContactSFID00001"
-	claimTestMemberUID     = "member-uid"
+	claimTestMemberUID     = "00000000-0000-4000-8000-0000000000a1"
 	claimTestEmail         = "Member@Example.com"
 )
 
@@ -47,6 +47,7 @@ func setupClaimTest(t *testing.T) *claimTest {
 	h := setupSyncTest(t, http.StatusOK, `{"ID":"`+claimTestOtherRecord+`","MemberID":"lfContactSFID00002"}`)
 	ct := &claimTest{syncTestHarness: h}
 	h.seed(t, "committee.sfid."+claimTestCommitteeSFID, claimTestCommitteeUID)
+	h.seed(t, "committee.uid."+claimTestCommitteeUID, claimTestProjectSFID+":"+claimTestCommitteeSFID)
 
 	origClient, origCache, origBuild, origResolve := committeeClient, jwtTokenCache, buildCommitteeMemberCreatePayload, resolveV1UserSFIDByEmailFn
 	t.Cleanup(func() {
@@ -447,8 +448,7 @@ func TestMemberCreateClaimKeptWhenMappingsIncomplete(t *testing.T) {
 	})
 	t.Run("reverse mapping write fails", func(t *testing.T) {
 		ct := setupClaimTest(t)
-		// Fail the first Put after the create (the forward mapping).
-		ct.store.nextPutErr = errors.New("store down")
+		mappingStore = &failingStore{fakeMappingStore: ct.store, putKey: "committee_member.uid." + claimTestMemberUID}
 		handleCommitteeMemberUpdate(t.Context(), "platform-community__c."+claimTestRecordSFID, claimTestV1Data(claimTestRecordSFID))
 		if _, fresh := ct.claim(t); !fresh {
 			t.Fatal("claim released after a failed mapping write")
@@ -477,6 +477,32 @@ func TestIsDefinitiveMemberCreateFailure(t *testing.T) {
 		if got := isDefinitiveMemberCreateFailure(tt.err); got != tt.want {
 			t.Errorf("isDefinitiveMemberCreateFailure(%v) = %v; want %v", tt.err, got, tt.want)
 		}
+	}
+}
+
+func TestMemberCreateRedeliveryAfterRejectedOrUnknownOutcome(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		createError error
+		wantPosts   int
+	}{
+		{"definitive rejection", &committeeservice.BadRequestError{}, 2},
+		{"unknown outcome", context.DeadlineExceeded, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ct := setupClaimTest(t)
+			success := ct.create
+			ct.create = func(ctx context.Context) (*committeeservice.CommitteeMemberFullWithReadonlyAttributes, error) {
+				if ct.createCalls == 1 {
+					return nil, tt.createError
+				}
+				return success(ctx)
+			}
+			ct.handle(t, claimTestRecordSFID)
+			if retry := ct.handle(t, claimTestRecordSFID); retry != (tt.wantPosts == 1) || ct.createCalls != tt.wantPosts {
+				t.Fatalf("redelivery: retry=%v POSTs=%d; want %d POSTs", retry, ct.createCalls, tt.wantPosts)
+			}
+		})
 	}
 }
 
