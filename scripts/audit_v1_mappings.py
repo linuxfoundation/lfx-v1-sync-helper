@@ -57,6 +57,8 @@ DURABLE = (
     "create_deleted.committee_member.",
     "create_scope.committee.",
     "cleanup_attempt.committee_member.",
+    "committee_review_reconcile.",
+    "committee_review_write.",
 )
 # These are known, but absence/changed state is NOT automatically exempt:
 # workspace state is needed for association deletes; old cursors and other

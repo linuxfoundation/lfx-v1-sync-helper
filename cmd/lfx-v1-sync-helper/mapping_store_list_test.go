@@ -308,5 +308,50 @@ func TestOpenOneShotMappingStore(t *testing.T) {
 		if _, _, err := openOneShotMappingStore(t.Context(), &Config{V1MappingsStoreMode: V1MappingsStoreModeKV}, nil); err == nil {
 			t.Fatal("want error for a nil KV bucket")
 		}
+		if _, _, err := openOneShotMappingStore(t.Context(), &Config{V1MappingsStoreMode: V1MappingsStoreModeDual}, nil); err == nil {
+			t.Fatal("want error for a nil KV bucket in dual mode")
+		}
 	})
+	t.Run("postgres works with the KV bucket absent", func(t *testing.T) {
+		opened, checked = 0, 0
+		store, closeStore, err := openOneShotMappingStore(t.Context(), &Config{V1MappingsStoreMode: V1MappingsStoreModePostgres}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeStore()
+		if _, ok := store.(*pgMappingStore); !ok || opened != 1 || checked != 1 {
+			t.Errorf("store %T, opened %d, checked %d; want *pgMappingStore", store, opened, checked)
+		}
+	})
+}
+
+func TestNeedsMappingsKV(t *testing.T) {
+	for _, tc := range []struct {
+		mode         V1MappingsStoreMode
+		backfillToPG bool
+		want         bool
+	}{
+		{V1MappingsStoreModeKV, false, true},
+		{V1MappingsStoreModeDual, false, true},
+		{V1MappingsStoreModePostgres, false, false},
+		{V1MappingsStoreModePostgres, true, true},
+	} {
+		if got := needsMappingsKV(tc.mode, tc.backfillToPG); got != tc.want {
+			t.Errorf("needsMappingsKV(%q, %v) = %v, want %v", tc.mode, tc.backfillToPG, got, tc.want)
+		}
+	}
+}
+
+func TestInitMappingStoreNilKVBucket(t *testing.T) {
+	for _, mode := range []V1MappingsStoreMode{V1MappingsStoreModeKV, V1MappingsStoreModeDual} {
+		if _, err := initMappingStore(t.Context(), &Config{V1MappingsStoreMode: mode}, nil); err == nil || !strings.Contains(err.Error(), "KV bucket is not open") {
+			t.Errorf("mode %q with a nil bucket: err = %v, want KV bucket not open", mode, err)
+		}
+	}
+	// Postgres mode must not require the bucket. With no database configured
+	// it fails on the missing DSN, which proves the Postgres path was reached.
+	_, err := initMappingStore(t.Context(), &Config{V1MappingsStoreMode: V1MappingsStoreModePostgres}, nil)
+	if err == nil || !strings.Contains(err.Error(), "V1_MAPPINGS_DATABASE_URL is empty") {
+		t.Errorf("postgres mode with a nil bucket: err = %v, want the missing database configuration error", err)
+	}
 }

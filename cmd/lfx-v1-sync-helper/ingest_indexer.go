@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/linuxfoundation/lfx-v1-sync-helper/internal/sfid"
@@ -282,9 +284,22 @@ func processCommitteeMemberIndexingEvent(ctx context.Context, subject string, da
 			}
 			memberSFID = target.ContactSFID
 		}
+		data := body.Data
+		if isCommitteeEventRedelivery(ctx) {
+			current, err := refreshCommitteeMemberUpdateData(ctx, event.ObjectID, body.Data)
+			if err != nil {
+				return err
+			}
+			if current == nil {
+				logger.With("member_uid", event.ObjectID, "committee_sfid", committeeSFID).
+					InfoContext(ctx, "committee member no longer exists in v2, skipping redelivered update sync")
+				return nil // permanent: the member's delete event syncs v1
+			}
+			data = current
+		}
 		logger.With("member_uid", event.ObjectID, "member_sfid", memberSFID, "committee_sfid", committeeSFID, "project_sfid", projectSFID).
 			InfoContext(ctx, "committee member updated in v2 — syncing to v1")
-		return syncCommitteeMemberUpdateToV1(ctx, event.ObjectID, projectSFID, committeeSFID, memberSFID, recordSFID, body.Data)
+		return syncCommitteeMemberUpdateToV1(ctx, event.ObjectID, projectSFID, committeeSFID, memberSFID, recordSFID, data)
 
 	case "deleted":
 		// Suppress the indexer echo of our own v1→v2 DELETE at the
@@ -823,6 +838,7 @@ func roleDateField(role map[string]any, key string) (date string, ok bool) {
 // Current V2 fields replace stale events. Durable attempts and deletion fences
 // prevent concurrent/replayed POSTs and retain known IDs for retryable cleanup.
 func syncCommitteeMemberCreateToV1(ctx context.Context, memberUID, committeeUID, projectSFID, committeeSFID string, _ map[string]any) error {
+	ctx = withOrgResolutionMemo(ctx)
 	log := logger.With("member_uid", memberUID, "committee_uid", committeeUID, "project_sfid", projectSFID, "committee_sfid", committeeSFID)
 	if result, _, err := readMemberCreateResult(ctx, memberUID); err == nil {
 		if result.ProjectSFID != projectSFID || result.CommitteeSFID != committeeSFID || result.CommitteeUID != committeeUID {
@@ -1096,6 +1112,40 @@ func syncCommitteeMemberUpdateToV1(ctx context.Context, memberUID, projectSFID, 
 	return nil
 }
 
+// refreshCommitteeMemberUpdateData returns the member's current v2 state, in
+// the indexer event body shape, for a redelivered update event
+// (withCommitteeEventRedelivery). A NAK lets newer events for the same member
+// run first (the org resolution retry waits committeeEventsMappingRetryDelay
+// twice), so PATCHing v1 from the redelivered body could overwrite a newer
+// edit's title, role and voting fields with older values; the no-op check
+// cannot catch it, because it is bypassed while the newer PATCH is fresh.
+// The current state is read like the create path's (currentMemberCreateData),
+// which yields the same PATCH fields as the event body. It returns nil, nil
+// when the member no longer exists in v2. An event without a committee_uid
+// cannot be re-read and keeps its body. A failed read is wrapped in
+// errCommitteeMemberRefreshFailed.
+func refreshCommitteeMemberUpdateData(ctx context.Context, memberUID string, eventData map[string]any) (map[string]any, error) {
+	committeeUID, _ := eventData["committee_uid"].(string)
+	if committeeUID == "" {
+		logger.With("member_uid", memberUID).
+			WarnContext(ctx, "no committee_uid in redelivered committee member update, syncing from the event body")
+		return eventData, nil
+	}
+	data, err := readMemberCreateData(ctx, committeeUID, memberUID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errCommitteeMemberRefreshFailed, err)
+	}
+	return data, nil
+}
+
+// errCommitteeMemberRefreshFailed marks a failed re-read of the current v2
+// member for a redelivered update (refreshCommitteeMemberUpdateData). The
+// committee-events consumer retries it with the delayed NAK
+// (committeeEventsMappingRetryDelay), so a short committee-service outage
+// does not use up the remaining deliveries in seconds. The stale event body
+// is never PATCHed instead.
+var errCommitteeMemberRefreshFailed = errors.New("committee member re-read failed")
+
 func mapV2MemberUpdatePayload(ctx context.Context, data map[string]any) (projectServiceCommitteeMemberUpdate, error) {
 	payload := projectServiceCommitteeMemberUpdate{}
 	if email, ok := data["email"].(string); ok {
@@ -1307,11 +1357,24 @@ func tombstoneCommitteeMemberDeleteMappings(ctx context.Context, log *slog.Logge
 	}
 }
 
-// resolveOrgIDFromEventData extracts and resolves an organization SFID from committee member event data.
-// Returns empty string (no error) if no organization data is present or fields are all empty.
-// Only 15- or 18-char Salesforce ID-shaped organization.id values are sent to v1 as
-// OrganizationID; any other organization.id value is ignored so sync can resolve from
-// name/website or proceed without org.
+// resolveOrgIDFromEventData extracts and resolves a v1 B2C account SFID from
+// committee member event data. Returns empty string (no error) if no
+// organization data is present or fields are all empty. A 15- or 18-char
+// Salesforce ID-shaped organization.id is sent to v1 as OrganizationID only
+// when it is a live salesforce.account row; any other organization.id value
+// is ignored so sync can resolve from name/website or proceed without org.
+// Within a context from withOrgResolutionMemo, the first successful result
+// for the same organization fields is reused.
+//
+// A member is never dropped because of its organization. An org resolution
+// error is returned (so the committee-events consumer retries it with a
+// delayed NAK: failed org creates, including unresolved create conflicts,
+// and database errors in the org searches) unless the context is the event's
+// final delivery (withFinalCommitteeEventDelivery).
+// On the final delivery the error is logged at WARN and "" is returned, so the
+// member syncs to v1 without an OrganizationID. The OrganizationID field is
+// omitempty on both the create and the update payload, so an update without
+// one leaves the v1 member's existing account in place.
 func resolveOrgIDFromEventData(ctx context.Context, data map[string]any) (string, error) {
 	org, ok := data["organization"].(map[string]any)
 	if !ok {
@@ -1320,6 +1383,127 @@ func resolveOrgIDFromEventData(ctx context.Context, data map[string]any) (string
 	orgID, _ := org["id"].(string)
 	orgName, _ := org["name"].(string)
 	orgWebsite, _ := org["website"].(string)
+	memo, _ := ctx.Value(orgResolutionMemoKey{}).(*orgResolutionMemo)
+	if memo == nil {
+		return resolveOrgIDOrFallback(ctx, data, orgID, orgName, orgWebsite)
+	}
+	key := orgResolutionKey{id: orgID, name: orgName, website: orgWebsite}
+	memo.mu.Lock()
+	defer memo.mu.Unlock()
+	if accountSFID, ok := memo.ids[key]; ok {
+		return accountSFID, nil
+	}
+	accountSFID, err := resolveOrgIDOrFallback(ctx, data, orgID, orgName, orgWebsite)
+	if err == nil {
+		memo.ids[key] = accountSFID
+	}
+	return accountSFID, err
+}
+
+// Org resolution runs under its own deadline (orgResolutionContext), so a
+// hung Organization Service POST (v1HTTPClient has no client timeout) or a
+// slow v1 platform database cannot use up the handler's
+// committeeEventsProcessingTimeout and leave no time for the member write
+// that follows, which the final-delivery fallback still needs.
+var (
+	// orgResolutionTimeout caps one org resolution.
+	orgResolutionTimeout = 25 * time.Second
+	// orgResolutionReserve is the part of the caller's deadline org
+	// resolution leaves for the member write after it.
+	orgResolutionReserve = 30 * time.Second
+)
+
+// orgResolutionContext returns a child of ctx whose deadline is
+// orgResolutionTimeout from now, or orgResolutionReserve before ctx's own
+// deadline when that is sooner.
+func orgResolutionContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := orgResolutionTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, max(time.Until(deadline)-orgResolutionReserve, 0))
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+// resolveOrgIDOrFallback is resolveOrgID, under orgResolutionContext, with
+// the final-delivery fallback described on resolveOrgIDFromEventData.
+func resolveOrgIDOrFallback(ctx context.Context, data map[string]any, orgID, orgName, orgWebsite string) (string, error) {
+	resolveCtx, cancel := orgResolutionContext(ctx)
+	accountSFID, err := resolveOrgID(resolveCtx, orgID, orgName, orgWebsite)
+	cancel()
+	if err == nil || !isFinalCommitteeEventDelivery(ctx) {
+		return accountSFID, err
+	}
+	policy, _ := ctx.Value(conflictOnlyOrgFallbackKey{}).(*conflictOnlyOrgFallback)
+	if policy != nil && !errors.Is(err, errV1OrgCreateConflict) {
+		return "", fmt.Errorf("%w: %w", errOrgResolutionFailed, err)
+	}
+	memberUID, _ := data["uid"].(string)
+	committeeUID, _ := data["committee_uid"].(string)
+	msg := "v1 organization could not be resolved on the final delivery; syncing committee member to v1 without an organization (set its account in v1 by hand)"
+	switch {
+	case errors.Is(err, errV1OrgCreateConflict):
+		msg = "v1 organization create conflicts with an existing org that the website and name search did not find; syncing committee member to v1 without an organization (set its account in v1 by hand)"
+	case errors.Is(err, errV1OrgSearchFailed):
+		msg = "v1 organization search failed with a database error on the final delivery; syncing committee member to v1 without an organization (set its account in v1 by hand)"
+	}
+	logger.With(errKey, err,
+		"member_uid", memberUID,
+		"committee_uid", committeeUID,
+		"organization_id", orgID,
+		"organization_name", orgName,
+		"organization_website", orgWebsite,
+	).WarnContext(ctx, msg)
+	if policy != nil {
+		policy.used.Store(true)
+	}
+	return "", nil
+}
+
+// errOrgResolutionFailed wraps an org resolution error that
+// withConflictOnlyOrgFallback kept from taking the final-delivery fallback.
+var errOrgResolutionFailed = errors.New("v1 organization resolution failed")
+
+type conflictOnlyOrgFallbackKey struct{}
+
+// conflictOnlyOrgFallback records whether resolveOrgIDOrFallback took the
+// final-delivery fallback under withConflictOnlyOrgFallback.
+type conflictOnlyOrgFallback struct{ used atomic.Bool }
+
+// Used reports whether a member was synced without its organization.
+func (p *conflictOnlyOrgFallback) Used() bool { return p.used.Load() }
+
+// withConflictOnlyOrgFallback narrows the final-delivery fallback for a
+// caller that can be re-run (--sync-committee-members): only an unresolved
+// create conflict (errV1OrgCreateConflict), which a retry would not resolve,
+// syncs the member without an organization. Any other org error (a failed
+// create, a search error, the org-resolution deadline) is returned wrapped in
+// errOrgResolutionFailed so the member fails instead. The committee-events
+// consumer never sets it, so its final delivery is unchanged.
+func withConflictOnlyOrgFallback(ctx context.Context) (context.Context, *conflictOnlyOrgFallback) {
+	policy := &conflictOnlyOrgFallback{}
+	return context.WithValue(ctx, conflictOnlyOrgFallbackKey{}, policy), policy
+}
+
+type orgResolutionMemoKey struct{}
+
+type orgResolutionKey struct{ id, name, website string }
+
+type orgResolutionMemo struct {
+	mu  sync.Mutex
+	ids map[orgResolutionKey]string
+}
+
+// withOrgResolutionMemo returns a context in which resolveOrgIDFromEventData
+// resolves each organization once. A sync operation resolves the same member
+// organization several times (create payload, fingerprints, recovery PATCH),
+// and a lookup that misses an org this operation just created through the
+// Organization Service, because the org is not yet visible in the v1
+// platform database, would create another one.
+func withOrgResolutionMemo(ctx context.Context) context.Context {
+	return context.WithValue(ctx, orgResolutionMemoKey{}, &orgResolutionMemo{ids: map[orgResolutionKey]string{}})
+}
+
+func resolveOrgID(ctx context.Context, orgID, orgName, orgWebsite string) (string, error) {
 	orgID = strings.TrimSpace(orgID)
 	if orgID != "" && !sfid.IsValid(orgID) {
 		logger.With("organization_id", orgID, "organization_name", orgName, "organization_website", orgWebsite).
@@ -1327,7 +1511,15 @@ func resolveOrgIDFromEventData(ctx context.Context, data map[string]any) (string
 		orgID = ""
 	}
 	if orgID != "" {
-		return orgID, nil
+		accountSFID, err := lookupLiveV1B2CAccountSFIDFn(ctx, orgID)
+		if err != nil {
+			return "", fmt.Errorf("%w: failed to look up v1 account %s: %w", errV1OrgSearchFailed, orgID, err)
+		}
+		if accountSFID != "" {
+			return accountSFID, nil
+		}
+		logger.With("organization_id", orgID, "organization_name", orgName, "organization_website", orgWebsite).
+			InfoContext(ctx, "organization id is not a live v1 account, resolving from name/website")
 	}
 	return resolveV1OrgID(ctx, orgName, orgWebsite)
 }

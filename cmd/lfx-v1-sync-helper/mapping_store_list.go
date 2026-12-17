@@ -77,10 +77,13 @@ var (
 // one and treating every record as unmapped. The returned close function
 // drains the dual mirror queue and releases the pool; call it before exiting.
 func openOneShotMappingStore(ctx context.Context, cfg *Config, kv jetstream.KeyValue) (MappingStore, func(), error) {
-	if kv == nil {
+	if kv == nil && cfg.V1MappingsStoreMode != V1MappingsStoreModePostgres {
 		return nil, nil, errors.New("v1-mappings KV bucket is not open")
 	}
-	kvStore := newKVMappingStore(kv)
+	var kvStore *kvMappingStore
+	if kv != nil {
+		kvStore = newKVMappingStore(kv)
+	}
 	switch cfg.V1MappingsStoreMode {
 	case V1MappingsStoreModeKV:
 		return kvStore, func() {}, nil

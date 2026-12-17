@@ -1329,7 +1329,7 @@ func mapV1DataToCommitteeMemberCreatePayload(ctx context.Context, committeeUID s
 
 	// Map organization information.
 	if accountSFID, ok := v1Data["account__c"].(string); ok && accountSFID != "" {
-		// Look up organization information from v1 Organization Service.
+		// Look up organization information from the v1 platform database.
 		org, err := lookupV1Org(ctx, accountSFID)
 		if err != nil {
 			if retryErr := memberOrgLookupRetry(ctx, committeeUID, err); retryErr != nil {
@@ -1523,7 +1523,7 @@ func mapV1DataToCommitteeMemberUpdatePayload(ctx context.Context, committeeUID s
 
 	// Map organization information.
 	if accountSFID, ok := v1Data["account__c"].(string); ok && accountSFID != "" {
-		// Look up organization information from v1 Organization Service.
+		// Look up organization information from the v1 platform database.
 		org, err := lookupV1Org(ctx, accountSFID)
 		if err != nil {
 			if retryErr := memberOrgLookupRetry(ctx, committeeUID, err); retryErr != nil {

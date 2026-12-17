@@ -178,6 +178,13 @@ func currentMemberCreateData(ctx context.Context, committeeUID, uid string) (map
 	if member == nil || member.UID == nil || *member.UID != uid || member.CommitteeUID == nil || *member.CommitteeUID != committeeUID {
 		return nil, fmt.Errorf("%w: current member identity differs", errCommitteeCreateManual)
 	}
+	return memberCreateDataFromMember(committeeUID, uid, member), nil
+}
+
+// memberCreateDataFromMember builds the snake_case indexer-shaped event data
+// from a v2 member already read and checked by the caller. It reads and
+// writes nothing.
+func memberCreateDataFromMember(committeeUID, uid string, member *committeeservice.CommitteeMemberFullWithReadonlyAttributes) map[string]any {
 	// Goa service types have no JSON tags; marshal/unmarshal would produce
 	// CamelCase fields, not the snake_case indexer shape used by the mapper.
 	text := func(value *string) string {
@@ -186,7 +193,11 @@ func currentMemberCreateData(ctx context.Context, committeeUID, uid string) (map
 		}
 		return *value
 	}
+	// uid and committee_uid match the indexer event body, so logs written
+	// from this data (such as the final-delivery org fallback WARN) name the
+	// member on the create path too.
 	data := map[string]any{
+		"uid": uid, "committee_uid": committeeUID,
 		"email": text(member.Email), "first_name": text(member.FirstName),
 		"last_name": text(member.LastName), "job_title": text(member.JobTitle),
 		"status": member.Status, "appointed_by": member.AppointedBy, "voting": nil,
@@ -201,5 +212,5 @@ func currentMemberCreateData(ctx context.Context, committeeUID, uid string) (map
 	if member.Organization != nil {
 		data["organization"] = map[string]any{"id": text(member.Organization.ID), "name": text(member.Organization.Name), "website": text(member.Organization.Website)}
 	}
-	return data, nil
+	return data
 }
