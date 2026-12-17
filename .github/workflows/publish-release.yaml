@@ -251,6 +251,9 @@ jobs:
       - release-helm-chart
       - create-ghcr-helm-provenance
       - create-meltano-provenance
+    # The bump PR promotes to prod, so pre-release tags (v1.2.3-rc1) publish
+    # artifacts but do not open one.
+    if: ${{ !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
