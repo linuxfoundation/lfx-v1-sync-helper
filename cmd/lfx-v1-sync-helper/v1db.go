@@ -194,6 +194,33 @@ func dbLookupMergedUserRowBySFID(ctx context.Context, sfid string) (*mergedUserR
 	return row, nil
 }
 
+// lookupV1UserAccountIDFn is injectable for tests.
+var lookupV1UserAccountIDFn = dbLookupV1UserAccountID
+
+// dbLookupV1UserAccountID returns the account SFID (merged_user.accountid) of
+// the live v1 user sfid, as stored (not normalized). Returns ("", nil) when the
+// user has no account or there is no live row.
+func dbLookupV1UserAccountID(ctx context.Context, sfid string) (string, error) {
+	if sfid == "" {
+		return "", nil
+	}
+	var accountID string
+	qCtx, cancel := withQueryTimeout(ctx)
+	defer cancel()
+	err := v1DB.NewRaw(`
+SELECT COALESCE(mu.accountid, '')
+FROM salesforce.merged_user AS mu
+WHERE mu.sfid = ? AND mu.isdeleted IS NOT TRUE
+LIMIT 1`, sfid).Scan(qCtx, &accountID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return "", fmt.Errorf("failed to query merged_user accountid by sfid: %w", err)
+	}
+	return accountID, nil
+}
+
 // dbResolveUserSFIDByEmail resolves a v1 user SFID by any of the user's
 // active alternate email addresses. Returns ("", nil) on miss.
 func dbResolveUserSFIDByEmail(ctx context.Context, email string) (string, error) {

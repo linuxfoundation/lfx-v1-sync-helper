@@ -119,17 +119,20 @@ func handleUserProfileUpdated(msg *nats.Msg) {
 		log.DebugContext(ctx, "no mappable top-level/address fields in event")
 	}
 
-	// Skills is reconciled separately: it isn't part of mapMetadataToV1Payload's
-	// payload above (user-service has no replace-list PATCH field for it), and
-	// the event may carry only a skills change with no other payload fields, so
-	// this must not be skipped by the empty-payload branch above.
+	// Company and skills are synced separately: neither is part of
+	// mapMetadataToV1Payload's payload above (the company is written with its
+	// own AccountID PATCH, see syncV1Company, and user-service has no
+	// replace-list PATCH field for skills), and the event may carry only a
+	// company or skills change with no other payload fields, so these must not
+	// be skipped by the empty-payload branch above. Both run in the guarded
+	// closure below on the same live Auth0 snapshot, company first.
 	//
 	// This handler is dispatched via a core NATS QueueSubscribe, which has no
 	// per-key ordering guarantee: two events for the same user can be
 	// processed concurrently and complete out of order. Skills reconciliation
-	// is a destructive read-diff-write, so processing a stale, out-of-order
-	// event here can undo a later one. Guard on the event's own timestamp,
-	// keyed by sfid, before reconciling.
+	// is a destructive read-diff-write, and the company sync overwrites the v1
+	// account, so processing a stale, out-of-order event here can undo a later
+	// one. Guard on the event's own timestamp, keyed by sfid, before either.
 	// This handler has no redelivery/retry mechanism (core NATS
 	// QueueSubscribe, not JetStream), so the guarded function always reports
 	// "no retry needed": the watermark must advance after every attempt,
@@ -150,9 +153,9 @@ func handleUserProfileUpdated(msg *nats.Msg) {
 	// last, with a later timestamp). profileSkillsStaleGuard's watermark check
 	// alone can't fully protect against that. So rather than trust the
 	// event's embedded metadata, re-read the user's current Auth0 metadata via
-	// the Management API immediately before reconciling: every concurrent
-	// delivery for this user then converges on close to the same live
-	// snapshot instead of racing on however-stale a payload each event
+	// the Management API immediately before syncing company and skills: every
+	// concurrent delivery for this user then converges on close to the same
+	// live snapshot instead of racing on however-stale a payload each event
 	// happened to carry.
 	//
 	// That re-read must happen *inside* the guarded closure, after the
@@ -165,7 +168,11 @@ func handleUserProfileUpdated(msg *nats.Msg) {
 	// state A once it finally runs. Resolving inside the closure means A
 	// re-reads only after B has released the lock, converging on B's result.
 	_, ran := profileSkillsStaleGuard.run(sfid, event.Timestamp, func() bool {
-		skillsMetadata := resolveSkillsMetadataFn(ctx, log, sfid, event)
+		liveMetadata := resolveSkillsMetadataFn(ctx, log, sfid, event)
+
+		// syncV1CompanyFn bounds its own org resolution
+		// (orgResolutionContext) and AccountID PATCH (v1CompanyPatchTimeout).
+		syncV1CompanyFn(ctx, log, sfid, liveMetadata)
 
 		// reconcileV1SkillsFn can issue up to one GET plus one POST plus one
 		// DELETE per removed skill, all sequential, over v1HTTPClient (which
@@ -177,19 +184,20 @@ func handleUserProfileUpdated(msg *nats.Msg) {
 		// indefinitely. Bound the entire reconciliation, not just one request.
 		reconcileCtx, cancel := context.WithTimeout(ctx, v1SkillsCallTimeout)
 		defer cancel()
-		if err := reconcileV1SkillsFn(reconcileCtx, sfid, skillsMetadata); err != nil {
+		if err := reconcileV1SkillsFn(reconcileCtx, sfid, liveMetadata); err != nil {
 			log.With(errKey, err, "sfid", sfid).ErrorContext(ctx, "failed to reconcile v1 skills")
 		}
 		return false
 	})
 	if !ran {
-		log.With("sfid", sfid).WarnContext(ctx, "skipping out-of-order skills reconciliation (a newer profile event for this user was already processed)")
+		log.With("sfid", sfid).WarnContext(ctx, "skipping out-of-order company and skills sync (a newer profile event for this user was already processed)")
 	}
 }
 
 // profileSkillsStaleGuard skips an out-of-order lfx.user_profile.updated
-// delivery for the skills-reconcile step. See the ordering note above
-// handleUserProfileUpdated's guard check.
+// delivery for the company-sync and skills-reconcile steps. See the ordering
+// note above handleUserProfileUpdated's guard check. The name predates the
+// company step and is kept to avoid churn.
 var profileSkillsStaleGuard staleEventGuard
 
 // v1SkillsCallTimeout bounds the whole reconcileV1Skills call (one GET plus
@@ -201,14 +209,14 @@ const v1SkillsCallTimeout = 20 * time.Second
 // resolveSkillsMetadataFn is injectable for tests.
 var resolveSkillsMetadataFn = resolveSkillsMetadata
 
-// resolveSkillsMetadata returns the Auth0 user_metadata to reconcile skills
-// against for a given lfx.user_profile.updated event. event.Metadata is a
-// point-in-time snapshot that auth-service's own event timestamp cannot
-// reliably order against a concurrent update for the same user (see the
-// ordering note above handleUserProfileUpdated's guard check), so this
-// re-reads the user's current Auth0 metadata via the Management API and
-// prefers that live snapshot. If the re-read fails, it falls back to the
-// event's embedded metadata rather than skipping reconciliation outright.
+// resolveSkillsMetadata returns the Auth0 user_metadata to sync company and
+// reconcile skills against for a given lfx.user_profile.updated event.
+// event.Metadata is a point-in-time snapshot that auth-service's own event
+// timestamp cannot reliably order against a concurrent update for the same
+// user (see the ordering note above handleUserProfileUpdated's guard check),
+// so this re-reads the user's current Auth0 metadata via the Management API
+// and prefers that live snapshot. If the re-read fails, it falls back to the
+// event's embedded metadata rather than skipping the sync outright.
 // Bound with auth0CallTimeout, matching the other live Auth0 Management API
 // paths (see handlers_users.go): this handler is dispatched via a core NATS
 // QueueSubscribe callback with no deadline of its own, so an unbounded read
@@ -218,7 +226,7 @@ func resolveSkillsMetadata(ctx context.Context, log *slog.Logger, sfid string, e
 	defer cancel()
 	primaryUser, err := fetchAuth0User(readCtx, event.UserID)
 	if err != nil {
-		log.With(errKey, err, "sfid", sfid).WarnContext(ctx, "failed to re-read canonical Auth0 metadata for skills reconciliation, falling back to event snapshot")
+		log.With(errKey, err, "sfid", sfid).WarnContext(ctx, "failed to re-read canonical Auth0 metadata for company and skills sync, falling back to event snapshot")
 		return event.Metadata
 	}
 	return primaryUser.GetUserMetadata()

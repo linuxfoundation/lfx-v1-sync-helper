@@ -468,6 +468,25 @@ Boot ordering (`main.go`): NATS + `v1-objects` KV handle (the `v1-mappings` buck
 - **Manual repair** for `errLinkedEmailUnverified`: unlink the identity, set `email_verified=true` on the detached `email|` user, then relink (or re-run the user's sync). There is no automatic repair: a failure between the steps would leave the address unlinked.
 - **No stub deletion:** the helper's M2M grant has no `delete:users` (auth0-terraform), so it never deletes or recreates stubs the way auth-service does.
 
+#### v2 → v1 profile company — lfx-self-serve#7282
+
+- **Why:** LFX One's Personal information saves the company to Auth0 `user_metadata.organization` (the BFF adds a server-derived `organization_domain`), but the v2→v1 profile sync had no mapping for it, so v1 `merged_user.accountid`, which the public profile reads its company name and logo from, never changed.
+- **Where:** `syncV1Company` (`handlers_profile_v2tov1_company.go`) runs in `handleUserProfileUpdated` inside the per-sfid `profileSkillsStaleGuard` closure, on the live Auth0 snapshot (`resolveSkillsMetadataFn`) and before the skills reconcile, so an out-of-order event cannot set an older company and no extra Auth0 read is made.
+- **Rules:**
+  - No `organization` key → nothing; a non-string → WARN, nothing.
+  - The current account is read with `lookupV1UserAccountIDFn` (`dbLookupV1UserAccountID`: `merged_user.accountid` of the live row) and normalized with `normalizeAccountSFID`. A database error → ERROR, nothing.
+  - An empty (trimmed) `organization` is a clear: the account becomes the "Individual - No Account" placeholder `v1NoAccountSFID` (`0014100001NrJWnAAN`, user-service's own no-account default; the public page hides any account whose name contains "Individual"), unless it is already empty or a placeholder. LFX One does not send a clear yet (it omits an empty `organization`); a self-serve follow-up must send `""`.
+  - Otherwise, when the current account (not empty, not a placeholder) already is the company, nothing: `lookupV1Org` returns a name equal to `organization` (trimmed, case-insensitive), or an `account_domain__c` whose `normalizeDomain` equals that of `organization_domain`. `errV1OrgUnresolved` falls through to resolution; any other lookup error → ERROR, nothing.
+  - Resolution is `resolveV1OrgID` under `orgResolutionContext` (25 s), the committee-member org resolution: B2C domain search, an Organization Service create when none matches, then the 409 conflict re-search. A result equal to the current account, a placeholder, or not 18 characters → nothing.
+  - An unresolved company (no `organization_domain`, no match, a rejected create, a search error) leaves the v1 account unchanged and is logged (create conflict and empty result WARN, search or create failure ERROR); it never falls back to the placeholder. An `organization` without `organization_domain` (such as one the v1→Auth0 sync wrote) never resolves, because `resolveV1OrgID` neither searches nor creates without a website.
+- **Write:** a separate `PATCH {"AccountID": "<sfid>"}` (`patchV1User`, bounded by `v1CompanyPatchTimeout`, 20 s) after the top-level profile PATCH. user-service rejects a whole PATCH whose `AccountID` is not an existing 18-char account, which must not block job title, bio and the other fields; a rejection is an ERROR log. Logs carry `sfid`, `current_account_sfid`, `account_sfid`, `organization` and `organization_domain`.
+- **Echo:** user-service records the caller, `<AUTH0_CLIENT_ID>@clients`, in `merged_user.lastmodifiedbyid`, so the WAL echo of the row is dropped by `shouldSkipSync` and the v1→Auth0 sync never replaces the user's company name with the v1 account name.
+- **Limits:**
+  - No retry (core NATS, no redelivery), as for every field of this handler; the user's next profile save tries again.
+  - Every save carries the full metadata. A save whose company name and domain both differ from the current v1 account repeats the domain search (~300 ms); the post-resolution equality check keeps it from writing.
+  - A transient CDP error in the BFF leaves the previous `organization_domain` next to a new name, so the old account is kept until the next save.
+  - A save can create a v1 org through the Organization Service for a company v1 lacks, when the domain search misses and both name and domain are set.
+  - The public profile shows the change only after its artifact is rebuilt: on an Open Profile settings save until linuxfoundation/user-service#1481 ships. Company changes made before this shipped are not backfilled, and the v1→Auth0 company direction is unchanged.
 
 ### Python ETL (Meltano)
 
