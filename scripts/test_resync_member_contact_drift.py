@@ -236,6 +236,27 @@ class ResyncTests(unittest.TestCase):
         self.assertEqual(work[other]["export_account_sfid"], ACCOUNT)
         self.assertEqual(work[other]["export_title_sha256"], CHAIR)
 
+    def test_load_work_matches_15_char_sibling_and_records(self):
+        short = "a0B410000001234"
+        full = normalize_sfid(short)
+        with tempfile.TemporaryDirectory() as tmp:
+            drift = Path(tmp, "drift.csv")
+            siblings = Path(tmp, "siblings.csv")
+            drift.write_text(
+                "status,member_uid,project_sfid,committee_sfid,"
+                "record_sfid,v1_contact_sfid\n"
+                f"contact_drift_merge,m,a0950000001TestAAA,c,{full},{CONTACT}\n",
+                encoding="utf-8",
+            )
+            siblings.write_text(
+                "record_sfid,conflicting_siblings,account_sfid,title_sha256\n"
+                f"{short},0,,\n",
+                encoding="utf-8",
+            )
+            work = load_work(drift, siblings, parse_records(short))
+        self.assertEqual(len(work), 1)
+        self.assertEqual(work[0]["conflicting_siblings"], 0)
+
     def test_load_work_requires_source_columns(self):
         with tempfile.TemporaryDirectory() as tmp:
             drift = Path(tmp, "drift.csv")

@@ -142,20 +142,24 @@ the project with the same email (`UpdateCommitteeMemberMetadata`). First list
 the rows where that would overwrite a sibling with a different value. The
 export also records the row's own org and a hash of its title, which the script
 compares with the live row before each PATCH. Put the `contact_drift_merge`
-record SFIDs into the array literal:
+record SFIDs into the array literal. The detector writes them in 18-char form;
+the query also matches a row whose `sfid` is stored in 15-char form, and the
+script compares both forms:
 
 ```sql
 COPY (SELECT c.sfid AS record_sfid, count(o.sfid) AS conflicting_siblings,
               coalesce(c.account__c, '') AS account_sfid,
               CASE WHEN btrim(coalesce(c.title, '')) = '' THEN ''
                    ELSE encode(sha256(convert_to(btrim(c.title), 'UTF8')), 'hex') END AS title_sha256
-       FROM platform.community__c c
+       FROM (SELECT '{<record>,<record>}'::text[] AS ids) r
+       CROSS JOIN platform.community__c c
        LEFT JOIN platform.community__c o
          ON o.project_name__c = c.project_name__c AND o.contactemail__c = c.contactemail__c
         AND o.sfid <> c.sfid AND NOT coalesce(o.isdeleted, false)
         AND ((coalesce(c.account__c, '') <> '' AND o.account__c IS DISTINCT FROM c.account__c)
           OR (coalesce(c.title, '') <> '' AND o.title IS DISTINCT FROM c.title))
-       WHERE c.sfid = ANY('{<record>,<record>}'::text[])
+       WHERE c.sfid = ANY(r.ids || ARRAY(SELECT left(i, 15) FROM unnest(r.ids) i
+                                          WHERE length(i) = 18))
        GROUP BY c.sfid, c.account__c, c.title) TO STDOUT WITH (FORMAT csv, HEADER)
 \g siblings.csv
 ```

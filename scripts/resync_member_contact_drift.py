@@ -310,8 +310,10 @@ def load_work(drift_path: Path, siblings_path: Path, records=None):
             "v1_contact_sfid",
         ),
     )
+    # The detector writes record SFIDs in 18-char form; the sibling export and
+    # --records may carry the 15-char form, so every side is compared normalized.
     siblings = {
-        row["record_sfid"]: row
+        normalize_sfid(row["record_sfid"]): row
         for row in read_csv(
             siblings_path,
             ("record_sfid", "conflicting_siblings", "account_sfid", "title_sha256"),
@@ -321,12 +323,13 @@ def load_work(drift_path: Path, siblings_path: Path, records=None):
     for row in rows:
         if row["status"] != "contact_drift_merge":
             continue
-        if records is not None and row["record_sfid"] not in records:
+        record = normalize_sfid(row["record_sfid"])
+        if records is not None and record not in records:
             continue
-        if row["record_sfid"] in seen:
+        if record in seen:
             continue
-        seen.add(row["record_sfid"])
-        sibling = siblings.get(row["record_sfid"], {})
+        seen.add(record)
+        sibling = siblings.get(record, {})
         work.append(
             {
                 "member_uid": row["member_uid"],
@@ -394,7 +397,7 @@ def parse_records(value):
     """
     if value is None:
         return None
-    records = {r.strip() for r in value.split(",") if r.strip()}
+    records = {normalize_sfid(r) for r in value.split(",") if r.strip()}
     if not records:
         raise ValueError("--records was given but names no record SFID")
     return records
