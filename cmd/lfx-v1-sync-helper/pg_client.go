@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -75,8 +76,16 @@ func initPGPoolWithSchema(ctx context.Context, cfg *Config) (*pgxpool.Pool, erro
 //     eagerly and fails fast on any pgxpool.New / schema.Apply error.
 //     The store is never returned in a half-initialised state.
 //   - kv is the only mode that can run without Postgres available.
+//   - kv may be nil only in postgres mode; kv and dual return an error when
+//     the bucket is not open.
 func initMappingStore(ctx context.Context, cfg *Config, kv jetstream.KeyValue) (MappingStore, error) {
-	kvStore := newKVMappingStore(kv)
+	if kv == nil && cfg.V1MappingsStoreMode != V1MappingsStoreModePostgres {
+		return nil, errors.New("v1-mappings KV bucket is not open")
+	}
+	var kvStore *kvMappingStore
+	if kv != nil {
+		kvStore = newKVMappingStore(kv)
+	}
 	switch cfg.V1MappingsStoreMode {
 	case V1MappingsStoreModeKV:
 		return kvStore, nil
