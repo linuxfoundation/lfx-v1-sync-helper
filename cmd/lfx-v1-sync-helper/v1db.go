@@ -264,20 +264,37 @@ func dbResolveUniqueStaffSFIDByUsername(ctx context.Context, username string) (s
 // dbResolveUserSFIDByEmail refused to resolve (lfx-self-serve-ops#1937). The
 // address is compared case-insensitively, a superset of v1's match, so the
 // check errs toward reporting a row.
+//
+// A miss authorizes that POST, so the read runs on a verified primary in one
+// read-only transaction, as dbGetPrimaryAlternateEmailsForUser does: a
+// standby that has not replayed a new row would miss it while v1 links it. A
+// standby or a failed check returns an error, which redelivers the event.
 func dbEmailHeldByAnyRow(ctx context.Context, email string) (bool, error) {
 	normalized := normalizeUserIdentifier(email)
 	if normalized == "" {
 		return false, nil
 	}
+	if v1DB == nil {
+		return false, errors.New("v1 database unavailable for alternate email row check")
+	}
 	qCtx, cancel := withQueryTimeout(ctx)
 	defer cancel()
 	var contacts []string
-	err := v1DB.NewSelect().Model((*alternateEmailRow)(nil)).
-		ColumnExpr("ae.leadorcontactid").
-		Join("JOIN salesforce.merged_user AS mu ON mu.sfid = ae.leadorcontactid").
-		Where("LOWER(ae.alternate_email_address__c) = ?", normalized).
-		Limit(1).
-		Scan(qCtx, &contacts)
+	err := v1DB.RunInTx(qCtx, &sql.TxOptions{ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		var standby bool
+		if err := tx.NewRaw("SELECT pg_is_in_recovery()").Scan(ctx, &standby); err != nil {
+			return fmt.Errorf("checking primary alternate email source: %w", err)
+		}
+		if standby {
+			return errors.New("alternate email row check requires a primary v1 database source")
+		}
+		return tx.NewSelect().Model((*alternateEmailRow)(nil)).
+			ColumnExpr("ae.leadorcontactid").
+			Join("JOIN salesforce.merged_user AS mu ON mu.sfid = ae.leadorcontactid").
+			Where("LOWER(ae.alternate_email_address__c) = ?", normalized).
+			Limit(1).
+			Scan(ctx, &contacts)
+	})
 	if err != nil {
 		return false, fmt.Errorf("query alternate email rows by address: %w", err)
 	}

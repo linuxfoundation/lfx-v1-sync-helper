@@ -63,26 +63,43 @@ func (r *staffContactTestRows) Next(values []driver.Value) error {
 // TestDBEmailHeldByAnyRow checks the row check that guards a committee member
 // POST without MemberID (lfx-self-serve-ops#1937). It must match v1's own
 // email resolution, which ignores every row and contact state, so the query
-// carries no liveness or verification filter.
+// carries no liveness or verification filter. A miss authorizes that POST, so
+// the rows are read only after a primary check on the same read-only
+// transaction; a standby or a failed check is an error.
 func TestDBEmailHeldByAnyRow(t *testing.T) {
 	queryFailure := errors.New("synthetic database failure")
 	for _, tc := range []struct {
-		name     string
-		contacts []string
-		queryErr error
-		want     bool
-		wantErr  error
+		name      string
+		contacts  []string
+		standby   bool
+		checkErr  error
+		queryErr  error
+		want      bool
+		wantErr   error
+		wantCalls int
 	}{
-		{name: "no row"},
-		{name: "a row of any state", contacts: []string{"003SYNTHETIC000001"}, want: true},
-		{name: "database error", queryErr: queryFailure, wantErr: queryFailure},
+		{name: "no row", wantCalls: 2},
+		{name: "a row of any state", contacts: []string{"003SYNTHETIC000001"}, want: true, wantCalls: 2},
+		{name: "standby", standby: true, wantCalls: 1},
+		{name: "primary check error", checkErr: queryFailure, wantErr: queryFailure, wantCalls: 1},
+		{name: "database error", queryErr: queryFailure, wantErr: queryFailure, wantCalls: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
-			connector := &staffContactTestConnector{query: func(ctx context.Context, query string) (driver.Rows, error) {
+			connector := &primaryEmailTestConnector{t: t}
+			connector.staffContactTestConnector = &staffContactTestConnector{query: func(ctx context.Context, query string) (driver.Rows, error) {
 				calls++
 				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > v1DBQueryTimeout {
 					t.Error("row check has no bounded deadline")
+				}
+				if calls == 1 {
+					if !strings.Contains(query, "pg_is_in_recovery()") {
+						t.Fatalf("first query is not the primary check: %s", query)
+					}
+					if tc.checkErr != nil {
+						return nil, tc.checkErr
+					}
+					return &primaryEmailTestRows{column: "pg_is_in_recovery", values: []driver.Value{tc.standby}}, nil
 				}
 				for _, fragment := range []string{"ae.leadorcontactid", "JOIN salesforce.merged_user AS mu ON mu.sfid = ae.leadorcontactid", "LOWER(ae.alternate_email_address__c) = 'shared@example.invalid'", "LIMIT 1"} {
 					if !strings.Contains(query, fragment) {
@@ -103,10 +120,17 @@ func TestDBEmailHeldByAnyRow(t *testing.T) {
 				v1DB = original
 			})
 			got, err := dbEmailHeldByAnyRow(t.Context(), " SHARED@EXAMPLE.INVALID ")
-			if got != tc.want || !errors.Is(err, tc.wantErr) || calls != 1 {
-				t.Fatalf("dbEmailHeldByAnyRow = %v, %v; want %v, %v; query calls=%d", got, err, tc.want, tc.wantErr, calls)
+			wantFailure := tc.wantErr != nil || tc.standby
+			if got != tc.want || (err != nil) != wantFailure || (tc.wantErr != nil && !errors.Is(err, tc.wantErr)) || calls != tc.wantCalls {
+				t.Fatalf("dbEmailHeldByAnyRow = %v, %v; want %v, failure %v; query calls=%d, want %d", got, err, tc.want, wantFailure, calls, tc.wantCalls)
 			}
-			if got, err := dbEmailHeldByAnyRow(t.Context(), " \t "); got || err != nil || calls != 1 {
+			if wantFailure && !connector.rolledBack {
+				t.Fatal("failed row check not rolled back")
+			}
+			if !wantFailure && !connector.committed {
+				t.Fatal("row check transaction not committed")
+			}
+			if got, err := dbEmailHeldByAnyRow(t.Context(), " \t "); got || err != nil || calls != tc.wantCalls {
 				t.Fatal("blank address should not query the database")
 			}
 		})

@@ -202,7 +202,9 @@ the member into v1, first make the address resolve in v1: it must be verified
 or primary on the alternate email rows of exactly one live contact. Then remove
 the member in Self Serve and add it again. The re-added member has a new UID and
 its own create event, so its role and voting fields must be entered again; the
-removal only records the deletion fence for the old UID.
+removal only records the deletion fence for the old UID. The alternate email row
+check reads the v1 primary (`V1_DB_*` must address one): on a standby, or when
+the primary check fails, the event is retried rather than POSTed.
 
 V2 committee/member deletes first retain a permanent
 `create_deleted.<resource>.<v2-uid>` fence, including when no reverse mapping
