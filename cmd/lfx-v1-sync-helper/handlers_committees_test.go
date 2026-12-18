@@ -608,6 +608,72 @@ func TestMapV1DataToCommitteeMemberVotingNone(t *testing.T) {
 	}
 }
 
+// TestMapRoleNameToValidValue verifies that every role in allowedRoleNames,
+// including "Technical Lead", maps to itself, and that anything else maps to
+// "None".
+func TestMapRoleNameToValidValue(t *testing.T) {
+	origLogger := logger
+	defer func() { logger = origLogger }()
+	logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := context.Background()
+
+	tests := []struct {
+		role string
+		want string
+	}{
+		{"Chair", "Chair"},
+		{"Counsel", "Counsel"},
+		{"Developer Seat", "Developer Seat"},
+		{"TAC/TOC Representative", "TAC/TOC Representative"},
+		{"Director", "Director"},
+		{"Lead", "Lead"},
+		{"None", "None"},
+		{"Secretary", "Secretary"},
+		{"Technical Lead", "Technical Lead"},
+		{"Treasurer", "Treasurer"},
+		{"Vice Chair", "Vice Chair"},
+		{"LF Staff", "LF Staff"},
+		{"", "None"},
+		{"technical lead", "None"},
+		{"Not A Role", "None"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.role, func(t *testing.T) {
+			if got := mapRoleNameToValidValue(ctx, tt.role); got != tt.want {
+				t.Errorf("mapRoleNameToValidValue(%q) = %q; want %q", tt.role, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestMapV1DataToCommitteeMemberTechnicalLead verifies that both member
+// mappers keep a v1 role__c of "Technical Lead" instead of mapping it to None.
+func TestMapV1DataToCommitteeMemberTechnicalLead(t *testing.T) {
+	origLogger := logger
+	defer func() { logger = origLogger }()
+	logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := context.Background()
+
+	v1Data := map[string]any{
+		"contactemail__c": "first.last@example.com",
+		"role__c":         "Technical Lead",
+	}
+	create, err := mapV1DataToCommitteeMemberCreatePayload(ctx, "00000000-0000-4000-8000-0000000000c1", v1Data)
+	if err != nil {
+		t.Fatalf("create mapper: %v", err)
+	}
+	update, err := mapV1DataToCommitteeMemberUpdatePayload(ctx, "00000000-0000-4000-8000-0000000000c1", "00000000-0000-4000-8000-0000000000e1", v1Data)
+	if err != nil {
+		t.Fatalf("update mapper: %v", err)
+	}
+	if create.Role == nil || create.Role.Name != "Technical Lead" {
+		t.Errorf("create: expected Role.Name %q, got %+v", "Technical Lead", create.Role)
+	}
+	if update.Role == nil || update.Role.Name != "Technical Lead" {
+		t.Errorf("update: expected Role.Name %q, got %+v", "Technical Lead", update.Role)
+	}
+}
+
 // TestMapV1DataToCommitteeMemberVotingStartDate verifies that both member
 // mappers read the voting start date from v1's misspelled
 // "votind_start_date__c" column, falling back to "voting_start_date__c".
