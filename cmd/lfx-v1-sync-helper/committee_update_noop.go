@@ -235,11 +235,6 @@ func committeePatchDiffs(p projectServiceCommitteeUpdate, record map[string]any)
 			}
 		}
 	}
-	// SSOGroupName ↔ sso_group_name. Sent only when non-empty; compared
-	// exactly. A null column differs.
-	if p.SSOGroupName != nil && !textEqual("sso_group_name", *p.SSOGroupName) {
-		diff("SSOGroupName")
-	}
 	// EnableVoting ↔ enable_voting__c (null = false). nil when the member
 	// backfill holds the setting (v1EnableVotingForCommittee) or the event is
 	// partial; then it is neither sent nor compared.

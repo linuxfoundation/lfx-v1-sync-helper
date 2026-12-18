@@ -197,7 +197,7 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 			return false // A superseded upsert must not resurrect a deleted record or mapping.
 		}
 		v1Data = latest
-		// A settings-only or SSO-name PATCH can change the replica editor to
+		// A settings-only PATCH can change the replica editor to
 		// our client without completing the human edit in this WAL message.
 		// Refresh the fields, but do not attribute that pending edit to us.
 		if !shouldSkipSync(ctx, latest) {
@@ -219,7 +219,6 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 
 	var uid string
 	var err error
-	var v2SSOGroupName string
 
 	if existingUID != "" {
 		// Update existing committee. updateCommittee fetches the current V2 base,
@@ -246,13 +245,9 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 		writePendingMarker(ctx, markerV1ToV2, markerOpUpdate, markerResourceCommittee, existingUID)
 
 		var mutated bool
-		var updateResult *committeeservice.CommitteeBaseWithReadonlyAttributes
-		mutated, updateResult, err = updateCommittee(ctx, existingUID, v1Data, v1Principal)
+		mutated, err = updateCommittee(ctx, existingUID, v1Data, v1Principal)
 		if !mutated {
 			deletePendingMarker(ctx, markerV1ToV2, markerOpUpdate, markerResourceCommittee, existingUID)
-		}
-		if updateResult != nil && updateResult.SsoGroupName != nil {
-			v2SSOGroupName = *updateResult.SsoGroupName
 		}
 		uid = existingUID
 	} else {
@@ -294,9 +289,6 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 		if response != nil && response.UID != nil {
 			uid = *response.UID
 		}
-		if response != nil && response.SsoGroupName != nil {
-			v2SSOGroupName = *response.SsoGroupName
-		}
 	}
 
 	if err != nil {
@@ -319,9 +311,8 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 		}
 	}
 
-	// Store the SFID mapping and reverse mapping before the writeback PATCH.
-	// This must happen first: the PATCH can trigger a v1 WAL event, and without
-	// the reverse mapping the indexer would see no committee.uid.* entry and
+	// Store the SFID mapping and reverse mapping. Without the reverse mapping
+	// the indexer would see no committee.uid.* entry for the new committee and
 	// attempt a duplicate v2 create.
 	mappingStored := existingUID != ""
 	if uid != "" {
@@ -339,20 +330,12 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 		}
 	}
 
-	// Write the v2-generated SSOGroupName back to the v1 project-service so PCC can display it.
-	if v2SSOGroupName != "" && projectSFID != "" {
-		if writeErr := updateV1Committee(ctx, projectSFID, sfid, projectServiceCommitteeUpdate{
-			SSOGroupName: &v2SSOGroupName,
-		}); writeErr != nil {
-			logger.With(errKey, writeErr, "sfid", sfid, "sso_group_name", v2SSOGroupName).WarnContext(ctx, "failed to write SSOGroupName back to v1")
-		} else {
-			logger.With("sfid", sfid, "sso_group_name", v2SSOGroupName).InfoContext(ctx, "wrote SSOGroupName back to v1")
-		}
-	}
-
-	// Complete successful base bookkeeping and SSO-name writeback first. A
-	// settings failure is independently retryable; on redelivery the base may
-	// already be unchanged and return no generated name to write back.
+	// v2's generated sso_group_name is not written back to v1: project-management
+	// ignores SSOGroupName on PATCH and generates its own name when SSO is
+	// enabled, so v1 owns that column.
+	//
+	// Complete successful base bookkeeping first. A settings failure is
+	// independently retryable.
 	if existingUID != "" {
 		if settingsErr := updateCommitteeSettingsFromV1(ctx, existingUID, v1Data, v1Principal); settingsErr != nil {
 			logger.With(errKey, settingsErr, "committee_uid", existingUID).ErrorContext(ctx, "failed to sync committee settings; redelivering")

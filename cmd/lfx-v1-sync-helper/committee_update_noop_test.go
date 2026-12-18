@@ -330,8 +330,6 @@ func TestCommitteePatchDiffs(t *testing.T) {
 		{name: "SSOGroupEnabled true vs NULL", payload: projectServiceCommitteeUpdate{SSOGroupEnabled: b(true)}, record: map[string]any{"sso_group_enabled": nil, "sso_group_name": "g"}, want: []string{"SSOGroupEnabled"}},
 		{name: "SSOGroupEnabled true, v1 would generate a name", payload: projectServiceCommitteeUpdate{SSOGroupEnabled: b(true)}, record: map[string]any{"sso_group_enabled": true, "sso_group_name": nil}, want: []string{"SSOGroupEnabled"}},
 		{name: "SSOGroupEnabled true with name", payload: projectServiceCommitteeUpdate{SSOGroupEnabled: b(true)}, record: map[string]any{"sso_group_enabled": true, "sso_group_name": "g"}},
-		{name: "SSOGroupName vs NULL", payload: projectServiceCommitteeUpdate{SSOGroupName: s("g")}, record: map[string]any{"sso_group_name": nil}, want: []string{"SSOGroupName"}},
-		{name: "SSOGroupName equal", payload: projectServiceCommitteeUpdate{SSOGroupName: s("g")}, record: map[string]any{"sso_group_name": "g"}},
 
 		{name: "EnableVoting false vs NULL", payload: projectServiceCommitteeUpdate{EnableVoting: b(false)}, record: map[string]any{"enable_voting__c": nil}},
 		{name: "EnableVoting true vs false", payload: projectServiceCommitteeUpdate{EnableVoting: b(true)}, record: map[string]any{"enable_voting__c": false}, want: []string{"EnableVoting"}},
@@ -571,6 +569,34 @@ func TestInvalidateV1WriteConfirmation(t *testing.T) {
 		h.store.nextGetErr = errors.New("store unavailable")
 		if err := invalidateV1CommitteeWriteConfirmation(t.Context(), noopCommitteeUID); err == nil {
 			t.Error("want an error so the v1 event is redelivered")
+		}
+	})
+}
+
+// TestSyncCommitteeUpdateToV1IgnoresSSOGroupName verifies that v2's generated
+// sso_group_name is never sent to v1, so a v1 name that differs from it (v1
+// generates and owns the column, and may hold a manual override) neither
+// makes the update a PATCH nor appears in a PATCH body.
+func TestSyncCommitteeUpdateToV1IgnoresSSOGroupName(t *testing.T) {
+	t.Run("different v1 name is a no-op", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		record := noopCommitteeRecord()
+		record["sso_group_name"] = "v1-owned-name"
+		seedNoopCommitteeRecord(t, h, record)
+		runNoopCommitteeUpdate(t, noopCommitteeEventData())
+		assertNoopRequests(t, h, false)
+	})
+	t.Run("real change carries no SSOGroupName", func(t *testing.T) {
+		h := setupSyncTest(t, http.StatusOK, `{}`)
+		record := noopCommitteeRecord()
+		record["sso_group_name"] = "v1-owned-name"
+		seedNoopCommitteeRecord(t, h, record)
+		data := noopCommitteeEventData()
+		data["name"] = "Committee 2"
+		runNoopCommitteeUpdate(t, data)
+		assertNoopRequests(t, h, true)
+		if got, ok := h.recordedRequests()[0].Body["SSOGroupName"]; ok {
+			t.Errorf("SSOGroupName = %v sent to v1", got)
 		}
 	})
 }
