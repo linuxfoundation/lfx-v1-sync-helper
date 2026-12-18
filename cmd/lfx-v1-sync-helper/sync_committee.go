@@ -69,7 +69,6 @@ func syncSingleCommittee(ctx context.Context, committeeUID string, dryRun bool) 
 		"join_mode":         base.JoinMode,
 		"mailing_list":      stringPtrToString(base.MailingList),
 		"chat_channel":      stringPtrToString(base.ChatChannel),
-		"sso_group_name":    stringPtrToString(base.SsoGroupName),
 		"sso_group_enabled": base.SsoGroupEnabled,
 		"public":            base.Public,
 		"display_name":      stringPtrToString(base.DisplayName),

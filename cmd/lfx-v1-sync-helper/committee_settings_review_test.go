@@ -348,6 +348,7 @@ func TestCommitteeSettingsFailureRetriesAfterBaseUpdate(t *testing.T) {
 	latest["lastmodifiedbyid"] = "test-v1-editor"
 	fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) { return latest, true, nil }
 	puts := 0
+	mutated := false
 	setupSettingsClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut && r.Header.Get("Authorization") != "Bearer human-token" {
 			t.Errorf("settings write attributed to wrong editor: %q", r.Header.Get("Authorization"))
@@ -355,6 +356,9 @@ func TestCommitteeSettingsFailureRetriesAfterBaseUpdate(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		if len(h.recordedRequests()) != 0 {
 			t.Error("v1→v2 committee sync must not PATCH v1 (no SSO-name writeback)")
+		}
+		if r.Method == http.MethodPut && !mutated {
+			t.Error("settings PUT arrived before the v2 base update")
 		}
 		if r.Method == http.MethodGet {
 			w.Header().Set("ETag", "42")
@@ -372,7 +376,6 @@ func TestCommitteeSettingsFailureRetriesAfterBaseUpdate(t *testing.T) {
 	jwtTokenCache.Set("jwt-"+committeeServiceAudience+"-test-v1-editor", "human-token", time.Minute)
 	jwtTokenCache.Set("jwt-"+committeeServiceAudience+"-test-client@clients", "service-token", time.Minute)
 	base := fetchCommitteeBase
-	mutated := false
 	fetchCommitteeBase = func(ctx context.Context, uid string) (*committeeservice.CommitteeBaseWithReadonlyAttributes, string, error) {
 		b, etag, err := base(ctx, uid)
 		if !mutated {
@@ -390,7 +393,7 @@ func TestCommitteeSettingsFailureRetriesAfterBaseUpdate(t *testing.T) {
 		t.Fatal("settings failure must retry")
 	}
 	h.assertMapping(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
-	// A service-authored refreshed row (e.g. after a settings-only PATCH).
+	// Simulate the refreshed row as service-authored.
 	// Retrying the original human-authored WAL event must still finish settings.
 	cfg.Auth0ClientID = "test-client"
 	latest["lastmodifiedbyid"] = "test-client@clients"

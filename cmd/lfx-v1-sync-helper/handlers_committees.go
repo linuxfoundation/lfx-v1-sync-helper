@@ -245,7 +245,7 @@ func handleCommitteeUpdate(ctx context.Context, key string, v1Data map[string]an
 		writePendingMarker(ctx, markerV1ToV2, markerOpUpdate, markerResourceCommittee, existingUID)
 
 		var mutated bool
-		mutated, _, err = updateCommittee(ctx, existingUID, v1Data, v1Principal)
+		mutated, err = updateCommittee(ctx, existingUID, v1Data, v1Principal)
 		if !mutated {
 			deletePendingMarker(ctx, markerV1ToV2, markerOpUpdate, markerResourceCommittee, existingUID)
 		}

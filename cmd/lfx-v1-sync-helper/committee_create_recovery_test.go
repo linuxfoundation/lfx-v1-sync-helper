@@ -617,3 +617,16 @@ func TestCommitteeCreateRecoveryDeleteRacesWithMappingCompletion(t *testing.T) {
 	}
 	h.assertMapping(t, "committee.sfid.a0a000000000002AAA", tombstoneMarker)
 }
+
+// TestCommitteeCreateFingerprintIgnoresLegacySSOGroupName verifies that a
+// recorded payload or v1 snapshot that still carries SSOGroupName (written
+// before the field was removed) fingerprints like one without it.
+func TestCommitteeCreateFingerprintIgnoresLegacySSOGroupName(t *testing.T) {
+	var legacy projectServiceCommitteeCreate
+	if err := json.Unmarshal([]byte(`{"Name":"Synthetic Committee","Category":"Other","SSOGroupName":"server-generated-name"}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if committeeCreateFingerprint(legacy) != committeeCreateFingerprint(recoveryTestPayload()) {
+		t.Fatal("a legacy SSOGroupName must not change the fingerprint")
+	}
+}

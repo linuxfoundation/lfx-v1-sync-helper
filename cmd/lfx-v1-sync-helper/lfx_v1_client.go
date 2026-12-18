@@ -862,7 +862,6 @@ type projectServiceCommitteeResponse struct {
 	SSOGroupEnabled bool   `json:"SSOGroupEnabled"`
 	PublicEnabled   bool   `json:"PublicEnabled"`
 	PublicName      string `json:"PublicName"`
-	SSOGroupName    string `json:"SSOGroupName"`
 }
 
 // v1CommitteeCreateStatusError supports classification without parsing response

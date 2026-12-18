@@ -146,8 +146,9 @@ read-only recovery instead of POSTing again. Automatic adoption requires exactly
 one same-project/name candidate, created by this helper during the recorded
 65-second create window, unchanged since creation, not deleted, with **no member
 history**, and with a matching normalized original payload (including parent,
-visibility, voting and business-email fields). Known server-derived SSO/public
-name semantics and false boolean defaults are normalized, not fuzzy-scored.
+visibility, voting and business-email fields). Known server-derived public-name
+semantics and false boolean defaults are normalized, not fuzzy-scored; the
+server-generated SSO name is not part of the payload.
 Missing/unavailable snapshots remain retryable; replica snapshots cannot authorize
 creation or recovery. A genuinely pre-existing group, competing name owner,
 changed request, unknown attempt format or unverifiable candidate requires manual
