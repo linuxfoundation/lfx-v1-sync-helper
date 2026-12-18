@@ -84,7 +84,9 @@ func setupCompanySyncTest(t *testing.T, status func(body map[string]any) int) (*
 	origCfg, origClient, origLogger := cfg, v1HTTPClient, logger
 	origAccountID, origB2C, origResolve := lookupV1UserAccountIDFn, lookupB2CAccountBySFIDFn, resolveV1OrgIDFn
 	origSFID, origSkillsMeta, origReconcile, origCompany := resolveV1UserSFIDByUsernameFn, resolveSkillsMetadataFn, reconcileV1SkillsFn, syncV1CompanyFn
+	origStore := mappingStore
 	t.Cleanup(func() {
+		mappingStore = origStore
 		cfg, v1HTTPClient, logger = origCfg, origClient, origLogger
 		lookupV1UserAccountIDFn, lookupB2CAccountBySFIDFn, resolveV1OrgIDFn = origAccountID, origB2C, origResolve
 		resolveV1UserSFIDByUsernameFn, resolveSkillsMetadataFn, reconcileV1SkillsFn, syncV1CompanyFn = origSFID, origSkillsMeta, origReconcile, origCompany
@@ -95,6 +97,7 @@ func setupCompanySyncTest(t *testing.T, status func(body map[string]any) int) (*
 	v1HTTPClient = srv.Client()
 	v1HTTPClient.Timeout = 5 * time.Second
 	logger = slog.New(slog.NewTextHandler(&logs, nil))
+	mappingStore = newFakeMappingStore()
 	lookupV1UserAccountIDFn = func(context.Context, string) (string, error) {
 		t.Error("unexpected v1 user account read")
 		return "", nil
@@ -108,6 +111,17 @@ func setupCompanySyncTest(t *testing.T, status func(body map[string]any) int) (*
 		return "", nil
 	}
 	return recorder, &logs
+}
+
+// companySyncStore is the in-memory mapping store setupCompanySyncTest
+// installs.
+func companySyncStore(t *testing.T) *fakeMappingStore {
+	t.Helper()
+	store, ok := mappingStore.(*fakeMappingStore)
+	if !ok {
+		t.Fatalf("mappingStore is %T, want *fakeMappingStore", mappingStore)
+	}
+	return store
 }
 
 // companyAccountRow is a live Company Account row as lookupV1Org accepts it.
@@ -154,6 +168,7 @@ func TestSyncV1Company(t *testing.T) {
 		wantLookup   bool
 		wantResolve  bool
 		wantPatch    string // the AccountID sent; "" means no PATCH
+		wantRecorded bool   // the company fingerprint is stored as synced
 		wantLog      string
 		wantResolved [2]string // organization, organization_domain passed to resolution
 	}{
@@ -165,45 +180,45 @@ func TestSyncV1Company(t *testing.T) {
 			wantLog: "failed to read v1 user account",
 		},
 		{
-			name: "clear with an account sets the placeholder", metadata: map[string]any{"organization": "  ", "organization_domain": "acme.com"},
+			name: "clear with an account sets the placeholder", wantRecorded: true, metadata: map[string]any{"organization": "  ", "organization_domain": "acme.com"},
 			current: testCompanyCurrentAccount, wantRead: true, wantPatch: v1NoAccountSFID,
 			wantLog: "synced v2 company to v1 account",
 		},
-		{name: "clear with no account", metadata: map[string]any{"organization": ""}, wantRead: true},
-		{name: "clear with a 15-char placeholder account", metadata: map[string]any{"organization": ""}, current: "0014100001NrJWn", wantRead: true},
+		{name: "clear with no account", wantRecorded: true, metadata: map[string]any{"organization": ""}, wantRead: true},
+		{name: "clear with a 15-char placeholder account", wantRecorded: true, metadata: map[string]any{"organization": ""}, current: "0014100001NrJWn", wantRead: true},
 		{
-			name: "same name, case and space differ", metadata: map[string]any{"organization": "  acme corp ", "organization_domain": "acme-new.com"},
+			name: "same name, case and space differ", wantRecorded: true, metadata: map[string]any{"organization": "  acme corp ", "organization_domain": "acme-new.com"},
 			current: testCompanyCurrentAccount, account: companyAccountRow(testCompanyCurrentAccount, "Acme Corp", "acme.com"),
 			wantRead: true, wantLookup: true,
 		},
 		{
-			name: "same account domain", metadata: map[string]any{"organization": "Acme Incorporated", "organization_domain": " https://www.ACME.com/about "},
+			name: "same account domain", wantRecorded: true, metadata: map[string]any{"organization": "Acme Incorporated", "organization_domain": " https://www.ACME.com/about "},
 			current: testCompanyCurrentAccount, account: companyAccountRow(testCompanyCurrentAccount, "Acme Corp", "acme.com"),
 			wantRead: true, wantLookup: true,
 		},
 		{
-			name: "same website, no account domain, another account ranks first", metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},
+			name: "same website, no account domain, another account ranks first", wantRecorded: true, metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},
 			current: testCompanyCurrentAccount, account: withAccountFields(companyAccountRow(testCompanyCurrentAccount, "Acme Corporation", ""), "https://www.acme.com/", ""),
 			resolved: testCompanyNewAccount, wantRead: true, wantLookup: true,
 		},
 		{
-			name: "domain alias matches", metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.io"},
+			name: "domain alias matches", wantRecorded: true, metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.io"},
 			current: testCompanyCurrentAccount, account: withAccountFields(companyAccountRow(testCompanyCurrentAccount, "Acme Corporation", "acme.com"), "acme.com", "acme.net, acme.io"),
 			resolved: testCompanyNewAccount, wantRead: true, wantLookup: true,
 		},
 		{
-			name: "domain matches an account of another record type", metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},
+			name: "domain matches an account of another record type", wantRecorded: true, metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},
 			current: testCompanyCurrentAccount, account: withRecordType(withAccountFields(companyAccountRow(testCompanyCurrentAccount, "Acme Corporation", ""), "acme.com", ""), "012SYNTHETICOTHER1"),
 			resolved: testCompanyNewAccount, wantRead: true, wantLookup: true,
 		},
 		{
-			name: "soft-deleted current account with a matching domain resolves", metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},
+			name: "soft-deleted current account with a matching domain resolves", wantRecorded: true, metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},
 			current: testCompanyCurrentAccount, account: withDeleted(companyAccountRow(testCompanyCurrentAccount, "Acme", "acme.com")),
 			resolved: testCompanyNewAccount, wantRead: true, wantLookup: true, wantResolve: true, wantPatch: testCompanyNewAccount,
 			wantResolved: [2]string{"Acme", "acme.com"},
 		},
 		{
-			name: "same name on another record type resolves", metadata: map[string]any{"organization": "Acme", "organization_domain": "acme-new.com"},
+			name: "same name on another record type resolves", wantRecorded: true, metadata: map[string]any{"organization": "Acme", "organization_domain": "acme-new.com"},
 			current: testCompanyCurrentAccount, account: withRecordType(companyAccountRow(testCompanyCurrentAccount, "Acme", "acme.com"), "012SYNTHETICOTHER1"),
 			resolved: testCompanyNewAccount, wantRead: true, wantLookup: true, wantResolve: true, wantPatch: testCompanyNewAccount,
 			wantResolved: [2]string{"Acme", "acme-new.com"},
@@ -214,23 +229,23 @@ func TestSyncV1Company(t *testing.T) {
 			wantRead: true, wantLookup: true, wantLog: "failed to read current v1 account",
 		},
 		{
-			name: "new company resolves to another account", metadata: map[string]any{"organization": " Acme ", "organization_domain": " acme.com "},
+			name: "new company resolves to another account", wantRecorded: true, metadata: map[string]any{"organization": " Acme ", "organization_domain": " acme.com "},
 			current: testCompanyCurrentAccount, account: companyAccountRow(testCompanyCurrentAccount, "Other Co", "other.com"),
 			resolved: testCompanyNewAccount, wantRead: true, wantLookup: true, wantResolve: true, wantPatch: testCompanyNewAccount,
 			wantResolved: [2]string{"Acme", "acme.com"}, wantLog: "synced v2 company to v1 account",
 		},
 		{
-			name: "no current account resolves without lookup", metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},
+			name: "no current account resolves without lookup", wantRecorded: true, metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},
 			resolved: testCompanyNewAccount, wantRead: true, wantResolve: true, wantPatch: testCompanyNewAccount,
 			wantResolved: [2]string{"Acme", "acme.com"},
 		},
 		{
-			name: "placeholder current account resolves without lookup", metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},
+			name: "placeholder current account resolves without lookup", wantRecorded: true, metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},
 			current: v1NoAccountSFID, resolved: testCompanyNewAccount, wantRead: true, wantResolve: true, wantPatch: testCompanyNewAccount,
 			wantResolved: [2]string{"Acme", "acme.com"},
 		},
 		{
-			name: "unresolved current account, resolved equals the 15-char current", metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},
+			name: "unresolved current account, resolved equals the 15-char current", wantRecorded: true, metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},
 			current: testCompanyRealPair15, resolved: testCompanyRealPair18,
 			wantRead: true, wantLookup: true, wantResolve: true, wantResolved: [2]string{"Acme", "acme.com"},
 		},
@@ -336,8 +351,88 @@ func TestSyncV1Company(t *testing.T) {
 			if tc.wantLog != "" && !strings.Contains(logs.String(), tc.wantLog) {
 				t.Errorf("logs lack %q:\n%s", tc.wantLog, logs.String())
 			}
+			entry, err := companySyncStore(t).Get(t.Context(), profileCompanySyncedKeyPrefix+sfid)
+			if tc.wantRecorded {
+				organization, _ := tc.metadata["organization"].(string)
+				domain, _ := tc.metadata["organization_domain"].(string)
+				want := profileCompanyFingerprint(strings.TrimSpace(organization), strings.TrimSpace(domain))
+				if err != nil || string(entry.Value) != want {
+					t.Errorf("synced company record = %q, %v; want %q", entry.Value, err, want)
+				}
+			} else if !errors.Is(err, ErrKeyNotFound) {
+				t.Errorf("synced company record = %q, %v; want none", entry.Value, err)
+			}
 		})
 	}
+}
+
+// TestSyncV1CompanyUnchangedSinceLastSync checks that a save whose company
+// matches the last synced one leaves v1 alone, even when v1 now holds a
+// placeholder the v1->Auth0 sync never wrote back (a v1-side clear).
+func TestSyncV1CompanyUnchangedSinceLastSync(t *testing.T) {
+	server, _ := setupCompanySyncTest(t, nil)
+	const sfid = "003SYNTHETICUNC001"
+	key := profileCompanySyncedKeyPrefix + sfid
+	if _, err := mappingStore.Put(t.Context(), key, []byte(profileCompanyFingerprint("Acme", "acme.com"))); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case and URL form differ from the recorded company; it is the same one.
+	syncV1Company(t.Context(), logger, sfid, map[string]any{"organization": " ACME ", "organization_domain": "https://www.acme.com/"})
+
+	if _, bodies := server.requests(); len(bodies) != 0 {
+		t.Fatalf("PATCH bodies = %v, want none", bodies)
+	}
+
+	// A different company is synced and replaces the record.
+	lookupV1UserAccountIDFn = func(context.Context, string) (string, error) { return v1NoAccountSFID, nil }
+	resolveV1OrgIDFn = func(context.Context, string, string) (string, error) { return testCompanyNewAccount, nil }
+	syncV1Company(t.Context(), logger, sfid, map[string]any{"organization": "Beta", "organization_domain": "beta.example"})
+
+	if _, bodies := server.requests(); len(bodies) != 1 || bodies[0]["AccountID"] != testCompanyNewAccount {
+		t.Fatalf("PATCH bodies = %v, want one AccountID %q", bodies, testCompanyNewAccount)
+	}
+	entry, err := mappingStore.Get(t.Context(), key)
+	if err != nil || string(entry.Value) != profileCompanyFingerprint("Beta", "beta.example") {
+		t.Errorf("synced company record = %q, %v; want the Beta fingerprint", entry.Value, err)
+	}
+}
+
+// TestSyncV1CompanyStoreErrors checks that a failed record read skips the
+// sync, and a failed record write after a successful PATCH is only logged.
+func TestSyncV1CompanyStoreErrors(t *testing.T) {
+	const sfid = "003SYNTHETICERR001"
+	metadata := map[string]any{"organization": "Acme", "organization_domain": "acme.com"}
+
+	t.Run("read error skips the sync", func(t *testing.T) {
+		server, logs := setupCompanySyncTest(t, nil)
+		companySyncStore(t).nextGetErr = errors.New("synthetic store failure")
+
+		syncV1Company(t.Context(), logger, sfid, metadata)
+
+		if _, bodies := server.requests(); len(bodies) != 0 {
+			t.Fatalf("PATCH bodies = %v, want none", bodies)
+		}
+		if !strings.Contains(logs.String(), "failed to read the last synced v2 company") {
+			t.Errorf("logs lack the read failure:\n%s", logs.String())
+		}
+	})
+
+	t.Run("write error after the PATCH is logged", func(t *testing.T) {
+		server, logs := setupCompanySyncTest(t, nil)
+		companySyncStore(t).nextPutErr = errors.New("synthetic store failure")
+		lookupV1UserAccountIDFn = func(context.Context, string) (string, error) { return "", nil }
+		resolveV1OrgIDFn = func(context.Context, string, string) (string, error) { return testCompanyNewAccount, nil }
+
+		syncV1Company(t.Context(), logger, sfid, metadata)
+
+		if _, bodies := server.requests(); len(bodies) != 1 {
+			t.Fatalf("PATCH bodies = %v, want one", bodies)
+		}
+		if !strings.Contains(logs.String(), "failed to record the synced v2 company") {
+			t.Errorf("logs lack the record failure:\n%s", logs.String())
+		}
+	})
 }
 
 // TestSyncV1CompanyPlaceholderIsKnown pins the clear target to a placeholder

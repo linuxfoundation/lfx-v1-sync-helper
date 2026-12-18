@@ -12,6 +12,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"slices"
@@ -29,6 +31,32 @@ const v1NoAccountSFID = "0014100001NrJWnAAN"
 // client-level timeout, and the PATCH runs while profileSkillsStaleGuard's
 // per-sfid lock is held (see v1SkillsCallTimeout).
 const v1CompanyPatchTimeout = 20 * time.Second
+
+// profileCompanySyncedKeyPrefix keys the fingerprint of the last v2 company
+// synced to a v1 user (profileCompanySyncedKeyPrefix + v1 user sfid), a
+// helper bookkeeping row in the mapping store.
+const profileCompanySyncedKeyPrefix = "profile_company_synced."
+
+// profileCompanyFingerprint identifies a v2 company by its organization
+// (case-insensitive) and normalized organization_domain. Only the hash is
+// stored.
+func profileCompanyFingerprint(organization, domain string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(organization) + "\x00" + normalizeDomain(domain)))
+	return hex.EncodeToString(sum[:])
+}
+
+// v1CompanyOutcome is what v1CompanyTarget decided for the v1 account.
+type v1CompanyOutcome int
+
+const (
+	// v1CompanyLeftUnchanged: unresolved or an error; the next profile save
+	// tries again.
+	v1CompanyLeftUnchanged v1CompanyOutcome = iota
+	// v1CompanyInSync: the v1 account already reflects the v2 company.
+	v1CompanyInSync
+	// v1CompanyWrite: the v1 account must be set to the returned target.
+	v1CompanyWrite
+)
 
 // resolveV1OrgIDFn is injectable for tests.
 var resolveV1OrgIDFn = resolveV1OrgID
@@ -65,7 +93,18 @@ var syncV1CompanyFn = syncV1Company
 // lastmodifiedbyid, so the WAL echo of this write is dropped by
 // shouldSkipSync and does not replace the user's company name with the v1
 // account name. A later v1-originated edit of the row still syncs the account
-// name to Auth0 (the v1->Auth0 direction is unchanged).
+// name to Auth0 when lookupV1Org returns the account (the v1->Auth0 direction
+// is unchanged; it writes nothing for a placeholder or another record type).
+//
+// Every profile save carries the full metadata, including an organization
+// the user did not change, and the v1->Auth0 sync does not write every v1
+// account change back to Auth0 (a placeholder, or an account lookupV1Org does
+// not return). So the company is synced only when it changed in v2: the
+// fingerprint of the last company synced (written to v1, or found to match
+// the v1 account already) is kept in the mapping store under
+// profileCompanySyncedKeyPrefix, and an unchanged company leaves the v1
+// account as it is. Without this, a later v1-side change would be reverted by
+// the next unrelated LFX One save. A store read error skips the sync.
 //
 // Nothing is retried: the subscription has no redelivery, so a failure is
 // logged and the user's next profile save tries again.
@@ -85,6 +124,18 @@ func syncV1Company(ctx context.Context, log *slog.Logger, sfid string, metadata 
 	domain = strings.TrimSpace(domain)
 	log = log.With("organization", organization, "organization_domain", domain)
 
+	syncedKey := profileCompanySyncedKeyPrefix + sfid
+	fingerprint := profileCompanyFingerprint(organization, domain)
+	entry, err := mappingStore.Get(ctx, syncedKey)
+	switch {
+	case err == nil && string(entry.Value) == fingerprint:
+		log.DebugContext(ctx, "v2 company unchanged since the last sync, v1 account left as is")
+		return
+	case err != nil && !errors.Is(err, ErrKeyNotFound):
+		log.With(errKey, err).ErrorContext(ctx, "failed to read the last synced v2 company, skipping v1 company sync")
+		return
+	}
+
 	storedAccountID, err := lookupV1UserAccountIDFn(ctx, sfid)
 	if err != nil {
 		log.With(errKey, err).ErrorContext(ctx, "failed to read v1 user account, skipping v1 company sync")
@@ -93,8 +144,12 @@ func syncV1Company(ctx context.Context, log *slog.Logger, sfid string, metadata 
 	current := normalizeAccountSFID(storedAccountID)
 	log = log.With("current_account_sfid", current)
 
-	target, ok := v1CompanyTarget(ctx, log, current, organization, domain)
-	if !ok {
+	target, outcome := v1CompanyTarget(ctx, log, current, organization, domain)
+	switch outcome {
+	case v1CompanyLeftUnchanged:
+		return
+	case v1CompanyInSync:
+		recordSyncedV1Company(ctx, log, syncedKey, fingerprint)
 		return
 	}
 
@@ -105,18 +160,28 @@ func syncV1Company(ctx context.Context, log *slog.Logger, sfid string, metadata 
 		return
 	}
 	log.With("account_sfid", target).InfoContext(ctx, "synced v2 company to v1 account")
+	recordSyncedV1Company(ctx, log, syncedKey, fingerprint)
 }
 
-// v1CompanyTarget returns the account SFID to write for the v2 company, and
-// false when the v1 account must be left as it is (already this company,
-// unresolved, or an error, each logged here). current is the user's
-// normalized account SFID.
-func v1CompanyTarget(ctx context.Context, log *slog.Logger, current, organization, domain string) (string, bool) {
+// recordSyncedV1Company stores the fingerprint of the company now reflected
+// in v1. A failed write is logged; the next save then checks the company
+// against v1 again.
+func recordSyncedV1Company(ctx context.Context, log *slog.Logger, key, fingerprint string) {
+	if _, err := mappingStore.Put(ctx, key, []byte(fingerprint)); err != nil {
+		log.With(errKey, err).WarnContext(ctx, "failed to record the synced v2 company, the next profile save re-checks it")
+	}
+}
+
+// v1CompanyTarget returns the account SFID to write for the v2 company with
+// v1CompanyWrite, v1CompanyInSync when the v1 account already reflects it, or
+// v1CompanyLeftUnchanged when it is unresolved or an error occurred (each
+// logged here). current is the user's normalized account SFID.
+func v1CompanyTarget(ctx context.Context, log *slog.Logger, current, organization, domain string) (string, v1CompanyOutcome) {
 	if organization == "" {
 		if current == "" || isIndividualPlaceholderAccount(current) {
-			return "", false
+			return "", v1CompanyInSync
 		}
-		return v1NoAccountSFID, true
+		return v1NoAccountSFID, v1CompanyWrite
 	}
 
 	// A user with no account or a placeholder has no company to compare.
@@ -124,10 +189,10 @@ func v1CompanyTarget(ctx context.Context, log *slog.Logger, current, organizatio
 		same, err := v1AccountIsCompany(ctx, current, organization, domain)
 		if err != nil {
 			log.With(errKey, err).ErrorContext(ctx, "failed to read current v1 account, skipping v1 company sync")
-			return "", false
+			return "", v1CompanyLeftUnchanged
 		}
 		if same {
-			return "", false
+			return "", v1CompanyInSync
 		}
 	}
 
@@ -137,33 +202,33 @@ func v1CompanyTarget(ctx context.Context, log *slog.Logger, current, organizatio
 	switch {
 	case errors.Is(err, errV1OrgCreateConflict):
 		log.With(errKey, err).WarnContext(ctx, "v1 organization create conflicts with an existing org that the website and name search did not find, v1 account left unchanged")
-		return "", false
+		return "", v1CompanyLeftUnchanged
 	case errors.Is(err, errV1OrgSearchFailed):
 		log.With(errKey, err).ErrorContext(ctx, "v1 organization search failed, v1 account left unchanged")
-		return "", false
+		return "", v1CompanyLeftUnchanged
 	case errors.Is(err, errV1OrgCreateFailed):
 		log.With(errKey, err).ErrorContext(ctx, "v1 organization create failed, v1 account left unchanged")
-		return "", false
+		return "", v1CompanyLeftUnchanged
 	case err != nil:
 		log.With(errKey, err).ErrorContext(ctx, "v1 organization resolution failed, v1 account left unchanged")
-		return "", false
+		return "", v1CompanyLeftUnchanged
 	}
 
 	target := normalizeAccountSFID(resolved)
 	switch {
 	case target == "":
 		log.WarnContext(ctx, "v2 company did not resolve to a v1 account (no organization_domain or no match), v1 account left unchanged")
-		return "", false
+		return "", v1CompanyLeftUnchanged
 	case target == current:
-		return "", false
+		return "", v1CompanyInSync
 	case isIndividualPlaceholderAccount(target):
 		log.With("account_sfid", target).WarnContext(ctx, "v2 company resolved to an individual placeholder account, v1 account left unchanged")
-		return "", false
+		return "", v1CompanyLeftUnchanged
 	case len(target) != 18:
 		log.With("account_sfid", target).WarnContext(ctx, "v2 company resolved to an account id that is not 18 characters, v1 account left unchanged")
-		return "", false
+		return "", v1CompanyLeftUnchanged
 	}
-	return target, true
+	return target, v1CompanyWrite
 }
 
 // v1AccountIsCompany reports whether the live v1 account accountSFID already
