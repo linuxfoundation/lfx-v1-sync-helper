@@ -590,7 +590,7 @@ func TestCommitteeBaseRetryRefreshesAbsentAndNullSettingsFlag(t *testing.T) {
 func TestCommitteeCreateDoesNotWriteBackSSOGroupName(t *testing.T) {
 	h := setupSyncTest(t, 200, `{}`)
 	h.seed(t, "project.sfid.a0a000000000001AAA", "00000000-0000-4000-8000-0000000000a1")
-	setupSettingsClient(t, func(w http.ResponseWriter, r *http.Request) {
+	setupSettingsClient(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("ETag", "42")
 		_ = json.NewEncoder(w).Encode(settingsResponse(true))
