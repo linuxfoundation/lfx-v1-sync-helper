@@ -60,11 +60,10 @@ var allowedAppointedByValues = map[string]bool{
 }
 
 // allowedRoleNames defines the valid values for role__c mapping to role name.
-// It mirrors committee-service's committeeRoleNameEnum, except "Counsel", which
-// the v2 enum does not list. A value outside this list maps to "None".
+// It mirrors committee-service's committeeRoleNameEnum. A value outside this
+// list maps to "None".
 var allowedRoleNames = map[string]bool{
 	"Chair":                  true,
-	"Counsel":                true,
 	"Developer Seat":         true,
 	"TAC/TOC Representative": true,
 	"Director":               true,
