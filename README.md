@@ -651,6 +651,39 @@ sequenceDiagram
     deactivate v1-sync-helper
 ```
 
+#### Identity events → v1 email write-back (lfx-self-serve-ops#2073)
+
+The service consumes the auth service's identity events (`lfx-events.identity.*`, stream `identity_events`, contract in lfx-v2-auth-service `docs/events/identity.md`) and writes v2 email changes to the v1 user-service with its own M2M client. This replaces the Self Serve write-back of v1 emails.
+
+One durable NACK `Consumer`, `v1-sync-helper-identity`, is defined in this chart (`natsResources.identity_events_consumers`) with filter `lfx-events.identity.*`. `IDENTITY_SYNC_ENABLED` starts it (default `"false"`). It dispatches these events:
+
+| Event | v1 change |
+| --- | --- |
+| `email_added` | Inserts or reactivates the email (active, verified); first restores v2's verified primary if v1 differs, even when the added address already matches |
+| `email_removed` | Deactivates the alternate email; first ensures v1 has exactly v2's active, verified primary when available, including retries after the removed row was already demoted |
+| `primary_email_changed` | Promotes the new primary and demotes every other primary row |
+| `meeting_email_changed` | Sets, changes or deletes the `Meeting` email preference; keeps the newest valid RFC3339 `CreatedDate` locally, using descending ID for ties or unavailable dates (valid dates first), independent of API list order |
+
+The consumer delivers one event at a time (`maxAckPending: 1`) across all event types, preserving stream order even through delayed retries. Startup checks the wildcard filter and `maxAckPending: 1`; invalid or missing durables are logged at ERROR and not started. The binary never creates or updates consumers. Events with no handler are expected on the wildcard and are DEBUG-logged and ACKed. The email handlers re-read the user's current v2 emails before writing, and write only what v1 is missing, so a replayed or late event changes nothing. A retryable failure is logged at WARN and retried with a growing delay (2s, 10s, 30s, then 1m) up to five deliveries, then logged at ERROR and terminated. Nothing is retried without a limit: `maxAckPending: 1` keeps a NAKed event at the head of the consumer, so an endless retry would stop identity sync for every user and age the events behind it out of the stream; one failing event delays the queue by about four minutes instead. Retryable means a v1 user-service 400, 401, 408, 429 or 5xx, a transport error or timeout, an auth service request failure or failure reply, a v1 database error, or an event that cannot be applied yet. A v1 user-service 400 is retried because user-service also returns 400 for database errors, and a 5xx stays bounded because it is as often a crash on the event's own data as an outage; other 4xx responses except 401, 404, 408 and 429 reject the request and terminate at once. Logs identify the user by a hash of the Auth0 subject, never by email address.
+
+A successful current-v2 email read must contain an `emails` array. A missing or `null` array is treated as a retryable malformed reply, not as proof that no addresses remain; an explicit empty array (`[]`) is valid.
+
+**Zero-primary recovery.** If the verified v2 primary is missing in v1 and v1 has no primary, the helper first promotes an existing active, verified v1 address that is also verified in current v2 state by SFID. It then inserts and promotes the target and demotes the temporary primary. The bulk email route resets unknown addresses' primary flags and cannot create the first primary. With no eligible existing row (including an empty roster), the handler retries without writing; exhausted deliveries need manual repair. Each write can be retried from fresh v1 state; an add retry completes primary convergence before returning, even when a previous attempt left a temporary primary, an already-inserted target or multiple primaries after a failed demotion. With zero or multiple v1 primaries but no verified v2 primary, it retries without writing.
+
+**Pausing.** With `IDENTITY_SYNC_ENABLED="false"`, the consumer is not bound and retains its position. Enabling it applies waiting events in stream order. Resume within the stream's 7-day retention or the oldest events are lost. Changing either flag restarts the pod.
+
+**Rollout:**
+
+1. Deploy with `IDENTITY_SYNC_ENABLED="false"`. The durable is created with `deliverPolicy: new`; events predating its creation are not replayed.
+2. After confirming the go-live prerequisites, enable sync with `IDENTITY_SYNC_IGNORE_EMAIL_ADDS="true"` while Self Serve still writes v1 emails. Add events are ACKed without reads or writes; remove, primary and meeting events are processed normally.
+3. At the Self Serve cutover (lfx-self-serve-ops#2145), clear `IDENTITY_SYNC_IGNORE_EMAIL_ADDS`. Skipped additions do not catch up; alignment remediation (lfx-self-serve-ops#1233) covers existing drift. Alternatively, enable sync with the ignore flag false together with the Self Serve cutover.
+
+The single consumer removes the cross-consumer add backlog race: no meeting-handler pause/drain step is needed. A missing or unverified v1 address can still make a meeting event exhaust its bounded retries, for example after a failed add or existing drift. Before upgrading an environment that already ran the four old durables, stop its old helper pods and reconcile their pending/failed events before enabling the new durable. Those retained old consumers must not be consumed alongside the new one; a new durable does not inherit their positions.
+
+**Go-live prerequisites:** the auth service publishes the identity events in the environment (lfx-v2-auth-service PR #132); this service's NATS user may consume the `identity_events` stream (lfx-self-serve-ops#1184); and the v1 user-service authorizes this service's M2M client for the email and preference routes.
+
+Keep `app.replicas` at 1: the per-user lock is per process, and multiple processes sharing a durable can overlap on redelivery. Cross-replica serialization is required before scaling out.
+
 ### Combined sequence diagram
 
 Several of the sequence diagram participants are shared in the previous diagrams. This next diagram combines the previous diagrams to help show how the data sync works holistically (in its expected, final target state).
