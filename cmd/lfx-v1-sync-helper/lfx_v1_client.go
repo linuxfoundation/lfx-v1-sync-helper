@@ -823,7 +823,6 @@ type projectServiceCommitteeCreate struct {
 	EnableVoting          *bool  `json:"EnableVoting,omitempty"`
 	PublicEnabled         *bool  `json:"PublicEnabled,omitempty"`
 	PublicName            string `json:"PublicName,omitempty"`
-	SSOGroupName          string `json:"SSOGroupName,omitempty"`
 	JoinMode              string `json:"JoinMode,omitempty"`
 	MailingList           string `json:"MailingList,omitempty"`
 	ChatChannel           string `json:"ChatChannel,omitempty"`
@@ -832,6 +831,11 @@ type projectServiceCommitteeCreate struct {
 }
 
 // projectServiceCommitteeUpdate is the request body for PATCH /v2/projects/{projectId}/committees/{committeeID}.
+//
+// Neither this body nor projectServiceCommitteeCreate carries SSOGroupName:
+// project-management ignores it on create and PATCH. v1 generates and owns
+// sso_group_name (a slug of the project slug and committee name, set when SSO
+// is enabled and the name is empty).
 type projectServiceCommitteeUpdate struct {
 	Name                  *string `json:"Name,omitempty"`
 	Category              *string `json:"Category,omitempty"`
@@ -843,7 +847,6 @@ type projectServiceCommitteeUpdate struct {
 	EnableVoting          *bool   `json:"EnableVoting,omitempty"`
 	PublicEnabled         *bool   `json:"PublicEnabled,omitempty"`
 	PublicName            *string `json:"PublicName,omitempty"`
-	SSOGroupName          *string `json:"SSOGroupName,omitempty"`
 	JoinMode              *string `json:"JoinMode,omitempty"`
 	MailingList           *string `json:"MailingList,omitempty"`
 	ChatChannel           *string `json:"ChatChannel,omitempty"`
@@ -862,7 +865,6 @@ type projectServiceCommitteeResponse struct {
 	SSOGroupEnabled bool   `json:"SSOGroupEnabled"`
 	PublicEnabled   bool   `json:"PublicEnabled"`
 	PublicName      string `json:"PublicName"`
-	SSOGroupName    string `json:"SSOGroupName"`
 }
 
 // v1CommitteeCreateStatusError supports classification without parsing response

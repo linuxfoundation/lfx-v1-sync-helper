@@ -204,17 +204,19 @@ The Job requires `sslmode=verify-full`: use the actual database DNS hostname
 and correct CA chain (the appropriate RDS trust bundle if this is RDS).
 Do not disable verification to work around a missing certificate.
 
-From the checkout containing merged PR #224's script, create its ConfigMap
-and make it immutable. The manifest checks the SHA-256 before execution; if
+From the checkout containing the reviewed script, create its ConfigMap
+and make it immutable. The ConfigMap name carries the first 7 characters of
+the script's SHA-256 (`sha256sum scripts/audit_v1_mappings.py`), which must
+match `AUDIT_SCRIPT_SHA256` in the manifest. The manifest checks the SHA-256 before execution; if
 the script changes later, deliberately update the checksum and versioned
 ConfigMap name together rather than silently accepting different code.
 
 ```bash
 kubectl --context "$KUBE_CONTEXT" -n v1-sync-helper create configmap \
-  audit-v1-mappings-script-92b19af \
+  audit-v1-mappings-script-c5d4de1 \
   --from-file=audit_v1_mappings.py=scripts/audit_v1_mappings.py
 kubectl --context "$KUBE_CONTEXT" -n v1-sync-helper patch configmap \
-  audit-v1-mappings-script-92b19af --type merge -p '{"immutable":true}'
+  audit-v1-mappings-script-c5d4de1 --type merge -p '{"immutable":true}'
 ```
 
 Set `AUDIT_CUTOVER_AT` in the manifest to the selected environment's actual
@@ -397,7 +399,7 @@ kubectl --context "$KUBE_CONTEXT" -n v1-sync-helper delete job \
 kubectl --context "$KUBE_CONTEXT" -n v1-sync-helper delete pvc \
   audit-v1-mappings --ignore-not-found --wait=true
 kubectl --context "$KUBE_CONTEXT" -n v1-sync-helper delete configmap \
-  audit-v1-mappings-script-92b19af audit-v1-mappings-db-ca \
+  audit-v1-mappings-script-c5d4de1 audit-v1-mappings-db-ca \
   --ignore-not-found
 ```
 

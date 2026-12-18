@@ -56,28 +56,31 @@ var (
 	// every online (non-backfill) code path and by the one-shot
 	// backfills that read/write mappings.
 	//
-	// Two-phase initialisation (see main below):
+	// mappingStore is nil until a store is assigned (lfx-self-serve-ops#1952):
 	//
-	//   1. Immediately after the v1-mappings KV bucket handle is
-	//      opened, mappingStore is wired to a KV-backed adapter
-	//      (newKVMappingStore) so it is never nil. When a one-shot
-	//      flag is set, openOneShotMappingStore then replaces it with
-	//      the V1_MAPPINGS_STORE_MODE backend (kv | dual | postgres,
-	//      no schema apply), except for --backfill-v1-mappings-to-postgres
-	//      and --reconcile-project-staff-file, which keep the KV
-	//      adapter. Each one-shot exits via exitOneShot, which drains
-	//      and closes that store.
-	//   2. If the process is on the long-running service path (no
-	//      one-shot flag fired), initMappingStore reassigns
-	//      mappingStore to the mode-configured backend (kv | dual |
-	//      postgres). Dual mode wraps KV in dualMappingStore which
-	//      spawns the async mirror worker; graceful shutdown
-	//      type-asserts and calls Close() to drain pending mirrors.
+	//   - One-shot flags: openOneShotMappingStore assigns the
+	//     V1_MAPPINGS_STORE_MODE backend (kv | dual | postgres, no schema
+	//     apply), and each one-shot exits via exitOneShot, which drains and
+	//     closes that store. --backfill-v1-mappings-to-postgres,
+	//     --reconcile-project-staff-file and --tombstone-v1-objects do not
+	//     use it, so it stays nil for them.
+	//   - Long-running service path (no one-shot flag fired):
+	//     initMappingStore assigns the mode-configured backend. Dual mode
+	//     wraps KV in dualMappingStore which spawns the async mirror worker;
+	//     graceful shutdown type-asserts and calls Close() to drain pending
+	//     mirrors.
 	//
 	// See mapping_store.go for the port and V1MappingsStoreMode
 	// selection.
 	mappingStore MappingStore
 )
+
+// needsMappingsKV reports whether the legacy v1-mappings KV bucket must be
+// opened: kv and dual modes use it, and so does the one-shot that copies it
+// into Postgres. Postgres mode never touches it.
+func needsMappingsKV(mode V1MappingsStoreMode, backfillToPG bool) bool {
+	return backfillToPG || mode != V1MappingsStoreModePostgres
+}
 
 // main parses optional flags and starts the NATS subscribers.
 func main() {
@@ -530,25 +533,33 @@ func main() {
 	// connection over (lfx-self-serve-ops#1933).
 	v1KV = newBoundedKV(v1KV)
 
-	// Create v1 mappings KV bucket for storing v1 ID mappings
-	mappingsKV, err = jsContext.KeyValue(ctx, v1MappingsBucket)
-	if err != nil {
-		logger.With(errKey, err).Error("error accessing v1-mappings KV bucket")
-		os.Exit(1)
+	// The legacy v1-mappings KV bucket is opened only when something reads or
+	// writes it: kv and dual modes, and the one-shot that copies it into
+	// Postgres. In postgres mode the bucket may be absent, so it is neither
+	// opened nor required (lfx-self-serve-ops#1952).
+	if needsMappingsKV(cfg.V1MappingsStoreMode, *doBackfillV1MappingsToPG) {
+		mappingsKV, err = jsContext.KeyValue(ctx, v1MappingsBucket)
+		if err != nil {
+			logger.With(errKey, err).Error("error accessing v1-mappings KV bucket")
+			os.Exit(1)
+		}
+		mappingsKV = newBoundedKV(mappingsKV)
+	} else {
+		logger.With("mode", string(cfg.V1MappingsStoreMode)).Info("v1-mappings KV bucket not opened")
 	}
-	mappingsKV = newBoundedKV(mappingsKV)
 
 	// One-shot jobs read and write the same v1-mappings backend as the
 	// deployment: in postgres mode the KV bucket is no longer written, so a
 	// KV-backed one-shot would read stale mappings (re-emitting records that
 	// are already mapped) and write where the service never reads.
 	// openOneShotMappingStore follows V1_MAPPINGS_STORE_MODE without applying
-	// schema. --reconcile-project-staff-file opens its own read-only reader,
-	// and --backfill-v1-mappings-to-postgres copies the KV bucket by design,
-	// so both keep the KV adapter, which also keeps mappingStore non-nil.
-	// The long-running service path wires its store with initMappingStore
-	// after every one-shot branch has exited.
-	mappingStore = newKVMappingStore(mappingsKV)
+	// schema. --reconcile-project-staff-file and --tombstone-v1-objects open
+	// their own read-only reader, and --backfill-v1-mappings-to-postgres
+	// copies the KV bucket by design, so none of them uses the one-shot store.
+	// mappingStore stays nil until a store is opened; the long-running service
+	// path wires its store with initMappingStore after every one-shot branch
+	// has exited.
+	mappingStore = nil
 	closeOneShotStore := func() {}
 	if oneShotCount > 0 && staffInput == nil && !*doBackfillV1MappingsToPG && !*doTombstoneV1Objects {
 		store, closeStore, err := openOneShotMappingStore(ctx, cfg, mappingsKV)
@@ -1150,6 +1161,16 @@ func main() {
 
 	logger.With("stream", committeeEventsStreamName, "consumer", committeeEventsConsumerName).Info("committee-events consumer started")
 
+	// Identity events: one wildcard durable NACK Consumer, started only when
+	// IDENTITY_SYNC_ENABLED is set. Bind failures are logged and skipped so
+	// the other subscriptions stay up.
+	identityConsumerCtxs := startIdentityEventConsumers(ctx, jsContext, cfg)
+	defer func() {
+		for _, consumeCtx := range identityConsumerCtxs {
+			consumeCtx.Stop()
+		}
+	}()
+
 	// Subscribe to project indexer events via core NATS for bidirectional project sync.
 	// The indexer publishes lfx.project.{action} after every successful OpenSearch write.
 	for _, subject := range []string{"lfx.project.created", "lfx.project.updated", "lfx.project.deleted"} {
@@ -1170,6 +1191,9 @@ func main() {
 	kvConsumerCtx.Drain()
 	walConsumerCtx.Drain()
 	committeeEventsConsumerCtx.Drain()
+	for _, consumeCtx := range identityConsumerCtxs {
+		consumeCtx.Drain()
+	}
 	if dynamodbConsumerCtx != nil {
 		dynamodbConsumerCtx.Drain()
 	}

@@ -8,8 +8,10 @@
 #   scripts/audit-v1-mappings.md ("Run inside Kubernetes")
 #
 # Required inputs in namespace v1-sync-helper:
-# - ConfigMap audit-v1-mappings-script-92b19af: audit_v1_mappings.py from
-#   merged PR #224. The checksum below rejects changed/unexpected code.
+# - ConfigMap audit-v1-mappings-script-c5d4de1: audit_v1_mappings.py, named
+#   by the first 7 characters of its SHA-256 (lfx-self-serve-ops#1952 added
+#   the committee_review_* families to the original PR #224 script). The
+#   checksum below rejects changed/unexpected code.
 # - Secret audit-v1-mappings-readonly: host, port, username, password,
 #   dbname for a SELECT-only account on the target v1_mappings database.
 #   DO NOT substitute the application Secret without explicit approval.
@@ -120,7 +122,7 @@ spec:
             - name: AUDIT_CUTOVER_AT
               value: "REPLACE_WITH_POSTGRES_ONLY_CUTOVER_TIMESTAMP"
             - name: AUDIT_SCRIPT_SHA256
-              value: "76dd34a77544c1416a3fc64994b89e8438d1471cd6e58e133f830fc70871ee0d"
+              value: "c5d4de18b17ff67d978c05ff90755863abee2b34f2275a5180f38a452913829b"
             - name: NATS_URL
               value: "nats://lfx-platform-nats.lfx.svc.cluster.local:4222"
             # libpq resolves PG* defaults from the environment, so credentials
@@ -194,7 +196,7 @@ spec:
       volumes:
         - name: script
           configMap:
-            name: audit-v1-mappings-script-92b19af
+            name: audit-v1-mappings-script-c5d4de1
             defaultMode: 0444
         - name: database-ca
           configMap:

@@ -105,6 +105,16 @@ class ClassificationTests(unittest.TestCase):
                 audit.classify("live", b"", None, None, family), "missing_postgres"
             )
 
+    def test_committee_review_families_are_durable_not_unknown(self):
+        for prefix in ("committee_review_reconcile.", "committee_review_write."):
+            self.assertIn(prefix, audit.DURABLE)
+            self.assertEqual(audit.family_for(prefix + "a0Xtest0000001"), prefix)
+            self.assertEqual(
+                audit.classify("live", b"x", None, None, prefix), "missing_postgres"
+            )
+            self.assertTrue(audit.needs_review("missing_postgres", prefix))
+            self.assertFalse(audit.needs_review("match_live", prefix))
+
     def test_unknowns_are_not_silently_excluded_or_exposed_in_family_counts(self):
         for key in ("unrecognized.testuser01@example.test", "project.sfid.", "pending"):
             self.assertEqual(audit.family_for(key), "unknown")

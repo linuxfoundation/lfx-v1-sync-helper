@@ -293,7 +293,7 @@ func TestCommitteeCreateRecoveryFingerprintNormalization(t *testing.T) {
 	b := a
 	b.SSOGroupEnabled, b.PublicEnabled, b.EnableVoting, b.BusinessEmailRequired = ptr(false), ptr(false), ptr(false), ptr(false)
 	b.MembersCanViewSocialListening = ptr(false)
-	b.SSOGroupName, b.PublicName = "server-generated-name", "ignored-while-private"
+	b.PublicName = "ignored-while-private"
 	if committeeCreateFingerprint(a) != committeeCreateFingerprint(b) {
 		t.Fatal("documented defaults must compare equally")
 	}
@@ -616,4 +616,17 @@ func TestCommitteeCreateRecoveryDeleteRacesWithMappingCompletion(t *testing.T) {
 		t.Fatalf("concurrent tombstone = %v; must not report successful completion", err)
 	}
 	h.assertMapping(t, "committee.sfid.a0a000000000002AAA", tombstoneMarker)
+}
+
+// TestCommitteeCreateFingerprintIgnoresLegacySSOGroupName verifies that a
+// recorded payload or v1 snapshot that still carries SSOGroupName (written
+// before the field was removed) fingerprints like one without it.
+func TestCommitteeCreateFingerprintIgnoresLegacySSOGroupName(t *testing.T) {
+	var legacy projectServiceCommitteeCreate
+	if err := json.Unmarshal([]byte(`{"Name":"Synthetic Committee","Category":"Other","SSOGroupName":"server-generated-name"}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if committeeCreateFingerprint(legacy) != committeeCreateFingerprint(recoveryTestPayload()) {
+		t.Fatal("a legacy SSOGroupName must not change the fingerprint")
+	}
 }

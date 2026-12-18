@@ -94,6 +94,12 @@ type Config struct {
 	// per-environment WAL/catalog wiring have been verified.
 	CommitteeReviewSyncEnabled bool
 
+	// Identity sync binds one wildcard durable. While disabled, its position
+	// is retained within the stream's 7-day retention. Both flags default false.
+	IdentitySyncEnabled bool // IDENTITY_SYNC_ENABLED
+	// ACK additions without writing while Self Serve owns the v1 write-back.
+	IdentitySyncIgnoreEmailAdds bool // IDENTITY_SYNC_IGNORE_EMAIL_ADDS
+
 	// Postgres connection settings — used by the v1-mappings Postgres store
 	// introduced in LFXV2-2985 and its backfill/migration job. These are
 	// intentionally NAMED SEPARATELY from the top-level DatabaseURL /
@@ -296,6 +302,8 @@ func LoadConfig() (*Config, error) {
 		CommitteeSkipMemberNotifications: parseBooleanEnvWithDefault("COMMITTEE_SKIP_MEMBER_NOTIFICATIONS", true),
 		CommitteeScopedAdoptionEnabled:   parseBooleanEnv("COMMITTEE_SCOPED_ADOPTION_ENABLED"),
 		CommitteeReviewSyncEnabled:       parseBooleanEnv("COMMITTEE_REVIEW_SYNC_ENABLED"),
+		IdentitySyncEnabled:              parseBooleanEnv("IDENTITY_SYNC_ENABLED"),
+		IdentitySyncIgnoreEmailAdds:      parseBooleanEnv("IDENTITY_SYNC_IGNORE_EMAIL_ADDS"),
 		DynamoDBStreamName:               os.Getenv("DYNAMODB_STREAM_NAME"),
 		NATSFetchMaxWait:                 parseDurationEnv("NATS_FETCH_MAX_WAIT", defaultNATSFetchMaxWait),
 		V1MappingsDatabaseURL:            os.Getenv("V1_MAPPINGS_DATABASE_URL"),
