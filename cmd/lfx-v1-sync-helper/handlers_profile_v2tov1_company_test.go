@@ -202,9 +202,16 @@ func TestSyncV1Company(t *testing.T) {
 			resolved: testCompanyNewAccount, wantRead: true, wantLookup: true,
 		},
 		{
-			name: "domain alias matches", wantRecorded: true, metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.io"},
+			name: "domain alias only resolves to another account", wantRecorded: true, metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.io"},
 			current: testCompanyCurrentAccount, account: withAccountFields(companyAccountRow(testCompanyCurrentAccount, "Acme Corporation", "acme.com"), "acme.com", "acme.net, acme.io"),
-			resolved: testCompanyNewAccount, wantRead: true, wantLookup: true,
+			resolved: testCompanyNewAccount, wantRead: true, wantLookup: true, wantResolve: true, wantPatch: testCompanyNewAccount,
+			wantResolved: [2]string{"Acme", "acme.io"}, wantLog: "synced v2 company to v1 account",
+		},
+		{
+			name: "domain alias only resolves to the current account", wantRecorded: true, metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.io"},
+			current: testCompanyCurrentAccount, account: withAccountFields(companyAccountRow(testCompanyCurrentAccount, "Acme Corporation", "acme.com"), "acme.com", "acme.net, acme.io"),
+			resolved: testCompanyCurrentAccount, wantRead: true, wantLookup: true, wantResolve: true,
+			wantResolved: [2]string{"Acme", "acme.io"},
 		},
 		{
 			name: "domain matches an account of another record type", wantRecorded: true, metadata: map[string]any{"organization": "Acme", "organization_domain": "acme.com"},

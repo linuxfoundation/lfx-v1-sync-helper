@@ -72,9 +72,8 @@ var syncV1CompanyFn = syncV1Company
 //     "Individual - No Account" placeholder (v1NoAccountSFID), unless the user
 //     has no account or already has a placeholder (AC-2).
 //   - Otherwise, when the current account already is this company (same name,
-//     trimmed and case-insensitive, or a website, primary domain or domain
-//     alias matching organization_domain, as the domain search matches),
-//     nothing is done. Else the company is resolved with
+//     trimmed and case-insensitive, or a website or primary domain matching
+//     organization_domain), nothing is done. Else the company is resolved with
 //     resolveV1OrgID, the committee member org resolution: a B2C account
 //     domain search, then an Organization Service create when none matches,
 //     then a search for the account a create conflict names (AC-1).
@@ -232,15 +231,19 @@ func v1CompanyTarget(ctx context.Context, log *slog.Logger, current, organizatio
 }
 
 // v1AccountIsCompany reports whether the live v1 account accountSFID already
-// is the v2 company. It is when its website, primary domain or a domain alias
-// matches organization_domain (accountMatchesDomain), the rule the domain
-// search in resolveV1OrgID matches candidates by, on any record type; or when
-// it is an account lookupV1Org returns (a Company or Project Account) whose
-// name equals organization (trimmed, case-insensitive). This keeps a profile
-// save that did not change the company from searching for it again, and from
-// switching the user to another account the search ranks first for the same
-// domain. A missing or soft-deleted account is not the company; a database
-// error is returned.
+// is the v2 company. It is when its website or primary domain matches
+// organization_domain (accountMatchesPrimaryDomain), on any record type; or
+// when it is an account lookupV1Org returns (a Company or Project Account)
+// whose name equals organization (trimmed, case-insensitive). This keeps a
+// save from searching for a company the account already is, and from
+// switching the user to another account that shares its primary domain. A
+// domain alias alone does not count: alias lists roll subsidiary domains up
+// onto parent accounts, so a user moving from a parent to its subsidiary
+// would otherwise keep the parent, and the recorded fingerprint would stop
+// later saves from retrying. An alias-only match goes through resolveV1OrgID,
+// whose search ranks primary-domain matches first; when it returns the
+// current account nothing is written. A missing or soft-deleted account is
+// not the company; a database error is returned.
 func v1AccountIsCompany(ctx context.Context, accountSFID, organization, domain string) (bool, error) {
 	row, err := lookupB2CAccountBySFIDFn(ctx, accountSFID)
 	if err != nil {
@@ -249,7 +252,7 @@ func v1AccountIsCompany(ctx context.Context, accountSFID, organization, domain s
 	if row == nil || row.IsDeleted.Bool {
 		return false, nil
 	}
-	if wantDomain := normalizeDomain(domain); wantDomain != "" && accountMatchesDomain(row, wantDomain) {
+	if wantDomain := normalizeDomain(domain); wantDomain != "" && accountMatchesPrimaryDomain(row, wantDomain) {
 		return true, nil
 	}
 	return row.IsDeleted.Valid && slices.Contains(v1OrgServiceRecordTypeIDs, row.RecordTypeID.String) &&
