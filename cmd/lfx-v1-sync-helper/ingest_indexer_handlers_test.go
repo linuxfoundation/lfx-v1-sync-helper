@@ -7,8 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 
 	projectservice "github.com/linuxfoundation/lfx-v2-project-service/api/project/v1/gen/project_service"
@@ -313,9 +315,10 @@ func TestSyncCommitteeMemberCreateToV1(t *testing.T) {
 	)
 	path := "/project-service/v2/projects/" + projectSFID + "/committees/" + committeeSFID + "/members"
 
-	origResolve := resolveV1UserSFIDByEmailFn
-	t.Cleanup(func() { resolveV1UserSFIDByEmailFn = origResolve })
+	origResolve, origHeld := resolveV1UserSFIDByEmailFn, v1EmailHeldByAnyRowFn
+	t.Cleanup(func() { resolveV1UserSFIDByEmailFn, v1EmailHeldByAnyRowFn = origResolve, origHeld })
 	resolveV1UserSFIDByEmailFn = func(context.Context, string) (string, error) { return "", nil }
+	v1EmailHeldByAnyRowFn = func(context.Context, string) (bool, error) { return false, nil }
 
 	recordResponse := `{"ID":"` + recordSFID + `","MemberID":"` + contactSFID + `"}`
 	tests := []struct {
@@ -471,6 +474,111 @@ func TestSyncCommitteeMemberCreateToV1(t *testing.T) {
 		}
 		h.assertMapping(t, "committee_member.uid."+memberUID, reverse)
 	})
+}
+
+// TestSyncCommitteeMemberCreateToV1EmailResolution covers how the member create
+// uses the email resolver (lfx-self-serve-ops#1937). A unique contact is sent
+// as MemberID. Without MemberID, v1 resolves the email itself through every
+// alternate email row, so a miss POSTs without MemberID only when no row holds
+// the address. A miss whose address is held by rows that cannot resolve it
+// (an active but unverified, non-primary row, for example) and an address
+// held by more than one live contact are left for manual linking: no request
+// (member POST or v1 organization) and no create attempt fence. Any other resolver or row-check error is returned
+// for redelivery before anything is written.
+func TestSyncCommitteeMemberCreateToV1EmailResolution(t *testing.T) {
+	const (
+		memberUID     = "00000000-0000-4000-8000-0000000000e2"
+		committeeUID  = "00000000-0000-4000-8000-0000000000c2"
+		projectSFID   = "a0a000000000001AAA"
+		committeeSFID = "a0a000000000002AAA"
+		recordSFID    = "11111111-2222-3333-4444-555555555556"
+		contactSFID   = "003SYNTHETIC000001"
+		email         = "shared-1937@example.invalid"
+	)
+	path := "/project-service/v2/projects/" + projectSFID + "/committees/" + committeeSFID + "/members"
+	resolverFailure := errors.New("synthetic database failure")
+	heldFailure := errors.New("synthetic row check failure")
+
+	for _, tt := range []struct {
+		name         string
+		sfid         string
+		resolveErr   error
+		held         bool
+		heldErr      error
+		wantHeldCall bool
+		withOrg      bool // an organization the website search would miss and v1 would create
+		wantErr      error
+		wantPOST     bool
+		wantMemberID string // "" means MemberID must be absent from the POST body
+	}{
+		{name: "miss with no row creates without MemberID", wantHeldCall: true, wantPOST: true},
+		{name: "miss with unresolvable rows is manual", held: true, wantHeldCall: true, wantErr: errCommitteeCreateManual},
+		{name: "unique contact is sent as MemberID", sfid: contactSFID, wantPOST: true, wantMemberID: contactSFID},
+		{name: "shared address is manual", resolveErr: fmt.Errorf("resolve: %w", errAmbiguousV1Contact), wantErr: errCommitteeCreateManual},
+		{name: "unresolvable rows with an organization create no v1 organization", held: true, wantHeldCall: true, withOrg: true, wantErr: errCommitteeCreateManual},
+		{name: "shared address with an organization creates no v1 organization", resolveErr: fmt.Errorf("resolve: %w", errAmbiguousV1Contact), withOrg: true, wantErr: errCommitteeCreateManual},
+		{name: "resolver failure is returned", resolveErr: resolverFailure, wantErr: resolverFailure},
+		{name: "row check failure is returned", heldErr: heldFailure, wantHeldCall: true, wantErr: heldFailure},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := setupSyncTest(t, http.StatusOK, `{"ID":"`+recordSFID+`","MemberID":"`+contactSFID+`"}`)
+			data := map[string]any{"email": email}
+			if tt.withOrg {
+				data["organization"] = map[string]any{"name": "Synthetic Org", "website": "https://synthetic-org.example.invalid"}
+			}
+			readMemberCreateData = func(context.Context, string, string) (map[string]any, error) { return data, nil }
+
+			var resolved, checked []string
+			origResolve, origHeld := resolveV1UserSFIDByEmailFn, v1EmailHeldByAnyRowFn
+			t.Cleanup(func() { resolveV1UserSFIDByEmailFn, v1EmailHeldByAnyRowFn = origResolve, origHeld })
+			resolveV1UserSFIDByEmailFn = func(_ context.Context, got string) (string, error) {
+				resolved = append(resolved, got)
+				return tt.sfid, tt.resolveErr
+			}
+			v1EmailHeldByAnyRowFn = func(_ context.Context, got string) (bool, error) {
+				checked = append(checked, got)
+				return tt.held, tt.heldErr
+			}
+
+			err := syncCommitteeMemberCreateToV1(t.Context(), memberUID, committeeUID, projectSFID, committeeSFID, data)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("syncCommitteeMemberCreateToV1 error = %v; want %v", err, tt.wantErr)
+			}
+			if err != nil && (strings.Contains(err.Error(), email) || strings.Contains(err.Error(), contactSFID)) {
+				t.Errorf("error carries the email or a contact SFID: %v", err)
+			}
+			if len(resolved) != 1 || resolved[0] != email {
+				t.Errorf("resolver called with %q; want one call with the member email", resolved)
+			}
+			if tt.wantHeldCall != (len(checked) == 1) || len(checked) > 1 || (len(checked) == 1 && checked[0] != email) {
+				t.Errorf("row check called with %q; want a call with the member email: %v", checked, tt.wantHeldCall)
+			}
+
+			requests := h.recordedRequests()
+			if !tt.wantPOST {
+				if len(requests) != 0 {
+					t.Fatalf("requests = %+v; want none", requests)
+				}
+				for _, key := range []string{memberCreateResultKey(memberUID), "committee_member.uid." + memberUID} {
+					if _, err := h.store.Get(t.Context(), key); !errors.Is(err, ErrKeyNotFound) {
+						t.Errorf("%s present (err=%v); want none without a POST", key, err)
+					}
+				}
+				return
+			}
+			if len(requests) != 1 || requests[0].Method != http.MethodPost || requests[0].Path != path {
+				t.Fatalf("requests = %+v; want one POST %s", requests, path)
+			}
+			got, present := requests[0].Body["MemberID"]
+			if tt.wantMemberID == "" {
+				if present {
+					t.Errorf("MemberID = %v; want it absent", got)
+				}
+			} else if got != tt.wantMemberID {
+				t.Errorf("MemberID = %v; want %q", got, tt.wantMemberID)
+			}
+		})
+	}
 }
 
 // TestSyncCommitteeMemberUpdateToV1Voting verifies that a cleared v2 voting

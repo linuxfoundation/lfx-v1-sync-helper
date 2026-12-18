@@ -48,9 +48,9 @@ func setupClaimTest(t *testing.T) *claimTest {
 	ct := &claimTest{syncTestHarness: h}
 	h.seed(t, "committee.sfid."+claimTestCommitteeSFID, claimTestCommitteeUID)
 
-	origClient, origCache, origBuild, origResolve := committeeClient, jwtTokenCache, buildCommitteeMemberCreatePayload, resolveV1UserSFIDByEmailFn
+	origClient, origCache, origBuild, origResolve, origHeld := committeeClient, jwtTokenCache, buildCommitteeMemberCreatePayload, resolveV1UserSFIDByEmailFn, v1EmailHeldByAnyRowFn
 	t.Cleanup(func() {
-		committeeClient, jwtTokenCache, buildCommitteeMemberCreatePayload, resolveV1UserSFIDByEmailFn = origClient, origCache, origBuild, origResolve
+		committeeClient, jwtTokenCache, buildCommitteeMemberCreatePayload, resolveV1UserSFIDByEmailFn, v1EmailHeldByAnyRowFn = origClient, origCache, origBuild, origResolve, origHeld
 	})
 	jwtTokenCache = cache.New(time.Minute, time.Minute)
 	jwtTokenCache.Set("jwt-"+committeeServiceAudience+"-", "test-token", cache.DefaultExpiration)
@@ -69,6 +69,7 @@ func setupClaimTest(t *testing.T) *claimTest {
 		return &committeeservice.CreateCommitteeMemberPayload{UID: committeeUID, Email: email, Version: "1"}, nil
 	}
 	resolveV1UserSFIDByEmailFn = func(context.Context, string) (string, error) { return "", nil }
+	v1EmailHeldByAnyRowFn = func(context.Context, string) (bool, error) { return false, nil }
 	readMemberCreateData = func(context.Context, string, string) (map[string]any, error) {
 		// The v2 member carries the email as committee-service stored it,
 		// which may differ in case and padding from the v1 record.

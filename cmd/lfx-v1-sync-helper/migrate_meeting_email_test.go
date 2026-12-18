@@ -272,7 +272,7 @@ func setupMeetingEmailMigration(t *testing.T) *meetingEmailMigrationFixture {
 		case "ghost":
 			return "", nil
 		case "shared":
-			return "", errAmbiguousProjectStaffContact
+			return "", errAmbiguousV1Contact
 		case "dberr":
 			return "", errors.New("synthetic resolver failure")
 		}

@@ -128,6 +128,18 @@ func activeEmailFilter(q *bun.SelectQuery) *bun.SelectQuery {
 		Where("mu.isdeleted IS NOT TRUE")
 }
 
+// resolvableEmailFilter appends the conditions an alternate email row must
+// meet before it may resolve an address to a contact: the liveness conditions
+// of activeEmailFilter, and the row is verified or flagged primary. That is
+// the qualifying rule of countQualifyingAlternateEmails (LFXV2-2662). An
+// active but unverified, non-primary row can be added for an address its
+// holder does not control, so it must never decide who owns that address
+// (lfx-self-serve-ops#1937). IS TRUE treats a NULL flag as false.
+func resolvableEmailFilter(q *bun.SelectQuery) *bun.SelectQuery {
+	return activeEmailFilter(q).
+		Where("(ae.email_verified__c IS TRUE OR ae.primary_email__c IS TRUE)")
+}
+
 // dbResolveUserSFIDByUsername resolves a v1 user SFID by username with
 // case-insensitive matching. The input is normalized with
 // normalizeUserIdentifier (trim + lower) in Go; column values are matched via
@@ -221,41 +233,40 @@ LIMIT 1`, sfid).Scan(qCtx, &accountID)
 	return accountID, nil
 }
 
-// dbResolveUserSFIDByEmail resolves a v1 user SFID by any of the user's
-// active alternate email addresses. Returns ("", nil) on miss.
+// dbResolveUserSFIDByEmail resolves a v1 user SFID by email. It is the only
+// email resolver: the v2→v1 committee member create, the v2→v1 project staff
+// sync, the lfx.lookup_v1_user_sfid.by_email responder and the project staff
+// reconcile one-shot all use it. Only live alternate email rows that are
+// verified or flagged primary count (resolvableEmailFilter). The address must
+// belong to exactly one contact: zero contacts return ("", nil), and two or
+// more return errAmbiguousV1Contact rather than picking one by row
+// order (lfx-self-serve-ops#1937). DISTINCT keeps several rows of one contact
+// from counting as ambiguous.
 func dbResolveUserSFIDByEmail(ctx context.Context, email string) (string, error) {
 	normalized := normalizeUserIdentifier(email)
 	if normalized == "" {
 		return "", nil
 	}
-	row := &alternateEmailRow{}
-	qCtx, cancel := withQueryTimeout(ctx)
-	defer cancel()
-	err := activeEmailFilter(v1DB.NewSelect().Model(row)).
+	q := resolvableEmailFilter(v1DB.NewSelect().Model((*alternateEmailRow)(nil))).
+		ColumnExpr("DISTINCT ae.leadorcontactid").
 		Where("LOWER(ae.alternate_email_address__c) = ?", normalized).
-		Where("ae.leadorcontactid IS NOT NULL").
-		// Prefer the primary-flagged row when the same address appears on
-		// multiple rows, then newest SFID for determinism.
-		OrderExpr("ae.primary_email__c DESC NULLS LAST, ae.sfid DESC").
-		Limit(1).
-		Scan(qCtx)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return "", nil
-		}
-		return "", fmt.Errorf("failed to query alternate_email__c by address: %w", err)
-	}
-	return row.LeadOrContactID.String, nil
+		Where("ae.leadorcontactid IS NOT NULL")
+	return resolveUniqueV1Contact(ctx, q)
 }
 
-// errAmbiguousProjectStaffContact means an identifier belongs to more than
-// one live contact. Reconciliation must leave that role for manual review.
-var errAmbiguousProjectStaffContact = errors.New("ambiguous project staff contact")
+// errAmbiguousV1Contact means an identifier belongs to more than one live
+// contact. Callers must not choose one of them: project staff reconciliation
+// leaves the role for manual review, the meeting email lookup replies
+// "error: ambiguous_user", the v2→v1 committee member create leaves the member
+// for manual linking, and the other callers of dbResolveUserSFIDByEmail treat
+// the address as unresolved.
+var errAmbiguousV1Contact = errors.New("ambiguous v1 contact")
 
-// These lookups are deliberately stricter than the general v1 resolvers: a
-// reviewed repair must not choose one owner of a shared identifier. DISTINCT
-// avoids treating duplicate email rows for the same contact as ambiguous; two
-// distinct results are enough to reject the match without enumerating users.
+// dbResolveUniqueStaffSFIDByUsername is deliberately stricter than the general
+// username resolver, which picks one row: a reviewed repair must not choose
+// one owner of a shared username. Together with dbResolveUserSFIDByEmail it
+// shares resolveUniqueV1Contact, which reads at most two DISTINCT contacts,
+// enough to reject a shared identifier without enumerating users.
 func dbResolveUniqueStaffSFIDByUsername(ctx context.Context, username string) (string, error) {
 	normalized := normalizeUserIdentifier(username)
 	if normalized == "" {
@@ -266,27 +277,63 @@ func dbResolveUniqueStaffSFIDByUsername(ctx context.Context, username string) (s
 		Where("LOWER(mu.username__c) = ?", normalized).
 		Where("mu.isdeleted IS NOT TRUE").
 		Where("mu.sfid IS NOT NULL")
-	return resolveUniqueStaffContact(ctx, q)
+	return resolveUniqueV1Contact(ctx, q)
 }
 
-func dbResolveUniqueStaffSFIDByEmail(ctx context.Context, email string) (string, error) {
+// dbEmailHeldByAnyRow reports whether any alternate email row holds the
+// address and points at a merged_user contact, whatever the row's active,
+// verified, primary or deleted state and whether or not the contact is
+// deleted. It mirrors how v1 resolves the email of a committee member POSTed
+// without MemberID: project-management lists users through user-service
+// ListUsers, which matches alternate_email__c rows with none of those filters,
+// links the member to a single match and rejects several. When this returns
+// true, a POST without MemberID would let v1 pick a contact that
+// dbResolveUserSFIDByEmail refused to resolve (lfx-self-serve-ops#1937). The
+// address is compared case-insensitively, a superset of v1's match, so the
+// check errs toward reporting a row.
+//
+// A miss authorizes that POST, so the read runs on a verified primary in one
+// read-only transaction, as dbGetPrimaryAlternateEmailsForUser does: a
+// standby that has not replayed a new row would miss it while v1 links it. A
+// standby or a failed check returns an error, which redelivers the event.
+func dbEmailHeldByAnyRow(ctx context.Context, email string) (bool, error) {
 	normalized := normalizeUserIdentifier(email)
 	if normalized == "" {
-		return "", nil
+		return false, nil
 	}
-	q := activeEmailFilter(v1DB.NewSelect().Model((*alternateEmailRow)(nil))).
-		ColumnExpr("DISTINCT ae.leadorcontactid").
-		Where("LOWER(ae.alternate_email_address__c) = ?", normalized).
-		Where("ae.leadorcontactid IS NOT NULL")
-	return resolveUniqueStaffContact(ctx, q)
+	if v1DB == nil {
+		return false, errors.New("v1 database unavailable for alternate email row check")
+	}
+	qCtx, cancel := withQueryTimeout(ctx)
+	defer cancel()
+	var contacts []string
+	err := v1DB.RunInTx(qCtx, &sql.TxOptions{ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		var standby bool
+		if err := tx.NewRaw("SELECT pg_is_in_recovery()").Scan(ctx, &standby); err != nil {
+			return fmt.Errorf("checking primary alternate email source: %w", err)
+		}
+		if standby {
+			return errors.New("alternate email row check requires a primary v1 database source")
+		}
+		return tx.NewSelect().Model((*alternateEmailRow)(nil)).
+			ColumnExpr("ae.leadorcontactid").
+			Join("JOIN salesforce.merged_user AS mu ON mu.sfid = ae.leadorcontactid").
+			Where("LOWER(ae.alternate_email_address__c) = ?", normalized).
+			Limit(1).
+			Scan(ctx, &contacts)
+	})
+	if err != nil {
+		return false, fmt.Errorf("query alternate email rows by address: %w", err)
+	}
+	return len(contacts) > 0, nil
 }
 
-func resolveUniqueStaffContact(ctx context.Context, q *bun.SelectQuery) (string, error) {
+func resolveUniqueV1Contact(ctx context.Context, q *bun.SelectQuery) (string, error) {
 	qCtx, cancel := withQueryTimeout(ctx)
 	defer cancel()
 	var contacts []string
 	if err := q.Limit(2).Scan(qCtx, &contacts); err != nil {
-		return "", fmt.Errorf("query unique project staff contact: %w", err)
+		return "", fmt.Errorf("query unique v1 contact: %w", err)
 	}
 	switch len(contacts) {
 	case 0:
@@ -294,7 +341,7 @@ func resolveUniqueStaffContact(ctx context.Context, q *bun.SelectQuery) (string,
 	case 1:
 		return contacts[0], nil
 	default:
-		return "", errAmbiguousProjectStaffContact
+		return "", errAmbiguousV1Contact
 	}
 }
 

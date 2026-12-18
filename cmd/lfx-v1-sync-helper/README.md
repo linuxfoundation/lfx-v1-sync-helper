@@ -192,6 +192,21 @@ stays after an ambiguous outcome. Store errors and logs show claim keys with
 the email hash redacted. Each holder stops suppressing 10
 minutes after it joined.
 
+A v2-created member is not POSTed when its email resolves to no single
+verified or primary v1 contact but is still held by an alternate email row
+(unverified, inactive or deleted) or by several contacts, because v1 would link
+or reject the member through that row (lfx-self-serve-ops#1937). The event is
+ERROR-logged as `committee create rejected for manual reconciliation`, with
+`object_id` set to the v2 member UID, and ACKed. It is not retried, and later
+updates of the member are skipped because it has no reverse mapping. To bring
+the member into v1, first make the address resolve in v1: it must be verified
+or primary on the alternate email rows of exactly one live contact. Then remove
+the member in Self Serve and add it again. The re-added member has a new UID and
+its own create event, so its role and voting fields must be entered again; the
+removal only records the deletion fence for the old UID. The alternate email row
+check reads the v1 primary (`V1_DB_*` must address one): on a standby, or when
+the primary check fails, the event is retried rather than POSTed.
+
 V2 committee/member deletes first retain a permanent
 `create_deleted.<resource>.<v2-uid>` fence, including when no reverse mapping
 exists yet. Completion checks it before and after mapping claims; a racing
@@ -755,7 +770,7 @@ Report outcomes:
 | --- | --- |
 | `in_sync` | v1 already holds the resolved LFX One value. |
 | `drift` | The values differ; `action` says what an approval would do. |
-| `unresolved_contact` | LFX One has a person with no v1 contact (often a manual entry). Not repairable here, and never treated as a clear. |
+| `unresolved_contact` | LFX One has a person with no v1 contact (often a manual entry), or whose email is held only by alternate email rows that are not verified or primary (lfx-self-serve-ops#1937). Not repairable here, and never treated as a clear. |
 | `ambiguous_contact` | The username or email matches more than one distinct live v1 contact. Nothing is written; an ambiguous username never falls back to email. Duplicate email rows for one contact are not ambiguous. |
 | `no_project_mapping` | No live `project.uid.*` mapping. |
 | `no_v1_record` | No live `salesforce-project__c` record in `v1-objects`. |

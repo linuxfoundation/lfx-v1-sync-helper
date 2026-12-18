@@ -917,6 +917,10 @@ func staffValueOrNone(v string) string {
 // project.service.ts), and such an email often has no v1 merged_user row;
 // clearing v1 in that case would silently drop the PCC assignment.
 //
+// An email that more than one live v1 contact holds is also unresolved
+// (lfx-self-serve-ops#1937): no contact is chosen, the field is omitted and
+// the v1 assignment survives.
+//
 // Resolution failures (DB errors) are returned as errors so the event is
 // aborted rather than acted on from a partial read.
 func resolveV1StaffSFID(ctx context.Context, log *slog.Logger, info *events.UserInfo, field string) (string, error) {
@@ -934,10 +938,10 @@ func resolveV1StaffSFID(ctx context.Context, log *slog.Logger, info *events.User
 	}
 	if email := strings.TrimSpace(info.Email); email != "" {
 		sfid, err := resolveV1UserSFIDByEmail(ctx, email)
-		if err != nil {
+		if err != nil && !errors.Is(err, errAmbiguousV1Contact) {
 			return "", fmt.Errorf("failed to resolve v1 user SFID by email: %w", err)
 		}
-		if sfid != "" {
+		if err == nil && sfid != "" {
 			return sfid, nil
 		}
 	}
