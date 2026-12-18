@@ -44,7 +44,7 @@ SELECT statement_timestamp() AS observed_at, NOT pg_is_in_recovery() AS is_prima
    'Name', COALESCE(c.mailing_list__c, ''), 'Category', COALESCE(c.type__c, ''),
    'Description', COALESCE(c.description__c, ''), 'CommitteeWebsite', COALESCE(c.committee_website__c, ''),
    'CommitteeID', COALESCE(c.committee_id, ''), 'EnableVoting', COALESCE(c.enable_voting__c, false),
-   'SSOGroupEnabled', COALESCE(c.sso_group_enabled, false), 'SSOGroupName', COALESCE(c.sso_group_name, ''),
+   'SSOGroupEnabled', COALESCE(c.sso_group_enabled, false),
    'BusinessEmailRequired', COALESCE(c.business_email_required__c, false),
    'MembersCanViewSocialListening', COALESCE(c.members_can_view_social_listening__c, false),
    'PublicEnabled', COALESCE(c.public_enabled, false), 'PublicName', COALESCE(c.public_name, ''),

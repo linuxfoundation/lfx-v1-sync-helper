@@ -320,8 +320,8 @@ comparison skips already-completed work without discarding pending changes.
 Deleted/missing records or absent/malformed flags do not
 change v2 settings; replica read failures are retried. Transient base failures
 also retry instead of acknowledging the settings change without processing it.
-Successful base bookkeeping and SSO-name writeback complete before settings
-sync, so a settings failure cannot bypass those steps.
+Successful base bookkeeping completes before settings sync, so a settings
+failure cannot bypass it.
 A v2 settings NotFound is INFO-logged and skipped; retries cannot create the
 missing settings record. Other settings failures continue to retry.
 

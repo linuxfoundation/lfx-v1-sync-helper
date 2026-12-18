@@ -293,7 +293,7 @@ func TestCommitteeCreateRecoveryFingerprintNormalization(t *testing.T) {
 	b := a
 	b.SSOGroupEnabled, b.PublicEnabled, b.EnableVoting, b.BusinessEmailRequired = ptr(false), ptr(false), ptr(false), ptr(false)
 	b.MembersCanViewSocialListening = ptr(false)
-	b.SSOGroupName, b.PublicName = "server-generated-name", "ignored-while-private"
+	b.PublicName = "ignored-while-private"
 	if committeeCreateFingerprint(a) != committeeCreateFingerprint(b) {
 		t.Fatal("documented defaults must compare equally")
 	}
