@@ -314,6 +314,13 @@ Boot ordering (`main.go`): NATS + `v1-objects` KV handle (the `v1-mappings` buck
 - **An empty `MailingList` or `JoinMode` is never sent to v1** (`mapV2DataToV1CommitteeUpdatePayload`). The v1 committee PATCH validates both before the handler runs, and one invalid field rejects the whole request. `MailingList` must be an email (422 code 601), and `JoinMode` must be one of `open | invite_only | application | closed` (422 code 606). v2 omits `mailing_list` for a committee that has none, and older committees have no `join_mode`, so each hit this. v1 reports one validation error at a time, so fixing one field can reveal the next.
   - The other empty committee text fields (`Description`, `CommitteeWebsite`, `ChatChannel`) pass v1 validation but are ignored (it only writes non-empty strings), so a v2 clear of those does not reach v1. A cleared mailing list or join mode also stays in v1.
 
+#### Committee join mode, v1 → v2
+
+- **Mapping:** v1 `join_mode` is mapped on create (`mapV1DataToCommitteeCreatePayload`) and update (`overlayV1CommitteeUpdatePayload`) only when it is one of `open | invite_only | application | closed` (`v1JoinMode`, trimmed, exact case). Empty, NULL or unknown values are not sent: on update the v2 value is kept, on create the service default applies. An unknown value would reject the whole v2 write.
+- **Full-replace seeding:** the committee-service base update replaces the record (only an absent charter is preserved), and the Goa client defaults an empty `join_mode` to `invite_only`. `mapV1DataToCommitteeUpdateBasePayload` therefore starts from every writable current field (`committeeBaseUpdateFromCurrent`, shared with the member backfill) and overlays v1 values. Before this, any v1 base edit reset v2 `join_mode` to `invite_only` and cleared `RequiresReview`, `Calendar`, `Repository`, `Scope`, `Deliverables` and `KeyDates`.
+- **Change detection:** `committeeBasesEqual` compares `JoinMode`, so a join_mode-only v1 edit updates v2. The other v2-only fields are still ignored for change detection but carried through on every write.
+- **No replay:** v1 `join_mode` changes made before this release do not reach v2 on their own. Re-save the committee in v1, or set the join mode in v2 (which syncs to v1).
+
 #### Committee voting enabled — lfx-self-serve-ops#946
 
 - **v2 → v1** (`syncCommitteeCreateToV1` / `mapV2DataToV1CommitteeUpdatePayload`): v2 `enable_voting` is sent as `EnableVoting`, on create and on update. Before this, v2 → v1 never sent it, so a committee created or edited in v2 kept v1's default `false`. v1 → v2 already maps `enable_voting__c` (`handlers_committees.go`).

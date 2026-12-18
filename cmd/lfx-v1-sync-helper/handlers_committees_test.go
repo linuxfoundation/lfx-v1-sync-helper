@@ -41,6 +41,10 @@ func TestCommitteeBasesEqual_BooleanOnlyDifferenceTriggersUpdate(t *testing.T) {
 			mut:  func(b *committeeservice.CommitteeBaseWithReadonlyAttributes) { b.Public = true },
 		},
 		{
+			name: "JoinMode differs",
+			mut:  func(b *committeeservice.CommitteeBaseWithReadonlyAttributes) { b.JoinMode = "closed" },
+		},
+		{
 			name: "MailingList differs",
 			mut: func(b *committeeservice.CommitteeBaseWithReadonlyAttributes) {
 				b.MailingList = sptr("list@example.org")
@@ -94,7 +98,7 @@ func TestCommitteeBasesEqual_BooleanOnlyDifferenceTriggersUpdate(t *testing.T) {
 
 // TestCommitteeBasesEqual_IgnoresNonSyncedFields verifies that
 // committeeBasesEqual does not report a difference for fields the sync does not
-// manage (RequiresReview, JoinMode, Repository, Scope, Deliverables,
+// manage (RequiresReview, Repository, Scope, Deliverables,
 // KeyDates, Calendar). Admin edits made directly in V2 to these fields must not
 // force redundant sync updates.
 func TestCommitteeBasesEqual_IgnoresNonSyncedFields(t *testing.T) {
@@ -104,14 +108,12 @@ func TestCommitteeBasesEqual_IgnoresNonSyncedFields(t *testing.T) {
 		Category:       sptr("Governance"),
 		RequiresReview: false,
 		ParentUID:      sptr(""),
-		JoinMode:       "open",
 	}
 	b := &committeeservice.CommitteeBaseWithReadonlyAttributes{
 		Name:           sptr("A"),
 		ProjectUID:     sptr("proj-uid"),
 		Category:       sptr("Governance"),
 		RequiresReview: true,                        // differs
-		JoinMode:       "closed",                    // differs
 		Repository:     sptr("https://git.example"), // differs
 	}
 	if !committeeBasesEqual(a, b) {

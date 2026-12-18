@@ -697,7 +697,7 @@ func mapV1DataToCommitteeCreatePayload(ctx context.Context, v1Data map[string]an
 	}
 
 	// Map governance fields (requires lfx-v2-committee-service >= v0.3.0 with PR #61 merged).
-	if joinMode, ok := v1Data["join_mode"].(string); ok && joinMode != "" {
+	if joinMode, ok := v1JoinMode(ctx, v1Data); ok {
 		payload.JoinMode = joinMode
 		logger.With("join_mode", joinMode).DebugContext(ctx, "mapped committee join mode field")
 	}
@@ -713,13 +713,42 @@ func mapV1DataToCommitteeCreatePayload(ctx context.Context, v1Data map[string]an
 	return payload, nil
 }
 
+// validCommitteeJoinModes are the join modes v1 and committee-service accept.
+var validCommitteeJoinModes = map[string]bool{
+	"open":        true,
+	"invite_only": true,
+	"application": true,
+	"closed":      true,
+}
+
+// v1JoinMode returns the v1 record's join_mode when it is one of
+// validCommitteeJoinModes. An empty, NULL, or unknown value returns false so
+// the caller keeps the v2 value (or the service default on create): committee-
+// service rejects an unknown join mode, which would fail the whole write.
+func v1JoinMode(ctx context.Context, v1Data map[string]any) (string, bool) {
+	raw, ok := v1Data["join_mode"].(string)
+	if !ok {
+		return "", false
+	}
+	joinMode := strings.TrimSpace(raw)
+	if !validCommitteeJoinModes[joinMode] {
+		if joinMode != "" {
+			logger.With("join_mode", joinMode).DebugContext(ctx, "ignoring unknown v1 committee join mode")
+		}
+		return "", false
+	}
+	return joinMode, true
+}
+
 // mapV1DataToCommitteeUpdateBasePayload converts v1 committee data to an
-// UpdateCommitteeBasePayload. The payload is seeded from currentBase so that
-// V1 fields absent from v1Data preserve the current V2 values instead of being
-// overwritten with Go zero values (particularly important for plain-bool payload
-// fields like EnableVoting, SsoGroupEnabled, and Public: their zero value `false`
-// would silently clobber a current V2 `true` whenever another unrelated field
-// change triggered the update).
+// UpdateCommitteeBasePayload. The committee-service base update replaces the
+// whole record (only an absent charter is preserved), so the payload starts
+// from every writable field of currentBase (committeeBaseUpdateFromCurrent) and
+// V1 values are overlaid on top. V1 fields absent from v1Data therefore keep
+// their current V2 values instead of Go zero values (plain bools such as
+// EnableVoting would clobber a V2 `true`), and v2-only fields (JoinMode when v1
+// has none, RequiresReview, Calendar, Repository, Scope, Deliverables,
+// KeyDates) are not reset or cleared by an unrelated v1 edit.
 func mapV1DataToCommitteeUpdateBasePayload(ctx context.Context, committeeUID string, v1Data map[string]any, currentBase *committeeservice.CommitteeBaseWithReadonlyAttributes) (*committeeservice.UpdateCommitteeBasePayload, error) {
 	// Extract required fields.
 	name := ""
@@ -750,12 +779,14 @@ func mapV1DataToCommitteeUpdateBasePayload(ctx context.Context, committeeUID str
 		return nil, fmt.Errorf("missing required fields: name=%q, projectUID=%q", name, projectUID)
 	}
 
-	payload := &committeeservice.UpdateCommitteeBasePayload{
-		UID:        &committeeUID,
-		Name:       name,
-		ProjectUID: projectUID,
+	var payload *committeeservice.UpdateCommitteeBasePayload
+	if currentBase != nil {
+		payload = committeeBaseUpdateFromCurrent(committeeUID, currentBase)
+	} else {
+		payload = &committeeservice.UpdateCommitteeBasePayload{UID: &committeeUID}
 	}
-	seedCommitteeUpdateFromCurrentBase(payload, currentBase)
+	payload.Name = name
+	payload.ProjectUID = projectUID
 	if _, present := v1Data["committee_id"]; present {
 		parentUID, err := resolveV1CommitteeParentUID(ctx, v1Data)
 		if err != nil {
@@ -853,6 +884,26 @@ func seedCommitteeUpdateFromCurrentBase(payload *committeeservice.UpdateCommitte
 	payload.ExternalSources = currentBase.ExternalSources
 }
 
+// committeeBaseUpdateFromCurrent copies every writable field of the current
+// base: the base update replaces the whole record, so an omitted field would
+// be cleared. An absent charter is the one field the service preserves.
+func committeeBaseUpdateFromCurrent(uid string, base *committeeservice.CommitteeBaseWithReadonlyAttributes) *committeeservice.UpdateCommitteeBasePayload {
+	payload := &committeeservice.UpdateCommitteeBasePayload{
+		UID:            &uid,
+		ProjectUID:     stringPtrToString(base.ProjectUID),
+		Name:           stringPtrToString(base.Name),
+		RequiresReview: base.RequiresReview,
+		Calendar:       base.Calendar,
+		JoinMode:       base.JoinMode,
+		Repository:     base.Repository,
+		Scope:          base.Scope,
+		Deliverables:   base.Deliverables,
+		KeyDates:       base.KeyDates,
+	}
+	seedCommitteeUpdateFromCurrentBase(payload, base)
+	return payload
+}
+
 // overlayV1CommitteeUpdatePayload overlays V1 values on top of payload for every
 // field the sync manages. Each guard leaves the pre-seeded value in place when the
 // V1 key is absent, empty, or invalid. name is the required committee name already
@@ -896,7 +947,11 @@ func overlayV1CommitteeUpdatePayload(ctx context.Context, payload *committeeserv
 	// update is a no-op.
 
 	// Map governance fields (requires lfx-v2-committee-service >= v0.3.0 with PR #61 merged).
-	// Note: JoinMode is not available on UpdateCommitteeBasePayload.
+	// An empty, NULL, or unknown v1 join_mode keeps the seeded v2 value.
+	if joinMode, ok := v1JoinMode(ctx, v1Data); ok {
+		payload.JoinMode = joinMode
+		logger.With("join_mode", joinMode).DebugContext(ctx, "mapped committee join mode field for update")
+	}
 	if mailingListEmail, ok := v1Data["mailing_list_email"].(string); ok && mailingListEmail != "" {
 		payload.MailingList = &mailingListEmail
 		logger.With("mailing_list_email", mailingListEmail).DebugContext(ctx, "mapped committee mailing list email field for update")

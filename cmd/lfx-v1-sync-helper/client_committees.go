@@ -144,13 +144,15 @@ func committeeBaseFromUpdatePayload(uid *string, payload *committeeservice.Updat
 		SsoGroupEnabled: payload.SsoGroupEnabled,
 		Public:          payload.Public,
 		ParentUID:       payload.ParentUID,
+		JoinMode:        payload.JoinMode,
 	}
 }
 
 // committeeBasesEqual compares two CommitteeBaseWithReadonlyAttributes objects across
 // every field the V1→V2 sync writes. Fields not managed by the sync (e.g. RequiresReview,
-// JoinMode, Repository, Scope, Deliverables, KeyDates, Calendar) are ignored
-// so that admin edits made in V2 do not force redundant updates.
+// Repository, Scope, Deliverables, KeyDates, Calendar) are ignored so that admin
+// edits made in V2 do not force redundant updates; the update payload still
+// carries their current values (committeeBaseUpdateFromCurrent).
 func committeeBasesEqual(a, b *committeeservice.CommitteeBaseWithReadonlyAttributes) bool {
 	return stringPtrToString(a.Name) == stringPtrToString(b.Name) &&
 		stringPtrToString(a.ProjectUID) == stringPtrToString(b.ProjectUID) &&
@@ -161,6 +163,7 @@ func committeeBasesEqual(a, b *committeeservice.CommitteeBaseWithReadonlyAttribu
 		stringPtrToString(a.ChatChannel) == stringPtrToString(b.ChatChannel) &&
 		stringPtrToString(a.DisplayName) == stringPtrToString(b.DisplayName) &&
 		stringPtrToString(a.ParentUID) == stringPtrToString(b.ParentUID) &&
+		a.JoinMode == b.JoinMode &&
 		a.EnableVoting == b.EnableVoting &&
 		a.SsoGroupEnabled == b.SsoGroupEnabled &&
 		a.Public == b.Public
