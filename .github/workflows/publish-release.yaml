@@ -298,3 +298,19 @@ jobs:
             -f source_repo="${GITHUB_REPOSITORY}" \
             -f source_run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             -f release_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
+
+          # gh workflow run returns once the dispatch is accepted, so this job
+          # cannot see whether the bump PR was opened. Point the release
+          # summary at where to check and how to recover.
+          argocd="${GITHUB_SERVER_URL}/linuxfoundation/lfx-v2-argocd"
+          {
+            echo "### ArgoCD version bump dispatched"
+            echo ""
+            echo "Requested a prod bump of \`lfx-v1-sync-helper\` to \`${APP_VERSION}\`. This job does not wait for it."
+            echo ""
+            echo "- Bump run: ${argocd}/actions/workflows/create-version-bump-pr.yml"
+            echo "- Bump PR (branch \`bump/lfx-v1-sync-helper-${APP_VERSION}\`): ${argocd}/pulls?q=is%3Apr+head%3Abump%2Flfx-v1-sync-helper-${APP_VERSION}"
+            echo ""
+            echo "If the run failed or no PR appears, re-run this job, or bump \`targetRevision\` in \`apps/prod/lfx-v2-applications.yaml\` by hand."
+            echo "A hand bump is a prod promotion like the automated one: follow the project staff sync freeze in ${argocd}/blob/main/docs/agent-guidance/project-staff-sync-rollout.md before merging it."
+          } >>"${GITHUB_STEP_SUMMARY}"
