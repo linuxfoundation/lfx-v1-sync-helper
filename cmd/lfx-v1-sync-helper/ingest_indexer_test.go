@@ -97,7 +97,7 @@ func TestCommitteeUpdateClearVsOmit(t *testing.T) {
 			"mailing_list": "", "mailing_list_email": "list@example.invalid",
 		}, map[string]any{"MailingList": "list@example.invalid"}},
 		{"non-empty values", map[string]any{"description": "new", "category": "Newsletter"}, map[string]any{"Description": "new", "Category": "Newsletter"}},
-		{"generated SSO name passes through", map[string]any{"sso_group_name": "project-committee"}, map[string]any{"SSOGroupName": "project-committee"}},
+		{"v2 SSO name is never sent (v1 owns sso_group_name)", map[string]any{"sso_group_name": "project-committee"}, map[string]any{}},
 		{"v2 mailing list key", map[string]any{"mailing_list": "list@example.invalid"}, map[string]any{"MailingList": "list@example.invalid"}},
 		{"null omitted", map[string]any{"description": nil}, map[string]any{}},
 		{"partial payload does not infer clears", map[string]any{
@@ -648,6 +648,24 @@ func TestMapV2DataToV1ProjectUpdatePayload_IsFoundationSwitchesProjectType(t *te
 				t.Fatalf("ProjectType = %v, want %v", got.ProjectType, tt.wantProject)
 			}
 		})
+	}
+}
+
+func TestV2CommitteeCreateOmitsSSOGroupName(t *testing.T) {
+	h := setupSyncTest(t, 201, `{"ID":"a0a000000000002AAA"}`)
+	data := map[string]any{"name": "Committee", "category": "Other", "sso_group_enabled": true, "sso_group_name": "v2-generated-name"}
+	if err := syncCommitteeCreateToV1(t.Context(), "00000000-0000-4000-8000-0000000000c1", "project-a", data); err != nil {
+		t.Fatal(err)
+	}
+	requests := h.recordedRequests()
+	if len(requests) != 1 {
+		t.Fatalf("v1 create requests = %+v", requests)
+	}
+	if got, ok := requests[0].Body["SSOGroupName"]; ok {
+		t.Errorf("SSOGroupName = %v sent on create; v1 generates its own", got)
+	}
+	if got := requests[0].Body["SSOGroupEnabled"]; got != true {
+		t.Errorf("SSOGroupEnabled = %v, want true", got)
 	}
 }
 

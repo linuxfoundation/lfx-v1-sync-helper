@@ -563,6 +563,11 @@ func TestSyncCommitteeMemberUpdateToV1Role(t *testing.T) {
 			wantBody: map[string]any{"Role": v1NoRole, "RoleStartDate": "", "RoleEndDate": ""},
 		},
 		{
+			name:     "Technical Lead is sent unchanged",
+			data:     map[string]any{"role": map[string]any{"name": "Technical Lead", "start_date": "2026-01-01"}},
+			wantBody: map[string]any{"Role": "Technical Lead", "RoleStartDate": "2026-01-01", "RoleEndDate": ""},
+		},
+		{
 			name:     "legacy string role omits role dates",
 			data:     map[string]any{"role": "Chair"},
 			wantBody: map[string]any{"Role": "Chair"},
@@ -653,6 +658,8 @@ func TestV1RoleFromV2EventData(t *testing.T) {
 			map[string]any{"role": map[string]any{"name": "Chair", "start_date": nil, "end_date": nil}},
 			"Chair", strPtr(""), strPtr(""), true,
 		},
+		{"legacy string Technical Lead", map[string]any{"role": "Technical Lead"}, "Technical Lead", nil, nil, true},
+		{"structured Technical Lead", map[string]any{"role": map[string]any{"name": "Technical Lead"}}, "Technical Lead", strPtr(""), strPtr(""), true},
 		{"structured name is trimmed", map[string]any{"role": map[string]any{"name": " Chair "}}, "Chair", strPtr(""), strPtr(""), true},
 		{"structured empty name", map[string]any{"role": map[string]any{"name": ""}}, v1NoRole, strPtr(""), strPtr(""), true},
 		{"structured missing name", map[string]any{"role": map[string]any{"start_date": "2026-01-01"}}, "", nil, nil, false},

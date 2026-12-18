@@ -146,8 +146,9 @@ read-only recovery instead of POSTing again. Automatic adoption requires exactly
 one same-project/name candidate, created by this helper during the recorded
 65-second create window, unchanged since creation, not deleted, with **no member
 history**, and with a matching normalized original payload (including parent,
-visibility, voting and business-email fields). Known server-derived SSO/public
-name semantics and false boolean defaults are normalized, not fuzzy-scored.
+visibility, voting and business-email fields). Known server-derived public-name
+semantics and false boolean defaults are normalized, not fuzzy-scored; the
+server-generated SSO name is not part of the payload.
 Missing/unavailable snapshots remain retryable; replica snapshots cannot authorize
 creation or recovery. A genuinely pre-existing group, competing name owner,
 changed request, unknown attempt format or unverifiable candidate requires manual
@@ -320,8 +321,8 @@ comparison skips already-completed work without discarding pending changes.
 Deleted/missing records or absent/malformed flags do not
 change v2 settings; replica read failures are retried. Transient base failures
 also retry instead of acknowledging the settings change without processing it.
-Successful base bookkeeping and SSO-name writeback complete before settings
-sync, so a settings failure cannot bypass those steps.
+Successful base bookkeeping completes before settings sync, so a settings
+failure cannot bypass it.
 A v2 settings NotFound is INFO-logged and skipped; retries cannot create the
 missing settings record. Other settings failures continue to retry.
 

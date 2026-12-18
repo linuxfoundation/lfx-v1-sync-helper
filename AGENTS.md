@@ -229,6 +229,12 @@ Boot ordering (`main.go`): NATS + `v1-objects` KV handle (the `v1-mappings` buck
 - **Why both sides:** the create writes its claim before re-reading the row, and the WAL marks the row deleted before the delete handler reads the claim, so at least one side sees the other. The create-side read alone leaves the POST window open; the delete-side check alone misses a create that has not claimed yet.
 - **Limits:** the delete waits about 12 s in all (NAK delays 2 s and 10 s, `MaxDeliver` 3). A create that keeps its claim longer (an ambiguous outcome keeps it for 10m) outlasts the wait: the last NAK drops the delete, `kvMessageHandler` ERROR-logs "v1-objects KV retries exhausted", and the member is left for manual reconciliation. If the `v1-objects` bucket served direct gets from a lagging replica the create-side read could miss a fresh delete marker; the delete-side check still covers that case while the claim is fresh.
 
+#### Committee member role names
+
+- **v1 → v2** (`mapV1DataToCommitteeMember{Create,Update}Payload` → `mapRoleNameToValidValue`, `handlers_committees.go`): an empty or absent `role__c` leaves the role unset. Otherwise `role__c` is kept only when it is in `allowedRoleNames` (exact, case-sensitive match, untrimmed); any other value maps to `"None"` with a WARN (`role name value not in allowed list, using fallback`).
+- `allowedRoleNames` mirrors `committeeRoleNameEnum` in `linuxfoundation/lfx-v2-committee-service` (`cmd/committee-api/design/type.go`). Keep the two in step: a v1 role missing from the list reaches v2 as `"None"`, and any later v2 update event for that member (an edit, or a committee-service re-index) PATCHes v1 with `"None"`, erasing the v1 role. `"Technical Lead"` was missing until it was added here; members already synced as `"None"` keep that value until their v1 row is edited again (no backfill repairs them yet). `"Counsel"` was removed from the list because committee-service no longer accepts it; a v1 `"Counsel"` role reaches v2 as `"None"`, matching committee-service's own migration of that role. As with any other role outside the list, the next v2 update event for such a member PATCHes v1 with `"None"`, so the v1 `"Counsel"` role is removed too; this is intended.
+- **v2 → v1** (`v1RoleFromV2EventData`, `ingest_indexer.go`): the v2 role name is sent with no allowlist. A structured role's name is trimmed, and an empty one is sent as `"None"`; a legacy string role is sent as is.
+
 #### Committee member voting status — lfx-self-serve#4079
 
 - **"No voting status" is normalized at both sync boundaries** (`voting_status.go`). v2 represents it as an empty status. v1 may hold `""` or a legacy `"None"`, but v1 project-service POST/PATCH only accept `Alternate Voting Rep | Observer | Voting Rep | Emeritus` (`"None"` → 422) and cannot clear the field. An omitted status gets a v1-side default.
@@ -291,7 +297,6 @@ Boot ordering (`main.go`): NATS + `v1-objects` KV handle (the `v1-mappings` buck
   | `CommitteeID` | `committee_id` | `"NONE"` (no parent, stored as `""`) equals NULL/`""` and differs from a set parent; an SFID compares 15/18-char normalized. |
   | `ChatChannel` | `chat_channel` | `"NONE"` (empty/absent in v2, stored as `""`) equals NULL/`""`; a value is exact. |
   | `SSOGroupEnabled` | `sso_group_enabled` | Bool, NULL = false. `true` with an empty v1 `sso_group_name` differs (v1 would generate one). |
-  | `SSOGroupName` | `sso_group_name` | Sent only when non-empty; exact. |
   | `EnableVoting` | `enable_voting__c` | Bool, NULL = false. Not compared when nil (held by the member backfill, or a partial event). |
   | `PublicEnabled` | `public_enabled` | Bool, NULL = false. |
   | `PublicName` | `public_name` | `PublicEnabled` false: v1 clears it, so it must be NULL/`""` (any `PublicName` is ignored). `PublicEnabled` true: `PublicName` exact when sent, otherwise v1 must be non-empty (v1 fills an empty one with the name). `PublicEnabled` omitted: same as true for a committee v1 holds as public; a sent `PublicName` is compared exactly. |
@@ -300,7 +305,7 @@ Boot ordering (`main.go`): NATS + `v1-objects` KV handle (the `v1-mappings` buck
   | `BusinessEmailRequired`, `MembersCanViewSocialListening` | — | Never set on this path; reported as a difference if a future caller sets them. |
 - **Fallback:** a KV error, a missing/soft-deleted/undecodable record, an unavailable `v1KV`, a record whose `sfid` or `project_name__c` does not match the mapping, or an absent/mistyped column all PATCH as before. A read failure never drops an update.
 - **Replica lag:** every committee base PATCH from `syncCommitteeUpdateToV1` first writes a unix timestamp to `pending.v2_to_v1.update.committee.<uid>` in the shared mapping store (`recordV1CommitteeWrite`), before the request so unknown outcomes count. Only this path writes it, apart from that invalidation. While it is within `v1CommitteeWriteFreshness` (5m, `v1StaffWriteFreshness`) the check is bypassed and the PATCH is sent; an unreadable or unparseable record also PATCHes. A failed record write returns an error (redelivery) instead of PATCHing untracked. After a successful PATCH the record becomes `<ts>:<sha256 of the PATCH body>` (`confirmV1Write`, a revision-checked `Update` that keeps the pre-request timestamp, so a slower request never overwrites a newer attempt's record). Within the window, an event whose PATCH body hashes the same as the confirmed one is skipped: v1 already accepted that exact body. Without this, each event of a bulk member import would bypass the check, PATCH and renew the window. A failed or unknown-outcome PATCH stays unconfirmed, so its redelivery PATCHes again. Every v1-originated committee change processed by `handleCommitteeUpdate` (not this service's own WAL echo, which `shouldSkipSync` drops) first calls `invalidateV1CommitteeWriteConfirmation`: a recent record is rewritten to its timestamp alone with a revision-checked `Update`, so the guard still applies, an in-flight confirmation fails, and after v2→v1 B and v1→v2 C a v2 rename back to B is not skipped on the hash. Absent, stale and unparseable records are left alone; a store error redelivers the v1 event. The invalidation is deliberately conservative: any v1 committee event processed within the window (a redelivery, a Meltano re-emit, or an unrelated v1 edit) drops the hash, which costs at most one extra, harmless PATCH, and v1 committee events interleaved with a bulk member import lose that import's hash skip until the next confirmed PATCH. The member guard records timestamps only (no hash), unchanged. The same cross-pod caveat as the member guard applies: two events for the same committee handled at once on different pods can still skip a revert.
-- **Not covered:** the SSO-name writeback after a v1→v2 create (`handlers_committees.go`) and the settings PATCH (`committee_settings_sync.go`) still PATCH unconditionally and record no timestamp. Neither can make a base PATCH look like a false no-op: the settings fields are not compared, and the SSO name is a fixed v2 identifier that the base event also carries.
+- **Not covered:** the settings PATCH (`committee_settings_sync.go`) still PATCHes unconditionally and records no timestamp. It cannot make a base PATCH look like a false no-op, because the settings fields are not compared. `sso_group_name` is never sent or compared (see "Committee SSO group name").
 - **Settings hold:** unchanged. `v1EnableVotingForCommittee` and `committeeSettingHeld` still run before the check, so a held `EnableVoting` is neither sent nor compared.
 
 #### Committee public visibility — lfx-self-serve-ops#945
@@ -314,6 +319,16 @@ Boot ordering (`main.go`): NATS + `v1-objects` KV handle (the `v1-mappings` buck
 - **An empty `MailingList` or `JoinMode` is never sent to v1** (`mapV2DataToV1CommitteeUpdatePayload`). The v1 committee PATCH validates both before the handler runs, and one invalid field rejects the whole request. `MailingList` must be an email (422 code 601), and `JoinMode` must be one of `open | invite_only | application | closed` (422 code 606). v2 omits `mailing_list` for a committee that has none, and older committees have no `join_mode`, so each hit this. v1 reports one validation error at a time, so fixing one field can reveal the next.
   - The other empty committee text fields (`Description`, `CommitteeWebsite`, `ChatChannel`) pass v1 validation but are ignored (it only writes non-empty strings), so a v2 clear of those does not reach v1. A cleared mailing list or join mode also stays in v1.
 
+#### Committee join mode, v1 → v2
+
+- **Mapping:** v1 `join_mode` is mapped on create (`mapV1DataToCommitteeCreatePayload`) and update (`overlayV1CommitteeUpdatePayload`) only when it is one of `open | invite_only | application | closed` (`v1JoinMode`, trimmed, exact case). Empty, NULL or unknown values are not sent: on update the v2 value is kept, on create the service default applies. An unknown value would reject the whole v2 write.
+- **Full-replace seeding:** the committee-service base update replaces the record (only an absent charter is preserved), and the Goa client defaults an empty `join_mode` to `invite_only`. `mapV1DataToCommitteeUpdateBasePayload` therefore starts from every writable current field (`committeeBaseUpdateFromCurrent`, shared with the member backfill) and overlays v1 values. Before this, any v1 base edit reset v2 `join_mode` to `invite_only` and cleared `RequiresReview`, `Calendar`, `Repository`, `Scope`, `Deliverables` and `KeyDates`. A v2 committee with no join mode still gets `invite_only` when another field triggers an update, because the client cannot send an empty value.
+- **Change detection:** `committeeBasesEqual` compares `JoinMode`, so a join_mode-only v1 edit updates v2. The other v2-only fields are still ignored for change detection but carried through on every write.
+- **Unknown values:** an unknown v1 value (e.g. `Open`) is logged at WARN with the committee `sfid` and ignored.
+- **Rollout:** v1 now overwrites v2 `join_mode` on every v1 committee event. Committees whose v2 join mode never reached v1 (e.g. a v2 → v1 PATCH rejected for an empty mailing list before #945) would be reverted to the v1 value by the next v1 edit or redelivery. Compare v1 and v2 `join_mode` and reconcile intentional differences before deploying.
+- **Race:** as for the other base fields, a v1 event already in flight when a v2 join_mode change is synced to v1 can write the old value to v2 after the v2 → v1 PATCH lands; both echoes are suppressed, so v1 and v2 stay different until the next edit on either side.
+- **No replay:** v1 `join_mode` changes made before this release do not reach v2 on their own. Re-save the committee in v1, or set the join mode in v2 (which syncs to v1).
+
 #### Committee voting enabled — lfx-self-serve-ops#946
 
 - **v2 → v1** (`syncCommitteeCreateToV1` / `mapV2DataToV1CommitteeUpdatePayload`): v2 `enable_voting` is sent as `EnableVoting`, on create and on update. Before this, v2 → v1 never sent it, so a committee created or edited in v2 kept v1's default `false`. v1 → v2 already maps `enable_voting__c` (`handlers_committees.go`).
@@ -326,6 +341,13 @@ Boot ordering (`main.go`): NATS + `v1-objects` KV handle (the `v1-mappings` buck
   - Explicit `true` and `false` are preserved. Absent, null, or malformed values are omitted so partial/legacy events cannot change the v1 setting. Full committee snapshots always carry the boolean.
   - This does not automatically repair existing drift. Confirm the last deliberate edit and intended setting before reconciliation; timestamps alone are not a source-of-truth signal because sync writes update them. Reconcile v1-authoritative mismatches before deploying, since subsequent v2 updates will now send the flag.
 
+#### Committee SSO group name: v1 owns `sso_group_name`
+
+- **v1 generates and owns `sso_group_name`.** project-management ignores `SSOGroupName` on committee create and PATCH. It sets the column itself, to a slug of the project slug and committee name (with a numeric suffix when taken), on create with SSO enabled, and on any PATCH that sends `SSOGroupEnabled` true while the stored name is empty (even when SSO was already on). It never changes an existing name, so a manually set v1 name stays. Consumers (Auth0) read the name from v1.
+- **The sync never sends v2's generated name to v1.** `projectServiceCommitteeCreate` and `projectServiceCommitteeUpdate` have no `SSOGroupName` field, so neither the v2 → v1 create/update nor any other caller can send it. The v1 → v2 handler (`handleCommitteeUpdate`) no longer PATCHes v2's name back after a create or update. Before this, those requests changed only timestamps, and because v1 never took the name, the committee no-op check (`committeePatchDiffs`) saw `SSOGroupName` differ on every committee event, so each re-index (including the one on every member create or delete) PATCHed v1.
+- `sso_group_enabled` still syncs both ways (lfx-self-serve-ops#1251).
+- **v1 and v2 names can differ** (v1's slug, or a manual v1 name, against committee-service's generated name). v2 cannot hold v1's name until committee-service accepts `sso_group_name` on update, which is needed before consumers read SSO names from v2.
+
 #### Committee business email required — lfx-self-serve-ops#1253
 
 - **v1 → v2:** create maps `business_email_required__c` as before; existing committees also call
@@ -337,9 +359,9 @@ Boot ordering (`main.go`): NATS + `v1-objects` KV handle (the `v1-mappings` buck
   absent/null flag, preventing base or settings retries from reverting a newer rename. Echo suppression uses the
   original WAL message's editor only: a refreshed service-authored row may retain a pending human rename after a
   settings-only PATCH. Normal base comparison determines completed work; a matching base is a no-op while pending
-  settings work still completes (e.g. after SSO-name writeback).
+  settings work still completes.
   Transient base read/update failures NACK the WAL event instead of losing the pending settings change.
-  Successful base mapping and SSO-name writeback complete before the independently retryable settings update.
+  Successful base mapping completes before the independently retryable settings update.
   A v2 settings NotFound is logged at INFO and skipped rather than retried; creating a missing settings record is
   separate repair work. Other settings errors still retry.
 - **v2 → v1:** create fetches current v2 settings before the v1 POST and sends explicit `BusinessEmailRequired`.

@@ -43,7 +43,7 @@ func validateCommitteeCreatePayload(ctx context.Context, uid, projectSFID, expec
 	payload := projectServiceCommitteeCreate{
 		Name: text(base.Name), Category: mapV2CategoryToV1(text(base.Category)), Description: text(base.Description),
 		Website: text(base.Website), MailingList: text(base.MailingList), ChatChannel: text(base.ChatChannel),
-		SSOGroupName: text(base.SsoGroupName), JoinMode: base.JoinMode, PublicName: text(base.DisplayName),
+		JoinMode: base.JoinMode, PublicName: text(base.DisplayName),
 		EnableVoting: &base.EnableVoting, PublicEnabled: &base.Public, SSOGroupEnabled: &base.SsoGroupEnabled,
 	}
 	parent, err := resolveV2CommitteeParentSFID(ctx, projectSFID, map[string]any{"parent_uid": text(base.ParentUID)}, false)

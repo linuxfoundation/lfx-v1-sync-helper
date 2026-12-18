@@ -274,7 +274,7 @@ func TestSettingsHoldKeepsV2EnableVotingOnV1BaseUpdate(t *testing.T) {
 				},
 			}
 			v1Data := map[string]any{"sfid": "a0a000000000002AAA", "mailing_list__c": "Committee", "project_name__c": "a0a000000000001AAA", "type__c": "Other", "enable_voting__c": true}
-			mutated, _, err := updateCommittee(t.Context(), "00000000-0000-4000-8000-0000000000c1", v1Data, "")
+			mutated, err := updateCommittee(t.Context(), "00000000-0000-4000-8000-0000000000c1", v1Data, "")
 			if err != nil {
 				t.Fatal(err)
 			}
