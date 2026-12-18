@@ -60,9 +60,9 @@ func createCommittee(ctx context.Context, payload *committeeservice.CreateCommit
 // merging V1 fields on top (V1 wins where present; current values are preserved for
 // absent V1 keys), and calling UpdateCommitteeBase only when a synced field differs.
 //
-// The mapper is called with currentBase as the default seed so that absent V1 keys
-// do not clobber existing V2 values with the Go zero value for plain-bool payload
-// fields (EnableVoting, SsoGroupEnabled, Public).
+// The mapper builds the payload from every writable field of currentBase
+// (committeeBaseUpdateFromCurrent), because the base update is a full replace, so
+// absent V1 keys and v2-only fields keep their current V2 values.
 //
 // Returns mutated=true iff UpdateCommitteeBase was actually issued. When the
 // mapped state matches the current V2 base the API call is skipped and

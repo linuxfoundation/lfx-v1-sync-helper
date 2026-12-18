@@ -733,7 +733,8 @@ func v1JoinMode(ctx context.Context, v1Data map[string]any) (string, bool) {
 	joinMode := strings.TrimSpace(raw)
 	if !validCommitteeJoinModes[joinMode] {
 		if joinMode != "" {
-			logger.With("join_mode", joinMode).DebugContext(ctx, "ignoring unknown v1 committee join mode")
+			sfid, _ := v1Data["sfid"].(string)
+			logger.With("join_mode", joinMode, "sfid", sfid).WarnContext(ctx, "ignoring unknown v1 committee join mode")
 		}
 		return "", false
 	}
