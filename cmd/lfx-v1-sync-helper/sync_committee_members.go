@@ -447,6 +447,9 @@ func syncUnmappedCommitteeMember(ctx context.Context, member *committeeservice.C
 	}
 
 	if dryRun {
+		if _, err := resolveCommitteeMemberCreateContact(ctx, email); err != nil {
+			return memberFail("create", err)
+		}
 		return memberSyncOutcome{Outcome: memberSyncWouldCreate}
 	}
 	if err := syncCommitteeMemberCreateToV1(ctx, memberUID, committeeUID, projectSFID, committeeSFID, nil); err != nil {

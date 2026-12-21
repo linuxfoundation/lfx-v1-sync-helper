@@ -145,6 +145,8 @@ Payload: <email>
 - Lookups query `salesforce.merged_user` and `salesforce.alternate_email__c` directly with case-insensitive, whitespace-trimmed matching
 - If a username/email does not resolve to a live (non-deleted) record, the lookup returns an empty string (miss)
 - Callers send raw UTF-8 usernames and emails; the service normalizes (trim, lowercase, NFC) internally
+- `by_email` matches only live alternate email rows that are verified or flagged primary. An address held only by unverified, non-primary rows returns an empty string (lfx-self-serve-ops#1937)
+- If more than one live contact holds the address, `by_email` returns an empty string: no contact is chosen
 
 ### User meeting-invite e-mail lookup API
 

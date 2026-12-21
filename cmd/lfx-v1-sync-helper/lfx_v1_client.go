@@ -324,8 +324,11 @@ func lookupUserByUsername(ctx context.Context, username string) (*V1User, string
 var lookupUserByUsernameForACS = lookupUserByUsername
 
 // ResolveV1UserSFIDByEmail looks up a v1 user SFID by email live in the v1
-// platform database (matching any active alternate email address).
-// Returns (sfid, nil) on success, ("", nil) on miss, or ("", error) on failure.
+// platform database. Only live alternate email rows that are verified or
+// flagged primary match, and the address must belong to exactly one contact.
+// Returns (sfid, nil) on success, ("", nil) on miss, an error wrapping
+// errAmbiguousV1Contact when more than one live contact holds the
+// address, or ("", error) on failure (lfx-self-serve-ops#1937).
 func ResolveV1UserSFIDByEmail(ctx context.Context, email string) (string, error) {
 	return dbResolveUserSFIDByEmail(ctx, email)
 }
