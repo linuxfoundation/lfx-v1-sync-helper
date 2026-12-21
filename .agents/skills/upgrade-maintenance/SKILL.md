@@ -284,15 +284,15 @@ Prod has **no image updater** — nothing ships until pins are bumped:
 2. The release run's `notify-argocd-version-bump` job asks `lfx-v2-argocd`
    to open `Bump LFX v1 Sync Helper to vX.Y.Z`, which moves the prod chart
    `targetRevision` in `apps/prod/lfx-v2-applications.yaml`. Do not open a
-   second chart bump. Review that PR and merge it under the project staff sync
-   freeze (`docs/agent-guidance/project-staff-sync-rollout.md` in
-   `lfx-v2-argocd`). Open the chart bump by hand only if no PR appears; the
-   job summary links the argocd bump runs to check.
+   second chart bump. If the change depends on another repo's enum addition
+   (Step 2.4), confirm that repo's release was deployed **before** merging.
+   Then review that PR and merge it under the project staff sync freeze
+   (`docs/agent-guidance/project-staff-sync-rollout.md` in `lfx-v2-argocd`).
+   Open the chart bump by hand only if no PR appears; the job summary links
+   the argocd bump runs to check.
 3. The chart bump moves only the images that follow the chart `appVersion`
    (app, mapping API, DynamoDB stream consumer, Meltano CronJobs). If the
    change also needs a separately pinned image (wal-listener in
    `values/prod/lfx-v1-sync-helper.yaml`, or a Job image under `manifests/`),
    open a separate manual PR for it, and say in its summary which version it
    promotes and which Step 3.2 PR or release notes it follows.
-4. If the change depends on another repo's enum addition (Step 2.4), confirm
-   that repo's release was deployed **first**.
