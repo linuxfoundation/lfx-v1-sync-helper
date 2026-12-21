@@ -85,9 +85,10 @@ func setupMemberLifecycle(t *testing.T) *syncTestHarness {
 	readMemberCleanupState = func(_ context.Context, result *memberCreateResult) (memberCleanupState, error) {
 		return memberCleanupState{Primary: true, Rows: []memberCleanupRow{{ID: result.RecordID, CommitteeID: result.CommitteeSFID, ContactID: result.MemberID}}}, nil
 	}
-	origResolve := resolveV1UserSFIDByEmailFn
-	t.Cleanup(func() { resolveV1UserSFIDByEmailFn = origResolve })
+	origResolve, origHeld := resolveV1UserSFIDByEmailFn, v1EmailHeldByAnyRowFn
+	t.Cleanup(func() { resolveV1UserSFIDByEmailFn, v1EmailHeldByAnyRowFn = origResolve, origHeld })
 	resolveV1UserSFIDByEmailFn = func(context.Context, string) (string, error) { return "", nil }
+	v1EmailHeldByAnyRowFn = func(context.Context, string) (bool, error) { return false, nil }
 	fetchMemberForCreate = func(context.Context, string, string) (*committeeservice.CommitteeMemberFullWithReadonlyAttributes, string, error) {
 		return &committeeservice.CommitteeMemberFullWithReadonlyAttributes{
 			UID: ptr("00000000-0000-4000-8000-0000000000e1"), CommitteeUID: ptr("00000000-0000-4000-8000-0000000000c1"), Email: ptr("current@example.com"),

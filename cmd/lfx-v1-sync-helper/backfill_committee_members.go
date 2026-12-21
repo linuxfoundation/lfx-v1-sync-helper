@@ -1452,26 +1452,6 @@ func setCommitteeBusinessEmailRequired(ctx context.Context, uid string, value, f
 	return nil
 }
 
-// committeeBaseUpdateFromCurrent copies every writable field of the current
-// base: the base update replaces the whole record, so an omitted field would
-// be cleared. An absent charter is the one field the service preserves.
-func committeeBaseUpdateFromCurrent(uid string, base *committeeservice.CommitteeBaseWithReadonlyAttributes) *committeeservice.UpdateCommitteeBasePayload {
-	payload := &committeeservice.UpdateCommitteeBasePayload{
-		UID:            &uid,
-		ProjectUID:     stringPtrToString(base.ProjectUID),
-		Name:           stringPtrToString(base.Name),
-		RequiresReview: base.RequiresReview,
-		Calendar:       base.Calendar,
-		JoinMode:       base.JoinMode,
-		Repository:     base.Repository,
-		Scope:          base.Scope,
-		Deliverables:   base.Deliverables,
-		KeyDates:       base.KeyDates,
-	}
-	seedCommitteeUpdateFromCurrentBase(payload, base)
-	return payload
-}
-
 func updateCommitteeBaseAPI(ctx context.Context, payload *committeeservice.UpdateCommitteeBasePayload) error {
 	token, err := generateCachedJWTToken(ctx, committeeServiceAudience, "")
 	if err != nil {

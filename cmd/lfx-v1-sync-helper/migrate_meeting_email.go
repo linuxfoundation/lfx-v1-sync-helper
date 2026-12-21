@@ -227,7 +227,7 @@ func migrateMeetingEmailForUser(ctx context.Context, username string, dryRun boo
 	// The strict resolver never picks one of two v1 users that share a username.
 	userSfid, err := resolveUniqueUserSFIDByUsernameFn(ctx, username)
 	if err != nil {
-		if errors.Is(err, errAmbiguousProjectStaffContact) {
+		if errors.Is(err, errAmbiguousV1Contact) {
 			row.Outcome = meetingEmailV1UserAmbiguous
 			return row, nil
 		}

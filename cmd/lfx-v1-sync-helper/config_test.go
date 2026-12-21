@@ -326,3 +326,38 @@ func TestResolveV1MappingsDatabaseURL(t *testing.T) {
 		})
 	}
 }
+
+func TestIdentityEventSyncFlagsConfig(t *testing.T) {
+	flags := map[string]func(*Config) bool{
+		"IDENTITY_SYNC_ENABLED":           func(c *Config) bool { return c.IdentitySyncEnabled },
+		"IDENTITY_SYNC_IGNORE_EMAIL_ADDS": func(c *Config) bool { return c.IdentitySyncIgnoreEmailAdds },
+	}
+	for env, get := range flags {
+		t.Run(env, func(t *testing.T) {
+			setRequiredEnvs(t)
+			for other := range flags {
+				t.Setenv(other, "")
+			}
+			cfg, err := LoadConfig()
+			if err != nil {
+				t.Fatalf("LoadConfig() error = %v", err)
+			}
+			if get(cfg) {
+				t.Fatal("flag must default to false")
+			}
+			t.Setenv(env, "YES")
+			cfg, err = LoadConfig()
+			if err != nil {
+				t.Fatalf("LoadConfig() error = %v", err)
+			}
+			if !get(cfg) {
+				t.Fatal("flag must accept a truthy value")
+			}
+			for other, otherGet := range flags {
+				if other != env && otherGet(cfg) {
+					t.Fatalf("%s must not enable %s", env, other)
+				}
+			}
+		})
+	}
+}

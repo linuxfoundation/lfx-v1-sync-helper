@@ -462,9 +462,6 @@ func syncCommitteeCreateToV1(ctx context.Context, committeeUID, projectSFID stri
 	if chatChannel, ok := data["chat_channel"].(string); ok {
 		payload.ChatChannel = chatChannel
 	}
-	if ssoGroupName, ok := data["sso_group_name"].(string); ok && ssoGroupName != "" {
-		payload.SSOGroupName = ssoGroupName
-	}
 	// v1 defaults SSOGroupEnabled to false when omitted, so send explicit v2 values.
 	if ssoEnabled, ok := data["sso_group_enabled"].(bool); ok {
 		payload.SSOGroupEnabled = &ssoEnabled
@@ -683,10 +680,6 @@ func mapV2DataToV1CommitteeUpdatePayload(data map[string]any) projectServiceComm
 		clearChatChannel := "NONE"
 		payload.ChatChannel = &clearChatChannel
 	}
-	if ssoGroupName, ok := data["sso_group_name"].(string); ok && ssoGroupName != "" {
-		// Generated v2 identifier, not user-clearable. Never write back an empty name.
-		payload.SSOGroupName = &ssoGroupName
-	}
 	// Preserve explicit false, but leave the v1 setting alone on partial/legacy events without the flag.
 	if ssoEnabled, ok := data["sso_group_enabled"].(bool); ok {
 		payload.SSOGroupEnabled = &ssoEnabled
@@ -778,6 +771,32 @@ func syncCommitteeDeleteToV1(ctx context.Context, committeeUID, projectSFID, com
 
 // resolveV1UserSFIDByEmailFn is injectable for tests.
 var resolveV1UserSFIDByEmailFn = ResolveV1UserSFIDByEmail
+
+// v1EmailHeldByAnyRowFn is injectable for tests.
+var v1EmailHeldByAnyRowFn = dbEmailHeldByAnyRow
+
+// resolveCommitteeMemberCreateContact returns an existing contact ID or an
+// empty ID when v1 can create a new contact without relinking the email.
+// Without MemberID, v1 looks at all alternate email rows, including those
+// that cannot resolve a contact here. Fail closed if any such row holds
+// the address or more than one live contact qualifies.
+func resolveCommitteeMemberCreateContact(ctx context.Context, email string) (string, error) {
+	userSFID, err := resolveV1UserSFIDByEmailFn(ctx, email)
+	if errors.Is(err, errAmbiguousV1Contact) {
+		return "", fmt.Errorf("%w: committee member email matches more than one v1 contact; not created in v1", errCommitteeCreateManual)
+	}
+	if err != nil || userSFID != "" {
+		return userSFID, err
+	}
+	held, err := v1EmailHeldByAnyRowFn(ctx, email)
+	if err != nil {
+		return "", err
+	}
+	if held {
+		return "", fmt.Errorf("%w: committee member email is held only by v1 alternate email rows that cannot resolve it; not created in v1", errCommitteeCreateManual)
+	}
+	return "", nil
+}
 
 // v1NoRole is the v1 role sent for a structured v2 role with an empty name.
 // It is the "no role" value v1 project-service accepts on write.
@@ -939,23 +958,23 @@ func syncCommitteeMemberCreateToV1(ctx context.Context, memberUID, committeeUID,
 		payload.VotingStartDate = vsd
 		payload.VotingEndDate = ved
 	}
+
+	userSFID, err := resolveCommitteeMemberCreateContact(ctx, email)
+	if err != nil {
+		return err
+	}
+	if userSFID != "" {
+		payload.MemberID = userSFID
+		log.With("member_id", userSFID, "email", email).DebugContext(ctx, "resolved user SFID for committee member")
+	}
+	// Organization resolution can create a v1 organization, so it runs after
+	// the email checks: a member left for manual linking creates none.
 	orgID, err := resolveOrgIDFromEventData(ctx, data)
 	if err != nil {
 		return err // transient: org-service unavailable, redeliver
 	}
 	if orgID != "" {
 		payload.OrganizationID = orgID
-	}
-
-	// Attempt to resolve the v1 user SFID by email to populate MemberID.
-	// This links the committee member to an existing v1 platform user if one exists.
-	userSFID, err := resolveV1UserSFIDByEmailFn(ctx, email)
-	if err != nil {
-		return err // transient: database unavailable, redeliver
-	}
-	if userSFID != "" {
-		payload.MemberID = userSFID
-		log.With("member_id", userSFID, "email", email).DebugContext(ctx, "resolved user SFID for committee member")
 	}
 
 	for kind, uid := range map[string]string{"committee": committeeUID, "committee_member": memberUID} {

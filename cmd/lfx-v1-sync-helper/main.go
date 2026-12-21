@@ -1161,6 +1161,16 @@ func main() {
 
 	logger.With("stream", committeeEventsStreamName, "consumer", committeeEventsConsumerName).Info("committee-events consumer started")
 
+	// Identity events: one wildcard durable NACK Consumer, started only when
+	// IDENTITY_SYNC_ENABLED is set. Bind failures are logged and skipped so
+	// the other subscriptions stay up.
+	identityConsumerCtxs := startIdentityEventConsumers(ctx, jsContext, cfg)
+	defer func() {
+		for _, consumeCtx := range identityConsumerCtxs {
+			consumeCtx.Stop()
+		}
+	}()
+
 	// Subscribe to project indexer events via core NATS for bidirectional project sync.
 	// The indexer publishes lfx.project.{action} after every successful OpenSearch write.
 	for _, subject := range []string{"lfx.project.created", "lfx.project.updated", "lfx.project.deleted"} {
@@ -1181,6 +1191,9 @@ func main() {
 	kvConsumerCtx.Drain()
 	walConsumerCtx.Drain()
 	committeeEventsConsumerCtx.Drain()
+	for _, consumeCtx := range identityConsumerCtxs {
+		consumeCtx.Drain()
+	}
 	if dynamodbConsumerCtx != nil {
 		dynamodbConsumerCtx.Drain()
 	}

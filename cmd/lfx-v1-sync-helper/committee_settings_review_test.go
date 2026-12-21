@@ -338,7 +338,7 @@ func TestCommitteeBaseFailuresRetryBeforeSettings(t *testing.T) {
 	}
 }
 
-func TestCommitteeSettingsFailureDoesNotSkipSSONameWriteback(t *testing.T) {
+func TestCommitteeSettingsFailureRetriesAfterBaseUpdate(t *testing.T) {
 	h := setupSyncTest(t, 200, `{}`)
 	seedSettingsMappings(t, h)
 	stubSettingsBase(t, "00000000-0000-4000-8000-0000000000a1", nil)
@@ -348,13 +348,17 @@ func TestCommitteeSettingsFailureDoesNotSkipSSONameWriteback(t *testing.T) {
 	latest["lastmodifiedbyid"] = "test-v1-editor"
 	fetchV1CommitteeData = func(context.Context, string) (map[string]any, bool, error) { return latest, true, nil }
 	puts := 0
+	mutated := false
 	setupSettingsClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut && r.Header.Get("Authorization") != "Bearer human-token" {
 			t.Errorf("settings write attributed to wrong editor: %q", r.Header.Get("Authorization"))
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if len(h.recordedRequests()) != 1 {
-			t.Error("base SSO-name writeback must complete before settings")
+		if len(h.recordedRequests()) != 0 {
+			t.Error("v1→v2 committee sync must not PATCH v1 (no SSO-name writeback)")
+		}
+		if r.Method == http.MethodPut && !mutated {
+			t.Error("settings PUT arrived before the v2 base update")
 		}
 		if r.Method == http.MethodGet {
 			w.Header().Set("ETag", "42")
@@ -372,7 +376,6 @@ func TestCommitteeSettingsFailureDoesNotSkipSSONameWriteback(t *testing.T) {
 	jwtTokenCache.Set("jwt-"+committeeServiceAudience+"-test-v1-editor", "human-token", time.Minute)
 	jwtTokenCache.Set("jwt-"+committeeServiceAudience+"-test-client@clients", "service-token", time.Minute)
 	base := fetchCommitteeBase
-	mutated := false
 	fetchCommitteeBase = func(ctx context.Context, uid string) (*committeeservice.CommitteeBaseWithReadonlyAttributes, string, error) {
 		b, etag, err := base(ctx, uid)
 		if !mutated {
@@ -389,17 +392,16 @@ func TestCommitteeSettingsFailureDoesNotSkipSSONameWriteback(t *testing.T) {
 	if !deliverSettingsWAL(t, data).nacked {
 		t.Fatal("settings failure must retry")
 	}
-	assertSyncRequest(t, h, http.MethodPatch, "/project-service/v2/projects/a0a000000000001AAA/committees/a0a000000000002AAA", map[string]any{"SSOGroupName": "test-project-committee"})
 	h.assertMapping(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
-	// The completed SSO-name PATCH is now replicated as a service-authored row.
+	// Simulate the refreshed row as service-authored.
 	// Retrying the original human-authored WAL event must still finish settings.
 	cfg.Auth0ClientID = "test-client"
 	latest["lastmodifiedbyid"] = "test-client@clients"
 	if !deliverSettingsWAL(t, data).acked || puts != 2 {
 		t.Fatal("retry should finish settings even when refreshed base input is service-authored")
 	}
-	if len(h.recordedRequests()) != 1 {
-		t.Error("SSO name writeback should have completed on the first attempt")
+	if len(h.recordedRequests()) != 0 {
+		t.Errorf("unexpected v1 requests: %+v", h.recordedRequests())
 	}
 }
 
@@ -579,5 +581,33 @@ func TestCommitteeBaseRetryRefreshesAbsentAndNullSettingsFlag(t *testing.T) {
 				t.Fatalf("unrefreshed %s-flag retry reverted newer rename: name=%q attempts=%v", flag, baseName, attempts)
 			}
 		})
+	}
+}
+
+// TestCommitteeCreateDoesNotWriteBackSSOGroupName verifies that a v1→v2
+// create sends no PATCH to v1 with v2's generated sso_group_name: v1 ignores
+// the field and owns the column.
+func TestCommitteeCreateDoesNotWriteBackSSOGroupName(t *testing.T) {
+	h := setupSyncTest(t, 200, `{}`)
+	h.seed(t, "project.sfid.a0a000000000001AAA", "00000000-0000-4000-8000-0000000000a1")
+	setupSettingsClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", "42")
+		_ = json.NewEncoder(w).Encode(settingsResponse(true))
+	})
+	committeeClient.CreateCommitteeEndpoint = func(context.Context, any) (any, error) {
+		return &committeeservice.CommitteeFullWithReadonlyAttributes{
+			UID: sptr("00000000-0000-4000-8000-0000000000c1"), SsoGroupName: sptr("v2-generated-name"),
+		}, nil
+	}
+	data := settingsWALData(true)
+	data["sso_group_enabled"] = true
+	data["sso_group_name"] = "v1-generated-name"
+	if handleCommitteeUpdate(t.Context(), "platform-collaboration__c.a0a000000000002AAA", data) {
+		t.Fatal("committee create should be ACKed")
+	}
+	h.assertMapping(t, "committee.uid.00000000-0000-4000-8000-0000000000c1", "a0a000000000001AAA:a0a000000000002AAA")
+	if requests := h.recordedRequests(); len(requests) != 0 {
+		t.Errorf("v1 requests = %+v; want no SSO-name writeback", requests)
 	}
 }

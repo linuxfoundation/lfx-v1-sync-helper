@@ -235,6 +235,9 @@ func setupSyncMembersTest(t *testing.T) *syncMembersHarness {
 	origResolve := resolveV1UserSFIDByEmailFn
 	t.Cleanup(func() { resolveV1UserSFIDByEmailFn = origResolve })
 	resolveV1UserSFIDByEmailFn = func(context.Context, string) (string, error) { return "", nil }
+	origHeld := v1EmailHeldByAnyRowFn
+	t.Cleanup(func() { v1EmailHeldByAnyRowFn = origHeld })
+	v1EmailHeldByAnyRowFn = func(context.Context, string) (bool, error) { return false, nil }
 	return h
 }
 
@@ -865,6 +868,33 @@ func TestSyncCommitteeMembersDryRun(t *testing.T) {
 	}
 	if _, ok := mappingStore.(readOnlyMappingStore); ok {
 		t.Fatal("dry run left the read-only store in place")
+	}
+}
+
+func TestSyncCommitteeMembersDryRunEmailResolution(t *testing.T) {
+	dbErr := errors.New("database unavailable")
+	for _, tt := range []struct {
+		name       string
+		resolveErr error
+		held       bool
+	}{
+		{name: "shared address needs manual reconciliation", resolveErr: errAmbiguousV1Contact},
+		{name: "held address needs manual reconciliation", held: true},
+		{name: "database failure is reported", resolveErr: dbErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := setupSyncMembersTest(t)
+			resolveV1UserSFIDByEmailFn = func(context.Context, string) (string, error) { return "", tt.resolveErr }
+			v1EmailHeldByAnyRowFn = func(context.Context, string) (bool, error) { return tt.held, nil }
+			before := h.snapshot()
+			result := syncMembersRun(t, true, committeeMemberTarget{syncMembersCommitteeUID, syncMembersMemberUID})
+			if result.Failed != 1 || result.WouldCreate != 0 {
+				t.Fatalf("result = %+v, want one failure and no prospective create", result)
+			}
+			if len(h.recordedRequests()) != 0 || !reflect.DeepEqual(before, h.snapshot()) {
+				t.Fatal("dry run made a v1 request or changed the mapping store")
+			}
+		})
 	}
 }
 

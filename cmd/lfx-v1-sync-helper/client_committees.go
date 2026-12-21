@@ -60,9 +60,9 @@ func createCommittee(ctx context.Context, payload *committeeservice.CreateCommit
 // merging V1 fields on top (V1 wins where present; current values are preserved for
 // absent V1 keys), and calling UpdateCommitteeBase only when a synced field differs.
 //
-// The mapper is called with currentBase as the default seed so that absent V1 keys
-// do not clobber existing V2 values with the Go zero value for plain-bool payload
-// fields (EnableVoting, SsoGroupEnabled, Public).
+// The mapper builds the payload from every writable field of currentBase
+// (committeeBaseUpdateFromCurrent), because the base update is a full replace, so
+// absent V1 keys and v2-only fields keep their current V2 values.
 //
 // Returns mutated=true iff UpdateCommitteeBase was actually issued. When the
 // mapped state matches the current V2 base the API call is skipped and
@@ -70,17 +70,17 @@ func createCommittee(ctx context.Context, payload *committeeservice.CreateCommit
 // indexer-echo marker they wrote before this call — matching updateProject
 // and updateCommitteeMember so all three handler cleanup sites use the same
 // !mutated check.
-func updateCommittee(ctx context.Context, committeeUID string, v1Data map[string]any, v1Principal string) (bool, *committeeservice.CommitteeBaseWithReadonlyAttributes, error) {
+func updateCommittee(ctx context.Context, committeeUID string, v1Data map[string]any, v1Principal string) (bool, error) {
 	// Fetch current committee base + ETag.
 	currentBase, baseETag, err := fetchCommitteeBase(ctx, committeeUID)
 	if err != nil {
-		return false, nil, wrapCommitteeServiceError("failed to fetch current committee base", err)
+		return false, wrapCommitteeServiceError("failed to fetch current committee base", err)
 	}
 
 	// Build a fully-merged update payload: start from currentBase, overlay V1 fields.
 	payload, err := mapV1DataToCommitteeUpdateBasePayload(ctx, committeeUID, v1Data, currentBase)
 	if err != nil {
-		return false, nil, err
+		return false, err
 	}
 	// V1 collapses both technical committee categories into one value. A
 	// refreshed replica row may be our own reverse-sync PATCH, whose name is
@@ -96,7 +96,7 @@ func updateCommittee(ctx context.Context, committeeUID string, v1Data map[string
 	// v2's (temporarily relaxed) value; other v1 base edits still sync.
 	held, err := committeeSettingHeld(ctx, committeeUID, holdFieldEnableVoting)
 	if err != nil {
-		return false, nil, err
+		return false, err
 	}
 	if held {
 		payload.EnableVoting = currentBase.EnableVoting
@@ -107,23 +107,23 @@ func updateCommittee(ctx context.Context, committeeUID string, v1Data map[string
 
 	// Skip the call if no synced field has changed.
 	if committeeBasesEqual(currentBase, updatedBase) {
-		return false, nil, nil
+		return false, nil
 	}
 
 	token, err := generateCachedJWTToken(ctx, committeeServiceAudience, v1Principal)
 	if err != nil {
-		return false, nil, fmt.Errorf("failed to generate token for committee base update: %w", err)
+		return false, fmt.Errorf("failed to generate token for committee base update: %w", err)
 	}
 
 	payload.BearerToken = &token
 	payload.IfMatch = stringToStringPtr(baseETag)
 
-	result, err := committeeClient.UpdateCommitteeBase(ctx, payload)
+	_, err = committeeClient.UpdateCommitteeBase(ctx, payload)
 	if err != nil {
-		return false, nil, wrapCommitteeServiceError("failed to update committee base", err)
+		return false, wrapCommitteeServiceError("failed to update committee base", err)
 	}
 
-	return true, result, nil
+	return true, nil
 }
 
 // committeeBaseFromUpdatePayload projects an UpdateCommitteeBasePayload into a
@@ -144,13 +144,15 @@ func committeeBaseFromUpdatePayload(uid *string, payload *committeeservice.Updat
 		SsoGroupEnabled: payload.SsoGroupEnabled,
 		Public:          payload.Public,
 		ParentUID:       payload.ParentUID,
+		JoinMode:        payload.JoinMode,
 	}
 }
 
 // committeeBasesEqual compares two CommitteeBaseWithReadonlyAttributes objects across
 // every field the V1→V2 sync writes. Fields not managed by the sync (e.g. RequiresReview,
-// JoinMode, Repository, Scope, Deliverables, KeyDates, Calendar) are ignored
-// so that admin edits made in V2 do not force redundant updates.
+// Repository, Scope, Deliverables, KeyDates, Calendar) are ignored so that admin
+// edits made in V2 do not force redundant updates; the update payload still
+// carries their current values (committeeBaseUpdateFromCurrent).
 func committeeBasesEqual(a, b *committeeservice.CommitteeBaseWithReadonlyAttributes) bool {
 	return stringPtrToString(a.Name) == stringPtrToString(b.Name) &&
 		stringPtrToString(a.ProjectUID) == stringPtrToString(b.ProjectUID) &&
@@ -161,6 +163,7 @@ func committeeBasesEqual(a, b *committeeservice.CommitteeBaseWithReadonlyAttribu
 		stringPtrToString(a.ChatChannel) == stringPtrToString(b.ChatChannel) &&
 		stringPtrToString(a.DisplayName) == stringPtrToString(b.DisplayName) &&
 		stringPtrToString(a.ParentUID) == stringPtrToString(b.ParentUID) &&
+		a.JoinMode == b.JoinMode &&
 		a.EnableVoting == b.EnableVoting &&
 		a.SsoGroupEnabled == b.SsoGroupEnabled &&
 		a.Public == b.Public

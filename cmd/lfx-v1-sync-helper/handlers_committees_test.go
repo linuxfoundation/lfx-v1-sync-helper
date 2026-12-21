@@ -41,6 +41,10 @@ func TestCommitteeBasesEqual_BooleanOnlyDifferenceTriggersUpdate(t *testing.T) {
 			mut:  func(b *committeeservice.CommitteeBaseWithReadonlyAttributes) { b.Public = true },
 		},
 		{
+			name: "JoinMode differs",
+			mut:  func(b *committeeservice.CommitteeBaseWithReadonlyAttributes) { b.JoinMode = "closed" },
+		},
+		{
 			name: "MailingList differs",
 			mut: func(b *committeeservice.CommitteeBaseWithReadonlyAttributes) {
 				b.MailingList = sptr("list@example.org")
@@ -94,7 +98,7 @@ func TestCommitteeBasesEqual_BooleanOnlyDifferenceTriggersUpdate(t *testing.T) {
 
 // TestCommitteeBasesEqual_IgnoresNonSyncedFields verifies that
 // committeeBasesEqual does not report a difference for fields the sync does not
-// manage (RequiresReview, JoinMode, Repository, Scope, Deliverables,
+// manage (RequiresReview, Repository, Scope, Deliverables,
 // KeyDates, Calendar). Admin edits made directly in V2 to these fields must not
 // force redundant sync updates.
 func TestCommitteeBasesEqual_IgnoresNonSyncedFields(t *testing.T) {
@@ -104,14 +108,12 @@ func TestCommitteeBasesEqual_IgnoresNonSyncedFields(t *testing.T) {
 		Category:       sptr("Governance"),
 		RequiresReview: false,
 		ParentUID:      sptr(""),
-		JoinMode:       "open",
 	}
 	b := &committeeservice.CommitteeBaseWithReadonlyAttributes{
 		Name:           sptr("A"),
 		ProjectUID:     sptr("proj-uid"),
 		Category:       sptr("Governance"),
 		RequiresReview: true,                        // differs
-		JoinMode:       "closed",                    // differs
 		Repository:     sptr("https://git.example"), // differs
 	}
 	if !committeeBasesEqual(a, b) {
@@ -603,6 +605,101 @@ func TestMapV1DataToCommitteeMemberVotingNone(t *testing.T) {
 				t.Errorf("update: expected Voting.Status %q, got %+v", tt.wantStatus, update.Voting)
 			}
 		})
+	}
+}
+
+// TestMapRoleNameToValidValue verifies that every role in allowedRoleNames,
+// including "Technical Lead", maps to itself, and that anything else maps to
+// "None".
+func TestMapRoleNameToValidValue(t *testing.T) {
+	origLogger := logger
+	defer func() { logger = origLogger }()
+	logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := context.Background()
+
+	tests := []struct {
+		role string
+		want string
+	}{
+		{"Chair", "Chair"},
+		{"Counsel", "None"},
+		{"Developer Seat", "Developer Seat"},
+		{"TAC/TOC Representative", "TAC/TOC Representative"},
+		{"Director", "Director"},
+		{"Lead", "Lead"},
+		{"None", "None"},
+		{"Secretary", "Secretary"},
+		{"Technical Lead", "Technical Lead"},
+		{"Treasurer", "Treasurer"},
+		{"Vice Chair", "Vice Chair"},
+		{"LF Staff", "LF Staff"},
+		{"", "None"},
+		{"technical lead", "None"},
+		{"Not A Role", "None"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.role, func(t *testing.T) {
+			if got := mapRoleNameToValidValue(ctx, tt.role); got != tt.want {
+				t.Errorf("mapRoleNameToValidValue(%q) = %q; want %q", tt.role, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestMapV1DataToCommitteeMemberTechnicalLead verifies that both member
+// mappers keep a v1 role__c of "Technical Lead" instead of mapping it to None.
+func TestMapV1DataToCommitteeMemberTechnicalLead(t *testing.T) {
+	origLogger := logger
+	defer func() { logger = origLogger }()
+	logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := context.Background()
+
+	v1Data := map[string]any{
+		"contactemail__c": "first.last@example.com",
+		"role__c":         "Technical Lead",
+	}
+	create, err := mapV1DataToCommitteeMemberCreatePayload(ctx, "00000000-0000-4000-8000-0000000000c1", v1Data)
+	if err != nil {
+		t.Fatalf("create mapper: %v", err)
+	}
+	update, err := mapV1DataToCommitteeMemberUpdatePayload(ctx, "00000000-0000-4000-8000-0000000000c1", "00000000-0000-4000-8000-0000000000e1", v1Data)
+	if err != nil {
+		t.Fatalf("update mapper: %v", err)
+	}
+	if create.Role == nil || create.Role.Name != "Technical Lead" {
+		t.Errorf("create: expected Role.Name %q, got %+v", "Technical Lead", create.Role)
+	}
+	if update.Role == nil || update.Role.Name != "Technical Lead" {
+		t.Errorf("update: expected Role.Name %q, got %+v", "Technical Lead", update.Role)
+	}
+}
+
+// TestMapV1DataToCommitteeMemberCounsel verifies that both member mappers map
+// a v1 role__c of "Counsel", which committee-service no longer accepts, to
+// None.
+func TestMapV1DataToCommitteeMemberCounsel(t *testing.T) {
+	origLogger := logger
+	defer func() { logger = origLogger }()
+	logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := context.Background()
+
+	v1Data := map[string]any{
+		"contactemail__c": "first.last@example.com",
+		"role__c":         "Counsel",
+	}
+	create, err := mapV1DataToCommitteeMemberCreatePayload(ctx, "00000000-0000-4000-8000-0000000000c1", v1Data)
+	if err != nil {
+		t.Fatalf("create mapper: %v", err)
+	}
+	update, err := mapV1DataToCommitteeMemberUpdatePayload(ctx, "00000000-0000-4000-8000-0000000000c1", "00000000-0000-4000-8000-0000000000e1", v1Data)
+	if err != nil {
+		t.Fatalf("update mapper: %v", err)
+	}
+	if create.Role == nil || create.Role.Name != "None" {
+		t.Errorf("create: expected Role.Name %q, got %+v", "None", create.Role)
+	}
+	if update.Role == nil || update.Role.Name != "None" {
+		t.Errorf("update: expected Role.Name %q, got %+v", "None", update.Role)
 	}
 }
 
