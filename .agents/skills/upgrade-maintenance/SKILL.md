@@ -316,5 +316,6 @@ image PR (item 3), or applying a Job under `manifests/` with the new image.
      its summary which version it promotes and which Step 3.2 PR or release
      notes it follows.
    - Job images under `manifests/`: these live in this repo and are applied
-     by hand, not by ArgoCD. Set the image to the `vX.Y.Z` release when
-     applying the Job.
+     by hand, not by ArgoCD. Apply such a Job only after the chart bump has
+     synced to prod. Set its image to this repo's release image pinned by
+     digest, and follow the prerequisites in the manifest's comments.
