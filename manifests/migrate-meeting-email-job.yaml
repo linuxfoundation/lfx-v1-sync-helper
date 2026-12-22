@@ -5,8 +5,14 @@
 # Finish every live run and rerun BEFORE enabling the auth-service user replica
 # (backfill or stream consumer) in the target environment.
 #
-# Adapt the image, tenant, gateway, Secret references and mapping-store mode to
-# the target environment. Pin the image containing this command by digest.
+# Adapt the image, tenant, gateway, Heimdall key ID and client ID, v1 database
+# port and SSL mode, Secret references and mapping-store mode to the target
+# environment. Pin the image containing this command by digest.
+# Copy the Heimdall and v1 database settings from the running deployment
+# (prints values and Secret references, never Secret contents):
+#   kubectl --context <ctx> -n v1-sync-helper get deployment lfx-v1-sync-helper-app \
+#     -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{.valueFrom}{"\n"}{end}' \
+#     | grep -E '^(HEIMDALL_KEY_ID|HEIMDALL_CLIENT_ID|V1_DB_PORT|V1_DB_SSLMODE)='
 # Verify the namespace's NetworkPolicy, ResourceQuota and LimitRange before
 # applying; this standalone Job does not provision namespace infrastructure.
 # Existing configuration consumes Secret references through environment
@@ -80,6 +86,11 @@ spec:
                 secretKeyRef:
                   key: host
                   name: postgres-credentials-ad-hoc
+            # Replace the port and SSL mode with the deployment's values.
+            - name: V1_DB_PORT
+              value: "<v1-database-port>"
+            - name: V1_DB_SSLMODE
+              value: "<v1-database-ssl-mode>"
             - name: V1_DB_USER
               valueFrom:
                 secretKeyRef:
@@ -129,6 +140,12 @@ spec:
               value: "http://lfx-v2-committee-service.committee-service.svc.cluster.local:8080"
             - name: HEIMDALL_JWKS_URL
               value: "http://lfx-platform-heimdall.lfx.svc.cluster.local:4457/.well-known/jwks"
+            # Replace the key ID and client ID with the deployment's values. If the
+            # deployment reads the key ID from a Secret, copy its valueFrom instead.
+            - name: HEIMDALL_KEY_ID
+              value: "<heimdall-key-id>"
+            - name: HEIMDALL_CLIENT_ID
+              value: "<heimdall-client-id>"
             - name: HEIMDALL_PRIVATE_KEY
               valueFrom:
                 secretKeyRef:
