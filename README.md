@@ -209,7 +209,7 @@ Copies each listed user's v1 meeting-invitation e-mail preference into Auth0 `us
    kubectl --context <ctx> -n v1-sync-helper create configmap migrate-meeting-email-input --from-file=users.txt=./users.txt
    ```
 
-2. Adapt `manifests/migrate-meeting-email-job.yaml` for the environment: pin the image containing this command by digest, set the Auth0 tenant and gateway, verify the existing Secret references, and match the deployment's mapping-store mode. Verify the namespace's NetworkPolicy, ResourceQuota and LimitRange before applying; this standalone Job does not provision them. Apply the Job with `--dry-run` as shipped:
+2. Adapt `manifests/migrate-meeting-email-job.yaml` for the environment: pin the image containing this command by digest, set the Auth0 tenant and gateway, set the Heimdall key ID and client ID (`HEIMDALL_KEY_ID`, `HEIMDALL_CLIENT_ID`) and the v1 database port and SSL mode (`V1_DB_PORT`, `V1_DB_SSLMODE`) to the running deployment's values (the manifest header has the command to print them), verify the existing Secret references, and match the deployment's mapping-store mode. Verify the namespace's NetworkPolicy, ResourceQuota and LimitRange before applying; this standalone Job does not provision them. Apply the Job with `--dry-run` as shipped:
 
    ```sh
    kubectl --context <ctx> -n v1-sync-helper apply -f manifests/migrate-meeting-email-job.yaml
