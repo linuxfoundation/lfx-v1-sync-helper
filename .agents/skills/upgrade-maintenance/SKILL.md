@@ -275,17 +275,47 @@ verify by exercising both directions, e.g. for a new committee category:
 3. Check logs for the fallback warning ("mapped to Other" style messages) —
    there should be none for the new value.
 
-### Step 3.4 — Prod release (separate PR, in lfx-v2-argocd)
+### Step 3.4 — Prod release (bump PR in lfx-v2-argocd)
 
-Prod has **no image updater** — nothing ships until pins are bumped:
+Prod has **no image updater**: nothing ships until pins are bumped.
 
-1. Cut a chart/image release of this repo (GitHub Release with a `v*` tag;
-   do not push tags manually — use `gh release create`).
-2. Open a **separate PR in `lfx-v2-argocd`** bumping the OCI chart
-   `targetRevision` pin in `apps/prod/lfx-v2-applications.yaml`
-   (lfx-v1-sync-helper entry), plus any image tag override in
-   `values/prod/lfx-v1-sync-helper.yaml` if present. Describe in that PR's
-   summary what version is being promoted and reference the Step 3.2 PR /
-   release notes.
-3. If the change depends on another repo's enum addition (Step 2.4), confirm
-   that repo's release was deployed **first**.
+If the change depends on another repo's enum addition (Step 2.4), confirm that
+repo's release was deployed **to prod** before any prod change in this step:
+merging the chart bump PR (item 2) or a hand-made bump, merging a separate
+image PR (item 3), or applying a Job under `manifests/` with the new image.
+
+1. Cut a chart/image release of this repo (GitHub Release with a final
+   `vX.Y.Z` tag; do not push tags manually, use `gh release create`). A
+   pre-release tag (any `-`, such as `v1.2.3-rc1`) publishes artifacts but
+   opens no bump PR on purpose; never bump prod to it by hand.
+2. The release run's `notify-argocd-version-bump` job asks `lfx-v2-argocd`
+   to open `Bump LFX v1 Sync Helper to vX.Y.Z`, which moves the prod chart
+   `targetRevision` in `apps/prod/lfx-v2-applications.yaml`. Do not open a
+   second chart bump. Review the bump PR and merge it under the project staff
+   sync freeze (`docs/agent-guidance/project-staff-sync-rollout.md` in
+   `lfx-v2-argocd`).
+   If no bump PR appears:
+   - Check the release run. The job runs only after every image, chart and
+     provenance job succeeded; if one failed, fix that first, since the chart
+     may be missing from GHCR.
+   - If `notify-argocd-version-bump` failed, re-run it. Its job summary, which
+     links the argocd bump runs, is written only when the dispatch succeeds.
+   - If it succeeded, open the argocd bump run (from that job summary, or the
+     `create-version-bump-pr.yml` runs in `lfx-v2-argocd`). The release job
+     does not wait for it. Fix what that run reports, then re-run the notify
+     job.
+   - Open the chart bump by hand only if no PR appears after those checks,
+     and merge it under the same freeze. Set `targetRevision` to `X.Y.Z`,
+     without the `v`.
+3. The chart bump moves only the images that follow the chart `appVersion`
+   (app, mapping API, DynamoDB stream consumer, Meltano CronJobs). Other
+   images move separately, and only when the change needs them:
+   - wal-listener (the upstream `ihippik/wal-listener` image, not this
+     repo's version): a manual PR in `lfx-v2-argocd` bumping
+     `walListener.image.tag` in `values/prod/lfx-v1-sync-helper.yaml`. Say in
+     its summary which version it promotes and which Step 3.2 PR or release
+     notes it follows.
+   - Job images under `manifests/`: these live in this repo and are applied
+     by hand, not by ArgoCD. Apply such a Job only after the chart bump has
+     synced to prod. Set its image to this repo's release image pinned by
+     digest, and follow the prerequisites in the manifest's comments.
