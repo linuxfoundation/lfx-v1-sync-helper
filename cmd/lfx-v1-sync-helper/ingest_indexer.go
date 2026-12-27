@@ -2090,11 +2090,12 @@ func mapV2DataToV1ProjectUpdatePayload(ctx context.Context, data map[string]any)
 		val := autojoin
 		payload.AutoJoinEnabled = &val
 	}
+	// Omit null/empty dates: the v1 API parses dates as "2006-01-02" and rejects
+	// "" with HTTP 400, so cleared dates cannot be sent as empty strings.
 	if formationDate, ok := data["formation_date"].(string); ok {
-		date := extractDateOnly(formationDate)
-		payload.StartDate = &date
-	} else if date, present := data["formation_date"]; present && date == nil {
-		payload.StartDate = new(string)
+		if date := extractDateOnly(formationDate); date != "" {
+			payload.StartDate = &date
+		}
 	}
 	if logoURL, ok := data["logo_url"].(string); ok {
 		payload.ProjectLogo = &logoURL
@@ -2105,11 +2106,11 @@ func mapV2DataToV1ProjectUpdatePayload(ctx context.Context, data map[string]any)
 	if websiteURL, ok := data["website_url"].(string); ok {
 		payload.Website = &websiteURL
 	}
+	// Omit null/empty dates for the same reason as formation_date above.
 	if dissolutionDate, ok := data["entity_dissolution_date"].(string); ok {
-		date := extractDateOnly(dissolutionDate)
-		payload.ProjectEntityDissolutionDate = &date
-	} else if date, present := data["entity_dissolution_date"]; present && date == nil {
-		payload.ProjectEntityDissolutionDate = new(string)
+		if date := extractDateOnly(dissolutionDate); date != "" {
+			payload.ProjectEntityDissolutionDate = &date
+		}
 	}
 	if formationDocURL, ok := data["entity_formation_document_url"].(string); ok {
 		payload.ProjectEntityFormationDocument = &formationDocURL

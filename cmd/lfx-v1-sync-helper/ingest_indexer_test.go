@@ -59,7 +59,10 @@ func TestProjectUpdateClearVsOmit(t *testing.T) {
 		}, map[string]any{"Parent": "", "LegalParentID": ""}},
 		{"null nullable fields", map[string]any{
 			"funding_model": nil, "formation_date": nil, "entity_dissolution_date": nil,
-		}, map[string]any{"Model": []any{}, "StartDate": "", "ProjectEntityDissolutionDate": ""}},
+		}, map[string]any{"Model": []any{}}},
+		{"empty date strings omitted", map[string]any{
+			"formation_date": "", "entity_dissolution_date": "",
+		}, map[string]any{}},
 		{"null and malformed omitted", map[string]any{"description": nil, "funding_model": "wrong"}, map[string]any{}},
 		{"malformed list omitted", map[string]any{"funding_model": []any{42}}, map[string]any{}},
 		{"empty slug cannot clear identifier", map[string]any{"slug": "", "description": ""}, map[string]any{"Description": ""}},
@@ -595,8 +598,8 @@ func TestMapV2DataToV1ProjectUpdatePayload_HappyPath(t *testing.T) {
 	if got.StartDate == nil || *got.StartDate != "2020-06-01" {
 		t.Errorf("StartDate = %v, want date-only", got.StartDate)
 	}
-	if got.ProjectEntityDissolutionDate == nil || *got.ProjectEntityDissolutionDate != "" {
-		t.Errorf("ProjectEntityDissolutionDate = %v, want pointer to empty (clear)", got.ProjectEntityDissolutionDate)
+	if got.ProjectEntityDissolutionDate != nil {
+		t.Errorf("ProjectEntityDissolutionDate = %v, want nil (empty date omitted so v1 does not reject with 400)", got.ProjectEntityDissolutionDate)
 	}
 	// Fields not in input should be nil so PATCH omits them.
 	if got.Category != nil {
