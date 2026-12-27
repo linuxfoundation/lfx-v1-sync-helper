@@ -2090,6 +2090,8 @@ func mapV2DataToV1ProjectUpdatePayload(ctx context.Context, data map[string]any)
 		val := autojoin
 		payload.AutoJoinEnabled = &val
 	}
+	// Omit null/empty dates: the v1 API parses dates as "2006-01-02" and rejects
+	// "" with HTTP 400, so cleared dates cannot be sent as empty strings.
 	if formationDate, ok := data["formation_date"].(string); ok {
 		if date := extractDateOnly(formationDate); date != "" {
 			payload.StartDate = &date
@@ -2104,6 +2106,7 @@ func mapV2DataToV1ProjectUpdatePayload(ctx context.Context, data map[string]any)
 	if websiteURL, ok := data["website_url"].(string); ok {
 		payload.Website = &websiteURL
 	}
+	// Omit null/empty dates for the same reason as formation_date above.
 	if dissolutionDate, ok := data["entity_dissolution_date"].(string); ok {
 		if date := extractDateOnly(dissolutionDate); date != "" {
 			payload.ProjectEntityDissolutionDate = &date
