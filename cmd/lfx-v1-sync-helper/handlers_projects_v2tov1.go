@@ -6,9 +6,11 @@ package main
 
 // v2-to-v1 project staff sync bridge (GH-1802): receives
 // lfx.projects-api.project_settings.updated events from project-service and
-// pushes executive_director / program_manager changes back to the v1 platform
-// via the v1 API Gateway project-service PATCH — the same contract PCC's own
-// edit-project-staff dialog uses (packages/lfx-pcc/interfaces/project.d.ts).
+// pushes executive_director / program_manager / announcement_date changes back
+// to the v1 platform via the v1 API Gateway project-service PATCH — the same
+// contract PCC's own project dialogs use (packages/lfx-pcc/interfaces/project.d.ts).
+// Formation Lead is pushed too (see mergeFormationLead). The announcement date
+// is not a staff role but shares the staff fields' echo and staleness rules.
 //
 // opportunity_owner is intentionally excluded: it is SFDC-owned, resolves
 // through the B2B user store, and stays one-way v1->v2.
@@ -20,7 +22,7 @@ package main
 // shouldSkipSync suppresses its WAL echo. Legacy events without origin cannot
 // be reliably classified; they retain the service-actor guard and comparisons.
 //
-// Only the staff fields that actually changed in the event are sent to v1. The
+// Only the fields that actually changed in the event are sent to v1. The
 // v1 project PATCH is partial (PCC's other project dialogs send disjoint field
 // subsets), so re-sending an unchanged field would risk clobbering a newer v1
 // value with the possibly-stale v1-objects replica.
@@ -34,6 +36,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -56,6 +59,14 @@ import (
 // v1ClearStaffValue is the literal the v1 project-service API uses to clear a
 // staff assignment, per the PCC edit-project-staff dialog contract.
 const v1ClearStaffValue = "None"
+
+// v1AnnouncementDateField is the v1 column behind the v2 settings
+// announcement_date, and v1ClearDateValue is the date the v1 project-service
+// API stores as NULL, as PCC's edit-project-details dialog sends it.
+const (
+	v1AnnouncementDateField = "expected_announcement_date__c"
+	v1ClearDateValue        = "0001-01-01"
+)
 
 // v1ProjectStaffSyncTimeout bounds one handleProjectSettingsUpdated run: the
 // v1-mappings/v1-objects reads, the live v1 DB user resolutions, and the
@@ -398,7 +409,7 @@ func (l *v1StaffWriteLog) confirmedIntentBefore(sfid, field string, revision uin
 func (l *v1StaffWriteLog) observeReplication(sfid string, data map[string]any, revision uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for _, field := range []string{"executive_director__c", "program_manager__c", "formation_lead_name", "formation_lead_email", "formation_lead_avatar"} {
+	for _, field := range []string{"executive_director__c", "program_manager__c", "formation_lead_name", "formation_lead_email", "formation_lead_avatar", v1AnnouncementDateField} {
 		value, present := data[field]
 		if !present {
 			continue
@@ -407,8 +418,11 @@ func (l *v1StaffWriteLog) observeReplication(sfid string, data map[string]any, r
 		if !ok && value != nil {
 			continue
 		}
-		if field == "executive_director__c" || field == "program_manager__c" {
+		switch field {
+		case "executive_director__c", "program_manager__c":
 			text = staffValueOrNone(strings.TrimSpace(text))
+		case v1AnnouncementDateField:
+			text = extractDateOnly(text)
 		}
 		l.acknowledgeLocked(v1StaffWriteKey(sfid, field), text, revision, staffWriteNow())
 	}
@@ -493,11 +507,14 @@ var (
 		if isDeleted, ok := v1Data["isdeleted"].(bool); ok && isDeleted {
 			return nil, nil
 		}
-		staff := make(map[string]string, 5)
-		for _, field := range []string{"executive_director__c", "program_manager__c", "formation_lead_name", "formation_lead_email", "formation_lead_avatar"} {
+		staff := make(map[string]string, 6)
+		for _, field := range []string{"executive_director__c", "program_manager__c", "formation_lead_name", "formation_lead_email", "formation_lead_avatar", v1AnnouncementDateField} {
 			if v, ok := v1Data[field].(string); ok {
-				if field == "executive_director__c" || field == "program_manager__c" {
+				switch field {
+				case "executive_director__c", "program_manager__c":
 					v = strings.TrimSpace(v)
+				case v1AnnouncementDateField:
+					v = extractDateOnly(v)
 				}
 				staff[field] = v
 			}
@@ -516,7 +533,8 @@ var (
 )
 
 // handleProjectSettingsUpdated processes project_settings.updated events and
-// syncs executive_director / program_manager changes back to v1.
+// syncs executive_director, program_manager, formation_lead and
+// announcement_date changes back to v1.
 func handleProjectSettingsUpdated(msg *nats.Msg) {
 	ctx := context.Background()
 
@@ -540,11 +558,14 @@ func handleProjectSettingsUpdated(msg *nats.Msg) {
 		return
 	}
 
-	// Diff only the staff fields this bridge owns.
+	// Diff only the fields this bridge owns.
 	edChanged := !staffUserInfosEqual(event.OldSettings.ExecutiveDirector, event.NewSettings.ExecutiveDirector)
 	pmChanged := !staffUserInfosEqual(event.OldSettings.ProgramManager, event.NewSettings.ProgramManager)
 	formationChanged := !formationLeadEventsEqual(event.OldSettings.FormationLead, event.NewSettings.FormationLead)
-	if !edChanged && !pmChanged && !formationChanged {
+	oldDate := settingsDate(event.OldSettings.AnnouncementDate)
+	newDate := settingsDate(event.NewSettings.AnnouncementDate)
+	dateChanged := oldDate != newDate
+	if !edChanged && !pmChanged && !formationChanged && !dateChanged {
 		if !staffUserInfosEqual(event.OldSettings.OpportunityOwner, event.NewSettings.OpportunityOwner) {
 			// AC-2: opportunity_owner is SFDC-owned and syncs v1->v2 only.
 			log.DebugContext(ctx, "ignoring opportunity_owner-only settings change (SFDC-owned, v1-to-v2 only)")
@@ -595,10 +616,10 @@ func handleProjectSettingsUpdated(msg *nats.Msg) {
 		// replica appears. Formation Lead uses the uncached live GET below;
 		// ED/PM need a replica of contact IDs and must wait for one.
 		snapshot = &v1ProjectStaffSnapshot{staff: map[string]string{}}
-		if edChanged || pmChanged {
-			log.WarnContext(ctx, "v1 replica not yet available; skipping ED/PM while syncing Formation Lead")
+		if edChanged || pmChanged || dateChanged {
+			log.WarnContext(ctx, "v1 replica not yet available; skipping ED/PM and announcement date while syncing Formation Lead")
 		}
-		edChanged, pmChanged = false, false
+		edChanged, pmChanged, dateChanged = false, false, false
 	}
 
 	// Build a partial payload carrying only the fields that changed in v2 and
@@ -645,6 +666,16 @@ func handleProjectSettingsUpdated(msg *nats.Msg) {
 		}
 		payload[field.payloadKey] = target
 		written[field.v1Field] = target
+	}
+	if dateChanged {
+		current, _, uncertain := recentV1StaffWrites.current(sfid, v1AnnouncementDateField, snapshot.staff[v1AnnouncementDateField], snapshot.revision, now)
+		if newDate == current && !uncertain {
+			log.DebugContext(ctx, "announcement date already matches v1 state, omitting from v1 write")
+		} else {
+			// The write log holds "" for a clear, as the replica does.
+			payload["ExpectedAnnouncementDate"] = cmp.Or(newDate, v1ClearDateValue)
+			written[v1AnnouncementDateField] = newDate
+		}
 	}
 	var formationPayload *events.FormationLead
 	var formationBaseline map[string]string
@@ -873,6 +904,15 @@ func formationLeadEventsEqual(a, b *events.FormationLead) bool {
 	return *a == *b
 }
 
+// settingsDate is the date-only form of an event's settings date, the format
+// v1 stores; "" means unset. The value is not converted between time zones.
+func settingsDate(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.Format(time.DateOnly)
+}
+
 // staffUserInfosEqual compares event staff snapshots by identity fields
 // (username/email) only — name/avatar drift on the same user must not trigger
 // a v1 write, since v1 stores only the contact reference.
@@ -952,13 +992,14 @@ func resolveV1StaffSFID(ctx context.Context, log *slog.Logger, info *events.User
 }
 
 // patchV1ProjectStaff sends a PATCH request to the v1 API Gateway
-// project-service to update a project's staff assignments — the same contract
-// PCC's edit-project-staff dialog uses, including the "None" clear literal
-// (mirror: patchV1User in handlers_profile_v2tov1.go).
+// project-service to update a project's staff assignments and announcement
+// date — the same contract PCC's project dialogs use, including the "None"
+// staff clear literal (mirror: patchV1User in handlers_profile_v2tov1.go).
 //
-// fields carries only the staff keys being changed (ExecutiveDirectorID and/or
-// ProgramManagerID); the v1 PATCH leaves omitted fields untouched, as PCC's
-// other project dialogs (edit-legal, edit-project-details) rely on.
+// fields carries only the keys being changed (ExecutiveDirectorID,
+// ProgramManagerID and/or ExpectedAnnouncementDate); the v1 PATCH leaves
+// omitted fields untouched, as PCC's other project dialogs (edit-legal,
+// edit-project-details) rely on.
 func patchV1ProjectStaff(ctx context.Context, sfid string, fields map[string]string) error {
 	return patchV1ProjectFields(ctx, sfid, fields)
 }

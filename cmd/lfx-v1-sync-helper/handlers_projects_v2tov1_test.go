@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1245,7 +1246,7 @@ func TestHandleProjectSettingsUpdated_VersionedSnapshotMatchesFieldReader(t *tes
 	t.Cleanup(func() { v1KV = origKV })
 
 	key := "salesforce-project__c." + bridgeTestProjectSFID
-	kv.data[key] = []byte(`{"sfid":"` + bridgeTestProjectSFID + `","executive_director__c":" 0034100001oQRLDAA4 ","program_manager__c":"` + bridgeTestPMSFID + `","formation_lead_name":" Alice Example ","formation_lead_email":" alice@example.com ","formation_lead_avatar":" https://example.com/avatar.png "}`)
+	kv.data[key] = []byte(`{"sfid":"` + bridgeTestProjectSFID + `","executive_director__c":" 0034100001oQRLDAA4 ","program_manager__c":"` + bridgeTestPMSFID + `","formation_lead_name":" Alice Example ","formation_lead_email":" alice@example.com ","formation_lead_avatar":" https://example.com/avatar.png ","expected_announcement_date__c":"2027-03-15T00:00:00Z"}`)
 	kv.rev[key] = 12
 
 	snapshot, err := readV1ProjectStaffSnapshot(t.Context(), bridgeTestProjectSFID)
@@ -1265,6 +1266,9 @@ func TestHandleProjectSettingsUpdated_VersionedSnapshotMatchesFieldReader(t *tes
 		if got := snapshot.staff[field]; got != want {
 			t.Errorf("%s = %q, want exact value %q", field, got, want)
 		}
+	}
+	if got := snapshot.staff["expected_announcement_date__c"]; got != "2027-03-15" {
+		t.Errorf("expected_announcement_date__c = %q, want date only", got)
 	}
 	staff, err := getV1ProjectStaffSFIDs(t.Context(), bridgeTestProjectSFID)
 	if err != nil || staff["program_manager__c"] != bridgeTestPMSFID || staff["executive_director__c"] != "0034100001oQRLDAA4" {
@@ -1797,5 +1801,150 @@ func TestHandleProjectSettingsUpdated_LateEarlierWriteCannotSuppressReassignment
 	mu.Unlock()
 	if spy.patchCalls != 4 || got != "003SYNTHETIC-C" {
 		t.Fatalf("late B suppressed required C: PATCHes=%d livePCC=%q; want 4 and C", spy.patchCalls, got)
+	}
+}
+
+// settingsWithDate is a settings snapshot carrying only an announcement date;
+// an empty string means no date.
+func settingsWithDate(t *testing.T, date string) events.ProjectSettings {
+	t.Helper()
+	if date == "" {
+		return events.ProjectSettings{}
+	}
+	parsed, err := time.Parse(time.DateOnly, date)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return events.ProjectSettings{AnnouncementDate: &parsed}
+}
+
+func sendDateChange(t *testing.T, from, to string, origins ...string) {
+	t.Helper()
+	handleProjectSettingsUpdated(settingsUpdatedMsg(t, "test-actor",
+		settingsWithDate(t, from), settingsWithDate(t, to), origins...))
+}
+
+// staleDateReplica stubs the v1-objects announcement date, which tests change
+// between events to model WAL replication lag and PCC edits.
+func staleDateReplica(t *testing.T, replicated *string, revision *uint64) {
+	t.Helper()
+	readV1ProjectStaffSnapshot = func(context.Context, string) (*v1ProjectStaffSnapshot, error) {
+		return &v1ProjectStaffSnapshot{
+			staff:    map[string]string{"expected_announcement_date__c": *replicated},
+			revision: *revision,
+		}, nil
+	}
+}
+
+func TestHandleProjectSettingsUpdated_AnnouncementDate(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		replica          string
+		from, to         string
+		origins          []string
+		wantCalls        int
+		wantPayloadValue string
+	}{
+		{name: "edit reaches v1 as date only", replica: "2027-01-10", from: "2027-01-10", to: "2027-03-15", wantCalls: 1, wantPayloadValue: "2027-03-15"},
+		{name: "first date", from: "", to: "2027-03-15", wantCalls: 1, wantPayloadValue: "2027-03-15"},
+		{name: "clear", replica: "2027-01-10", from: "2027-01-10", to: "", wantCalls: 1, wantPayloadValue: "0001-01-01"},
+		{name: "already matches v1", replica: "2027-03-15", from: "2027-01-10", to: "2027-03-15"},
+		{name: "already clear in v1", from: "2027-01-10", to: ""},
+		{name: "unchanged date", replica: "2027-01-10", from: "2027-03-15", to: "2027-03-15"},
+		{name: "v1 sync origin echo", replica: "2027-01-10", from: "2027-01-10", to: "2027-03-15", origins: []string{events.OriginV1SyncHelper}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spy := setupStaffBridgeTest(t, http.StatusOK)
+			replica, revision := tc.replica, uint64(1)
+			staleDateReplica(t, &replica, &revision)
+
+			sendDateChange(t, tc.from, tc.to, tc.origins...)
+
+			if spy.patchCalls != tc.wantCalls {
+				t.Fatalf("PATCH calls = %d, want %d", spy.patchCalls, tc.wantCalls)
+			}
+			if tc.wantCalls == 0 {
+				return
+			}
+			want := map[string]string{"ExpectedAnnouncementDate": tc.wantPayloadValue}
+			if !maps.Equal(spy.lastBody, want) {
+				t.Errorf("PATCH body = %v, want %v", spy.lastBody, want)
+			}
+		})
+	}
+}
+
+func TestHandleProjectSettingsUpdated_StaffChangeOmitsUnchangedAnnouncementDate(t *testing.T) {
+	spy := setupStaffBridgeTest(t, http.StatusOK)
+	replicated := "0034100001origED"
+	staleStaffReplica(t, &replicated)
+
+	old := settingsWithDate(t, "2027-03-15")
+	next := settingsWithDate(t, "2027-03-15")
+	next.ExecutiveDirector = &events.UserInfo{Username: "staffnew"}
+	handleProjectSettingsUpdated(settingsUpdatedMsg(t, "test-actor", old, next))
+
+	if spy.patchCalls != 1 {
+		t.Fatalf("PATCH calls = %d, want 1", spy.patchCalls)
+	}
+	if got, present := spy.lastBody["ExpectedAnnouncementDate"]; present {
+		t.Errorf("ExpectedAnnouncementDate = %q sent, want omitted", got)
+	}
+}
+
+// Reverting or clearing before v1-objects replicates the first PATCH must still
+// be sent: the replica shows the old value, but v1 holds the new one.
+func TestHandleProjectSettingsUpdated_AnnouncementDateRevertBeforeReplication(t *testing.T) {
+	for name, original := range map[string]string{"restore": "2027-01-10", "clear": ""} {
+		t.Run(name, func(t *testing.T) {
+			spy := setupStaffBridgeTest(t, http.StatusOK)
+			replica, revision := original, uint64(1)
+			staleDateReplica(t, &replica, &revision)
+
+			sendDateChange(t, original, "2027-03-15")
+			sendDateChange(t, "2027-03-15", original)
+
+			if spy.patchCalls != 2 {
+				t.Fatalf("PATCH calls = %d, want 2", spy.patchCalls)
+			}
+			want := original
+			if want == "" {
+				want = "0001-01-01"
+			}
+			if got := spy.lastBody["ExpectedAnnouncementDate"]; got != want {
+				t.Errorf("ExpectedAnnouncementDate = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// Our own WAL echo acknowledges the write without another PATCH; a later PCC
+// edit is then authoritative, and a v2 edit over it is sent like a staff edit.
+func TestHandleProjectSettingsUpdated_AnnouncementDateEchoAndPCCEdit(t *testing.T) {
+	spy := setupStaffBridgeTest(t, http.StatusOK)
+	replica, revision := "2027-01-10", uint64(1)
+	staleDateReplica(t, &replica, &revision)
+
+	sendDateChange(t, "2027-01-10", "2027-03-15")
+	replica, revision = "2027-03-15", 2
+	replicateBridgeStaff(t, revision, map[string]any{"expected_announcement_date__c": replica + "T00:00:00Z"})
+	if spy.patchCalls != 1 {
+		t.Fatalf("PATCH calls after own echo = %d, want 1", spy.patchCalls)
+	}
+	if _, pending, _ := recentV1StaffWrites.current(bridgeTestProjectSFID, "expected_announcement_date__c", replica, revision, staffWriteNow()); pending {
+		t.Error("write still pending after its WAL echo")
+	}
+
+	// PCC moves the date; the v1->v2 echo of that edit is not sent back.
+	replica, revision = "2027-05-01", 3
+	sendDateChange(t, "2027-03-15", "2027-05-01", events.OriginV1SyncHelper)
+	if spy.patchCalls != 1 {
+		t.Fatalf("PATCH calls after PCC echo = %d, want 1", spy.patchCalls)
+	}
+
+	// A deliberate v2 edit over the PCC value is sent.
+	sendDateChange(t, "2027-05-01", "2027-03-15")
+	if spy.patchCalls != 2 || spy.lastBody["ExpectedAnnouncementDate"] != "2027-03-15" {
+		t.Errorf("PATCH calls = %d, body = %v; want 2 with 2027-03-15", spy.patchCalls, spy.lastBody)
 	}
 }
