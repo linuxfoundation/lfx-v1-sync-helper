@@ -33,3 +33,8 @@ SPELL_CSPELL_ANALYZE_FILE_NAMES: false
 # Ignore YAML files with templating macros; these typically fail linting and/or
 # schema checking.
 FILTER_REGEX_EXCLUDE: '(templates/.*\.yml|templates/.*\.yaml)'
+# v8r picks a schema by file name, and Goa's generated gen/http/openapi.* match
+# the schemastore OpenAPI 3.x schema. Its $ref chain ends at json-schema.org,
+# which serves CI runners a bot challenge and fails the run.
+JSON_V8R_FILTER_REGEX_EXCLUDE: "(^|/)gen/"
+YAML_V8R_FILTER_REGEX_EXCLUDE: "(^|/)gen/"
