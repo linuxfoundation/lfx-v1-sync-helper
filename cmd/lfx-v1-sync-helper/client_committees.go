@@ -92,6 +92,12 @@ func updateCommittee(ctx context.Context, committeeUID string, v1Data map[string
 		mapV2CategoryToV1(stringPtrToString(currentBase.Category)) == typeVal {
 		payload.Category = stringPtrToString(currentBase.Category)
 	}
+	// V1 has no "Formation Group" type and receives "Other" for it, so "Other"
+	// coming back is not a category change. Any other V1 type still overrides.
+	if typeVal, ok := v1Data["type__c"].(string); ok && typeVal == "Other" &&
+		stringPtrToString(currentBase.Category) == formationGroupCategory {
+		payload.Category = formationGroupCategory
+	}
 	// While the member backfill holds this committee's enable_voting, keep
 	// v2's (temporarily relaxed) value; other v1 base edits still sync.
 	held, err := committeeSettingHeld(ctx, committeeUID, holdFieldEnableVoting)

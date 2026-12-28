@@ -347,6 +347,7 @@ func TestMapV2CategoryToV1(t *testing.T) {
 		{"Newsletter passes through", "Newsletter", "Newsletter"},
 		{"Technical Oversight Committee collapses to combined value", "Technical Oversight Committee", "Technical Oversight Committee/Technical Advisory Committee"},
 		{"Technical Advisory Committee collapses to combined value", "Technical Advisory Committee", "Technical Oversight Committee/Technical Advisory Committee"},
+		{"Formation Group has no v1 equivalent", "Formation Group", "Other"},
 		{"allowlisted control value passes through", "Other", "Other"},
 		{"empty value falls back to Other", "", "Other"},
 		{"unrecognized value falls back to Other", "Not A Category", "Other"},

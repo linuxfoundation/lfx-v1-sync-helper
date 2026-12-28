@@ -2337,12 +2337,15 @@ func resolveCommitteeMemberRecordSFID(ctx context.Context, memberUID string) str
 
 // mapV2CategoryToV1 converts a v2 committee category to the equivalent v1 API value.
 // v1 uses a combined "Technical Oversight Committee/Technical Advisory Committee" for both
-// separate v2 values. All other v2 values match v1 directly.
+// separate v2 values. v1 has no "Formation Group", so it is sent as "Other" (updateCommittee
+// keeps the v2 value when "Other" comes back). All other v2 values match v1 directly.
 // Returns "Other" as a fallback for unrecognized values.
 func mapV2CategoryToV1(category string) string {
 	switch category {
 	case "Technical Oversight Committee", "Technical Advisory Committee":
 		return "Technical Oversight Committee/Technical Advisory Committee"
+	case formationGroupCategory:
+		return "Other"
 	case "Ambassador", "Board", "Code of Conduct", "Committers", "Expert Group",
 		"Finance Committee", "Government Advisory Council", "Legal Committee", "Maintainers",
 		"Marketing Committee/Sub Committee", "Marketing Mailing List",
