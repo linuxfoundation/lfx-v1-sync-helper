@@ -53,9 +53,10 @@ func stubAccountRowLookup(t *testing.T, fn func(context.Context, string) (*accou
 	t.Cleanup(func() { lookupB2CAccountBySFIDFn, logger = orig, origLogger })
 }
 
-// testAccountRow returns a Company Account salesforce.account row with the
-// given name, account_domain__c and isdeleted values; an empty string leaves a
-// column NULL.
+// testAccountRow returns a B2B-backed (sfid_b2b = sfid) Company Account
+// salesforce.account row with the given name, account_domain__c and
+// isdeleted values; an empty string leaves a column NULL. sparseAccount
+// clears its sfid_b2b.
 func testAccountRow(sfid, name, domain string, isDeleted sql.NullBool) *accountRow {
 	return &accountRow{
 		ID:           sfid,
@@ -63,7 +64,21 @@ func testAccountRow(sfid, name, domain string, isDeleted sql.NullBool) *accountR
 		Domain:       sql.NullString{String: domain, Valid: domain != ""},
 		IsDeleted:    isDeleted,
 		RecordTypeID: sql.NullString{String: v1OrgServiceRecordTypeIDs[0], Valid: true},
+		SFIDB2B:      sql.NullString{String: sfid, Valid: sfid != ""},
 	}
+}
+
+// sparseAccount clears row's sfid_b2b, making it a sparse Organization
+// Service account (an "lf..." Prospect duplicate with no B2B account).
+func sparseAccount(row *accountRow) *accountRow {
+	row.SFIDB2B = sql.NullString{}
+	return row
+}
+
+// withWebsite sets row's website column.
+func withWebsite(row *accountRow, website string) *accountRow {
+	row.Website = sql.NullString{String: website, Valid: website != ""}
+	return row
 }
 
 func withRecordType(row *accountRow, recordTypeID string) *accountRow {

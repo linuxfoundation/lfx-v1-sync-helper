@@ -47,17 +47,29 @@ const v1MemberWriteFreshness = v1StaffWriteFreshness
 // votingUnset reports that the v2 member has no voting status, so the
 // v1NoVotingStatus the payload carries may equal a v1 "" or "None". An
 // explicit v2 "Observer" must still be written over a v1 "" or "None".
-func v1CommitteeMemberPatchIsNoop(ctx context.Context, log *slog.Logger, memberUID, committeeSFID, memberSFID, recordSFID string, payload projectServiceCommitteeMemberUpdate, votingUnset bool) bool {
-	noop, _ := v1CommitteeMemberPatchCheck(ctx, log, memberUID, committeeSFID, memberSFID, recordSFID, payload, votingUnset)
+//
+// When the record is read, an OrganizationID that only stands for the
+// record's sparse account__c is dropped from payload first
+// (dropSparseTwinOrganizationID), so it neither makes the PATCH differ nor
+// rewrites the v1 account when another field does. So is one resolved for a
+// v2 organization with no id that only mirrors the v1 account
+// (dropMirroredOrganizationID); v2Org is the event's organization. While an
+// earlier PATCH is recent, the replica may not show its account__c, so the
+// record is read from the v1 platform database instead, for those drops
+// only.
+func v1CommitteeMemberPatchIsNoop(ctx context.Context, log *slog.Logger, memberUID, committeeSFID, memberSFID, recordSFID string, payload *projectServiceCommitteeMemberUpdate, v2Org v2MemberOrg, votingUnset bool) bool {
+	noop, _ := v1CommitteeMemberPatchCheck(ctx, log, memberUID, committeeSFID, memberSFID, recordSFID, payload, v2Org, votingUnset)
 	return noop
 }
 
 // v1CommitteeMemberPatchCheck is v1CommitteeMemberPatchIsNoop that also
 // returns the names (never the values) of the fields that differ from the v1
 // record. diffs is empty when noop is true or when the record could not be
-// compared.
-func v1CommitteeMemberPatchCheck(ctx context.Context, log *slog.Logger, memberUID, committeeSFID, memberSFID, recordSFID string, payload projectServiceCommitteeMemberUpdate, votingUnset bool) (noop bool, diffs []string) {
-	if recentV1CommitteeMemberWrite(ctx, log, memberUID) {
+// compared. Like v1CommitteeMemberPatchIsNoop, it may clear
+// payload.OrganizationID.
+func v1CommitteeMemberPatchCheck(ctx context.Context, log *slog.Logger, memberUID, committeeSFID, memberSFID, recordSFID string, payload *projectServiceCommitteeMemberUpdate, v2Org v2MemberOrg, votingUnset bool) (noop bool, diffs []string) {
+	recent := recentV1CommitteeMemberWrite(ctx, log, memberUID)
+	if recent && payload.OrganizationID == "" {
 		return false, nil
 	}
 	if recordSFID == "" {
@@ -68,6 +80,11 @@ func v1CommitteeMemberPatchCheck(ctx context.Context, log *slog.Logger, memberUI
 		return false, nil
 	}
 	log = log.With("record_sfid", recordSFID)
+
+	if recent {
+		dropUnchangedV1OrganizationFromDB(ctx, log, recordSFID, committeeSFID, memberSFID, payload, v2Org)
+		return false, nil
+	}
 
 	if v1KV == nil {
 		log.DebugContext(ctx, "v1-objects KV unavailable, sending PATCH without no-op check")
@@ -87,12 +104,146 @@ func v1CommitteeMemberPatchCheck(ctx context.Context, log *slog.Logger, memberUI
 		return false, nil
 	}
 
-	diffs = committeeMemberPatchDiffs(payload, record, votingUnset)
+	dropUnchangedV1Organization(ctx, log, record, payload, v2Org)
+	diffs = committeeMemberPatchDiffs(*payload, record, votingUnset)
 	if len(diffs) > 0 {
 		log.With("differing_fields", diffs).DebugContext(ctx, "v1 committee member differs from the PATCH payload")
 		return false, diffs
 	}
 	return true, nil
+}
+
+// v2MemberOrg is the organization of a v2 committee member event.
+type v2MemberOrg struct {
+	ID, Name, Website string
+}
+
+// v2MemberOrgFromEventData returns the organization of a v2 committee member
+// event (zero when it has none).
+func v2MemberOrgFromEventData(data map[string]any) v2MemberOrg {
+	org, _ := data["organization"].(map[string]any)
+	id, _ := org["id"].(string)
+	name, _ := org["name"].(string)
+	website, _ := org["website"].(string)
+	return v2MemberOrg{ID: id, Name: name, Website: website}
+}
+
+// dropUnchangedV1Organization clears payload.OrganizationID when it would
+// only replace the v1 record's account__c with an account v2 does not
+// actually hold apart from it: dropSparseTwinOrganizationID, then
+// dropMirroredOrganizationID.
+func dropUnchangedV1Organization(ctx context.Context, log *slog.Logger, record map[string]any, payload *projectServiceCommitteeMemberUpdate, v2Org v2MemberOrg) {
+	dropSparseTwinOrganizationID(ctx, log, record, payload)
+	dropMirroredOrganizationID(ctx, log, record, payload, v2Org)
+}
+
+// dropMirroredOrganizationID clears payload.OrganizationID when the v2
+// organization has no id and its name (trimmed, case-insensitive) and
+// normalized website equal the name and domain (domainForAccountRow) of the
+// v1 record's live, non-placeholder account__c. committee-service clears an
+// id that is not a b2b_org, so a member whose v1 account is a sparse account
+// with no same-name B2B twin holds only that account's name and website in
+// v2. Resolving them again (the domain search ranks B2B-backed accounts
+// first, alias-only matches included) can pick another company, and the
+// PATCH would move the person's account in every row of the project. In
+// that case v2 only mirrors the v1 account, so the v1 account is left as it
+// is. A lookup error, or a name or domain that differs, leaves the payload
+// unchanged.
+func dropMirroredOrganizationID(ctx context.Context, log *slog.Logger, record map[string]any, payload *projectServiceCommitteeMemberUpdate, v2Org v2MemberOrg) {
+	if payload.OrganizationID == "" || strings.TrimSpace(v2Org.ID) != "" {
+		return
+	}
+	name, domain := strings.TrimSpace(v2Org.Name), normalizeDomain(v2Org.Website)
+	if name == "" || domain == "" {
+		return
+	}
+	v1Account, ok := v1RecordString(record, "account__c")
+	if !ok || v1Account == "" || sfidsEqual(v1Account, payload.OrganizationID) {
+		return
+	}
+	v1Account = normalizeAccountSFID(v1Account)
+	if isIndividualPlaceholderAccount(v1Account) {
+		return
+	}
+	lookupCtx, cancel := orgResolutionContext(ctx)
+	row, err := lookupB2CAccountBySFIDFn(lookupCtx, v1Account)
+	cancel()
+	if err != nil {
+		log.With(errKey, err, "account_sfid", v1Account).
+			DebugContext(ctx, "could not read v1 member account, keeping organization in PATCH")
+		return
+	}
+	if row == nil || !row.IsDeleted.Valid || row.IsDeleted.Bool ||
+		!strings.EqualFold(strings.TrimSpace(row.Name.String), name) || domainForAccountRow(row) != domain {
+		return
+	}
+	log.With("account_sfid", v1Account, "organization_id", payload.OrganizationID).
+		InfoContext(ctx, "v2 organization has no id and mirrors the v1 member's account, leaving the v1 account unchanged")
+	payload.OrganizationID = ""
+}
+
+// lookupV1MemberOrgFn is lookupV1MemberOrg. Tests may replace it.
+var lookupV1MemberOrgFn = lookupV1MemberOrg
+
+// dropSparseTwinOrganizationID clears payload.OrganizationID when the v1
+// record's account__c is a sparse account (no B2B account) that
+// lookupV1MemberOrg replaces with exactly that organization. v1→v2 stores the
+// replacement in v2, so every later v2 update of the member, re-index events
+// included, would otherwise PATCH v1 from the sparse account to the B2B one,
+// and project-management copies a member's account to all of that person's
+// rows in the project. OrganizationID is omitempty, so the v1 account is left
+// as it is; sparse v1 accounts are fixed by data repair, not by this sync. A
+// lookup error leaves the payload unchanged (the PATCH is sent as before).
+func dropSparseTwinOrganizationID(ctx context.Context, log *slog.Logger, record map[string]any, payload *projectServiceCommitteeMemberUpdate) {
+	if payload.OrganizationID == "" {
+		return
+	}
+	v1Account, ok := v1RecordString(record, "account__c")
+	if !ok || v1Account == "" || sfidsEqual(v1Account, payload.OrganizationID) {
+		return
+	}
+	// Bounded like the org resolution that built the payload, so a slow
+	// domain search leaves time for the member write.
+	lookupCtx, cancel := orgResolutionContext(ctx)
+	org, err := lookupV1MemberOrgFn(lookupCtx, v1Account)
+	cancel()
+	if err != nil {
+		log.With(errKey, err, "account_sfid", v1Account).
+			DebugContext(ctx, "could not resolve v1 member account, keeping organization in PATCH")
+		return
+	}
+	if org.ID == v1Account || !sfidsEqual(org.ID, payload.OrganizationID) {
+		return
+	}
+	log.With("account_sfid", v1Account, "organization_id", payload.OrganizationID).
+		InfoContext(ctx, "v2 organization is the B2B-backed account for the v1 member's sparse account, leaving the v1 account unchanged")
+	payload.OrganizationID = ""
+}
+
+// readV1CommitteeMemberRecordFn is dbReadCommitteeMemberRecord. Tests may
+// replace it.
+var readV1CommitteeMemberRecordFn = dbReadCommitteeMemberRecord
+
+// dropUnchangedV1OrganizationFromDB is dropUnchangedV1Organization on the
+// member record read from the v1 platform database rather than the
+// v1-objects replica, which may not yet show a recent PATCH. A read error
+// (including a read from a standby, which may lag the same way), a missing or
+// deleted record, or a record of another committee or member leaves the
+// payload unchanged.
+func dropUnchangedV1OrganizationFromDB(ctx context.Context, log *slog.Logger, recordSFID, committeeSFID, memberSFID string, payload *projectServiceCommitteeMemberUpdate, v2Org v2MemberOrg) {
+	if payload.OrganizationID == "" {
+		return
+	}
+	record, err := readV1CommitteeMemberRecordFn(ctx, recordSFID)
+	if err != nil {
+		log.With(errKey, err).WarnContext(ctx, "failed to read v1 committee member record from the database, keeping organization in PATCH")
+		return
+	}
+	if record == nil || !v1MemberRecordMatches(record, committeeSFID, memberSFID) {
+		log.DebugContext(ctx, "v1 committee member record missing or not this member in the database, keeping organization in PATCH")
+		return
+	}
+	dropUnchangedV1Organization(ctx, log, record, payload, v2Org)
 }
 
 // v1CommitteeMemberWriteKey is the v1-mappings key recording when this

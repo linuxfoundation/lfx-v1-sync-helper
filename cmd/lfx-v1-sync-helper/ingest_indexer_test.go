@@ -233,8 +233,8 @@ func TestResolveOrgIDFromEventData_keepsSFID(t *testing.T) {
 	sfid := "0014100000Te2ovAAB"
 	orig := lookupLiveV1B2CAccountSFIDFn
 	t.Cleanup(func() { lookupLiveV1B2CAccountSFIDFn = orig })
-	lookupLiveV1B2CAccountSFIDFn = func(_ context.Context, accountSFID string) (string, error) {
-		return accountSFID, nil
+	lookupLiveV1B2CAccountSFIDFn = func(_ context.Context, accountSFID string) (*liveV1Account, error) {
+		return &liveV1Account{SFID: accountSFID, B2BBacked: true}, nil
 	}
 	data := map[string]any{
 		"organization": map[string]any{

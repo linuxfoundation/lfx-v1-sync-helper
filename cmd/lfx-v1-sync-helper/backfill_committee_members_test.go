@@ -332,6 +332,10 @@ func TestClassifyMemberCommittees(t *testing.T) {
 			// Non-blank, but parseWebsiteURL rejects it, so the live mapper
 			// sends no website.
 			return &V1Organization{ID: sfid, Name: "Org", Domain: "example .org"}, nil
+		case "sparse-replaced":
+			// lookupV1MemberOrg replaced a sparse account with its B2B
+			// twin; the B2B check must use the replacement.
+			return &V1Organization{ID: "b2b", Name: "Org"}, nil
 		}
 		return &V1Organization{ID: sfid, Name: "Org"}, nil
 	}
@@ -347,7 +351,7 @@ func TestClassifyMemberCommittees(t *testing.T) {
 
 	committees := []*memberCommittee{
 		{uid: "voting", members: []memberRow{{sfid: "a"}, {sfid: "b", accountSFID: "unresolved"}, {sfid: "c", accountSFID: "db-error"}}},
-		{uid: "email", members: []memberRow{{sfid: "d", accountSFID: "non-b2b"}, {sfid: "e", accountSFID: "b2b"}, {sfid: "f", accountSFID: "with-domain"}, {sfid: "j", accountSFID: "b2b-error"}, {sfid: "k", accountSFID: "bad-domain"}}},
+		{uid: "email", members: []memberRow{{sfid: "d", accountSFID: "non-b2b"}, {sfid: "e", accountSFID: "b2b"}, {sfid: "f", accountSFID: "with-domain"}, {sfid: "j", accountSFID: "b2b-error"}, {sfid: "k", accountSFID: "bad-domain"}, {sfid: "l", accountSFID: "sparse-replaced"}}},
 		{uid: "open", members: []memberRow{{sfid: "g"}}},
 		{uid: "missing", members: []memberRow{{sfid: "h"}}},
 		{uid: "broken", members: []memberRow{{sfid: "i"}}},
@@ -357,7 +361,7 @@ func TestClassifyMemberCommittees(t *testing.T) {
 
 	want := map[string]string{
 		"a": memberCauseOrgMissing, "b": memberCauseOrgLookupFailed, "c": memberCauseOrgLookupError, "j": memberCauseOrgLookupError, "k": memberCauseOrgNotB2BNoDomain,
-		"d": memberCauseOrgNotB2BNoDomain, "e": memberCauseNotBlocked, "f": memberCauseNotBlocked,
+		"d": memberCauseOrgNotB2BNoDomain, "e": memberCauseNotBlocked, "f": memberCauseNotBlocked, "l": memberCauseNotBlocked,
 		"g": memberCauseNotBlocked, "h": memberCauseCommitteeNotInV2, "i": memberCauseSettingsReadError,
 	}
 	for _, c := range committees {
@@ -369,7 +373,7 @@ func TestClassifyMemberCommittees(t *testing.T) {
 	}
 	// The two lookup errors and the unreadable committee are errors; the
 	// broken committee's member has its own settings_read_error cause.
-	if res.errors != 3 || res.causes[memberCauseOrgLookupError] != 2 || res.causes[memberCauseNotBlocked] != 3 ||
+	if res.errors != 3 || res.causes[memberCauseOrgLookupError] != 2 || res.causes[memberCauseNotBlocked] != 4 ||
 		res.causes[memberCauseCommitteeNotInV2] != 1 || res.causes[memberCauseSettingsReadError] != 1 {
 		t.Errorf("errors = %d, causes = %+v", res.errors, res.causes)
 	}

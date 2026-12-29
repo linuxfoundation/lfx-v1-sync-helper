@@ -188,8 +188,9 @@ func TestV1OrgServiceTrimmedWebsiteSQL(t *testing.T) {
 
 // TestOrgCreateConflictQueryOrdersWebsiteMatchesFirst pins the conflict
 // query: website matches are ordered before the limit, so name-only matches
-// cannot crowd them out, and the website comparison trims no whitespace,
-// like the Organization Service.
+// cannot crowd them out, then B2B-backed accounts. The website comparison
+// trims no whitespace, like the Organization Service, and the filter is the
+// service's uniqueness checks (ordering is the only addition).
 func TestOrgCreateConflictQueryOrdersWebsiteMatchesFirst(t *testing.T) {
 	db := testBunDB(t)
 	base := func() *bun.SelectQuery {
@@ -198,19 +199,20 @@ func TestOrgCreateConflictQueryOrdersWebsiteMatchesFirst(t *testing.T) {
 	trimmed := func(column string) string {
 		return `RTRIM(REPLACE(REPLACE(REPLACE(` + column + `, 'https://', ''), 'http://', ''), 'www.', ''), '/')`
 	}
+	b2b := `(a.sfid_b2b IS NOT NULL AND btrim(a.sfid_b2b, ` + whitespaceTrimSetSQL + `) <> '')`
 	got := orgCreateConflictQuery(base(), "example.com", []string{"example org"}, []string{"001000000000001AAA"}).String()
 	want := `SELECT a.sfid FROM salesforce.account AS a WHERE (a.isdeleted = false) AND ((` +
 		trimmed("a.website") + ` = 'example.com') OR (` + trimmed("a.account_domain__c") + ` = 'example.com') OR (lower(a.name) IN ('example org'))) ` +
 		`AND (a.sfid NOT IN ('001000000000001AAA')) ` +
 		`ORDER BY (` + trimmed("a.website") + ` = 'example.com' OR ` + trimmed("a.account_domain__c") + ` = 'example.com') DESC NULLS LAST, ` +
-		`a.createddate ASC NULLS LAST, a.sfid ASC LIMIT 100`
+		b2b + ` DESC, a.createddate ASC NULLS LAST, a.sfid ASC LIMIT 100`
 	if got != want {
 		t.Errorf("query =\n%s\nwant\n%s", got, want)
 	}
 
 	got = orgCreateConflictQuery(base(), "", []string{"example org"}, nil).String()
 	want = `SELECT a.sfid FROM salesforce.account AS a WHERE (a.isdeleted = false) AND ((lower(a.name) IN ('example org'))) ` +
-		`ORDER BY a.createddate ASC NULLS LAST, a.sfid ASC LIMIT 100`
+		`ORDER BY ` + b2b + ` DESC, a.createddate ASC NULLS LAST, a.sfid ASC LIMIT 100`
 	if got != want {
 		t.Errorf("name-only query =\n%s\nwant\n%s", got, want)
 	}
@@ -302,7 +304,7 @@ func TestResolveOrgIDAccountLookupError(t *testing.T) {
 	errDB := errors.New("connection refused")
 	orig := lookupLiveV1B2CAccountSFIDFn
 	t.Cleanup(func() { lookupLiveV1B2CAccountSFIDFn = orig })
-	lookupLiveV1B2CAccountSFIDFn = func(context.Context, string) (string, error) { return "", errDB }
+	lookupLiveV1B2CAccountSFIDFn = func(context.Context, string) (*liveV1Account, error) { return nil, errDB }
 	_, err := resolveOrgID(t.Context(), conflictTestOrgSFID, "Example Org", "https://example.com")
 	if !errors.Is(err, errV1OrgSearchFailed) || !errors.Is(err, errDB) {
 		t.Fatalf("resolveOrgID() error = %v; want errV1OrgSearchFailed wrapping the database error", err)
