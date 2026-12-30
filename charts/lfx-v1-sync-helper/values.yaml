@@ -282,7 +282,8 @@ app:
       value: "false"
     # V2_TO_V1_PROJECT_STAFF_SYNC_ENABLED enables the v2-to-v1 project staff bridge (GH-1802):
     # subscribes to lfx.projects-api.project_settings.updated and pushes executive_director /
-    # program_manager changes back to the v1 platform via the v1 API Gateway.
+    # program_manager / formation_lead / announcement_date changes back to the v1 platform
+    # via the v1 API Gateway.
     # opportunity_owner stays one-way v1-to-v2. Accepts truthy values: "true", "yes", "t", "y", "1".
     V2_TO_V1_PROJECT_STAFF_SYNC_ENABLED:
       value: "false"

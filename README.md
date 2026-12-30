@@ -550,7 +550,7 @@ Loop detection: if a non-tombstoned reverse mapping already exists for the v2 ob
 
 #### Project staff sync (GH-1802)
 
-When `V2_TO_V1_PROJECT_STAFF_SYNC_ENABLED=true`, the service also subscribes to `lfx.projects-api.project_settings.updated` (published by project-service on every settings write, with before/after snapshots) and pushes `executive_director` / `program_manager` changes back to the v1 platform via `PATCH {LFX_API_GW}project-service/v1/projects/{sfid}` — the same v1 contract PCC's own staff edit dialog uses, including `"None"` to clear an assignment. This is the return path for the LFX One staff dialog (lfx-self-serve `PUT /projects/{uid}/staff`, which edits one role per save).
+When `V2_TO_V1_PROJECT_STAFF_SYNC_ENABLED=true`, the service also subscribes to `lfx.projects-api.project_settings.updated` (published by project-service on every settings write, with before/after snapshots) and pushes `executive_director` / `program_manager` / `formation_lead` / `announcement_date` changes back to the v1 platform via `PATCH {LFX_API_GW}project-service/v1/projects/{sfid}` — the same v1 contract PCC's own staff edit dialog uses, including `"None"` to clear an assignment. This is the return path for the LFX One staff dialog (lfx-self-serve `PUT /projects/{uid}/staff`, which edits one role per save).
 
 Only the roles that actually changed in the event are sent. The v1 PATCH is partial (PCC's other project dialogs send disjoint field subsets), so an unchanged role is omitted rather than re-sent from the `v1-objects` replica — that replica lags v1 by the WAL pipeline, and echoing it back would revert a newer v1 assignment when two single-role edits land inside the lag window.
 
@@ -560,13 +560,16 @@ A role assigned in v2 that cannot be resolved to a v1 contact — LFX One allows
 
 Removals propagate in the v1→v2 direction as well (GH-179): a role cleared in PCC arrives as an empty SFID field, which the settings sync treats as a deliberate clear — the settings PUT (a full-document replace) fires with the role omitted, storing it as cleared. Previously that write was gated on at least one non-nil settings field, so a removal that arrived with no other settings change was silently dropped and the stale person lingered on the LFX One staff card.
 
-Staff-field direction coverage:
+**Announcement date (lfx-self-serve#7826).** A changed v2 `announcement_date` is sent as `ExpectedAnnouncementDate` (date only, `YYYY-MM-DD`) on the same PATCH and follows the same rules as the staff roles: unchanged values are omitted, the signed v1 origin and our own WAL echo are not sent back, and a changed value is compared against `v1-objects` and the outstanding write. A clear in v2 is sent as `0001-01-01`, which the v1 API stores as empty (PCC's project details dialog does the same). The v1→v2 direction is unchanged: it keeps the v2 date when the v1 column is empty, so a clear made in PCC does **not** clear v2. As with the staff roles, only settings *updates* are forwarded (a date set when a project is created in v2 is not sent until it changes), and a v1 row handled between a v2 edit and the PATCH replicating can restore the previous date in v2.
+
+Settings-field direction coverage:
 
 | Field | v1→v2 | v2→v1 | Notes |
 | --- | --- | --- | --- |
 | `executive_director` | ✅ | ✅ | Resolves through B2C `merged_user` by username, then email; v1→v2 propagates removals (GH-179) |
 | `program_manager` | ✅ | ✅ | Resolves through B2C `merged_user` by username, then email; v1→v2 propagates removals (GH-179) |
 | `opportunity_owner` | ✅ | ❌ | SFDC-owned; resolves through the B2B user store; one-way only; v1→v2 propagates removals (GH-179) |
+| `announcement_date` | ✅ | ✅ | v1 `expected_announcement_date__c`, date only; a v2 clear clears v1, a v1 clear leaves v2 unchanged |
 | `formation_lead` | ✅ | ✅ | v1 `formation_lead_name`, `formation_lead_email`, `formation_lead_avatar` are contact strings, not a Salesforce contact ID. v2 stores a separate Formation Lead contact in project settings; the reverse PATCH sends a `FormationLead` object (empty subfields to clear). v1 requires the formation-team role or admin for changes. |
 
 For already-mapped projects, run `--backfill-formation-leads --dry-run` first, review the redacted summary (`scanned`, `mapped`, `changed`, `v2_only_conflicts`, `errors`), then run `--backfill-formation-leads --limit 1000 --emit-rate 2` after the project-service API supporting `formation_lead` is deployed. The job updates only project settings using If-Match, leaves other settings intact, and is safe to rerun: identical values are skipped, and an empty v1 contact never clears a populated v2-only contact. `v2_only_conflicts` counts these skipped records for separate review; the bulk job does not resolve them. Avoid concurrent PCC/Self Serve Formation Lead edits during the run: the v1-objects replica can lag the live v1 record. `--limit` caps successful writes per invocation; dry-run reports all differences. Validate counts and spot-check via the v1 and v2 APIs after the run. The one-shot reads project mappings from NATS KV and refuses postgres-only mappings mode; verify that KV is authoritative before running it.
