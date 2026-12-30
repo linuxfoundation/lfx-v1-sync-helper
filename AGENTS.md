@@ -330,6 +330,15 @@ Boot ordering (`main.go`): NATS + `v1-objects` KV handle (the `v1-mappings` buck
 - **An empty `MailingList` or `JoinMode` is never sent to v1** (`mapV2DataToV1CommitteeUpdatePayload`). The v1 committee PATCH validates both before the handler runs, and one invalid field rejects the whole request. `MailingList` must be an email (422 code 601), and `JoinMode` must be one of `open | invite_only | application | closed` (422 code 606). v2 omits `mailing_list` for a committee that has none, and older committees have no `join_mode`, so each hit this. v1 reports one validation error at a time, so fixing one field can reveal the next.
   - The other empty committee text fields (`Description`, `CommitteeWebsite`, `ChatChannel`) pass v1 validation but are ignored (it only writes non-empty strings), so a v2 clear of those does not reach v1. A cleared mailing list or join mode also stays in v1.
 
+#### Committee "Formation Group" category — lfx-self-serve#7795
+
+- v1 has no `type__c` for it: `mapV2CategoryToV1` sends `"Other"`.
+- v1 → v2: `updateCommittee` keeps `"Formation Group"` when v1 reports `"Other"`, the same way it keeps the
+  Technical Oversight / Advisory distinction. Any other v1 type still replaces it, so a v1 edit cannot move
+  such a committee to `"Other"`; change it in v2.
+- The `lfx-v2-committee-service` client validates the category enum in responses, so it must be v0.7.2 or
+  later, and this service must be deployed before any committee uses the category.
+
 #### Committee join mode, v1 → v2
 
 - **Mapping:** v1 `join_mode` is mapped on create (`mapV1DataToCommitteeCreatePayload`) and update (`overlayV1CommitteeUpdatePayload`) only when it is one of `open | invite_only | application | closed` (`v1JoinMode`, trimmed, exact case). Empty, NULL or unknown values are not sent: on update the v2 value is kept, on create the service default applies. An unknown value would reject the whole v2 write.
@@ -394,11 +403,9 @@ Boot ordering (`main.go`): NATS + `v1-objects` KV handle (the `v1-mappings` buck
 
 #### Committee social listening access — lfx-self-serve-ops#387
 
-- **Dependency:** `lfx-v2-committee-service` is pinned to a pseudo-version of main (`cdda6938`, PR #227), which
-  adds the `members_can_view_social_listening` setting; no release tag contained it yet. The older pinned
-  v0.4.26 client lacked the field, so every v1 → v2 business-email settings sync (a full-replace
-  `update-committee-settings`) silently reset it to `false`. Replace the pseudo-version with a release tag once
-  one is cut. The bump also adds new committee-service endpoints to the `NewClient` call (`lfx_v2_client.go`).
+- **Dependency:** `lfx-v2-committee-service` must include the `members_can_view_social_listening` setting
+  (committee-service PR #227; the current v0.7.2 pin does). The older v0.4.26 client lacked the field, so every v1 → v2 business-email settings sync (a full-replace
+  `update-committee-settings`) silently reset it to `false`. The bump also adds new committee-service endpoints to the `NewClient` call (`lfx_v2_client.go`).
   The bumped base update payload also gains `ExternalSources`, which the service replaces wholesale, so
   `seedCommitteeUpdateFromCurrentBase` copies the current list; otherwise an unrelated v1 base edit would clear a
   committee's external group/event links. (`Charter` is also new but an absent charter is preserved by the service.)

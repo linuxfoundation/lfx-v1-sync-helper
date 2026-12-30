@@ -14,6 +14,9 @@ import (
 	committeeservice "github.com/linuxfoundation/lfx-v2-committee-service/gen/committee_service"
 )
 
+// formationGroupCategory is a v2-only committee category: v1 has no type for it.
+const formationGroupCategory = "Formation Group"
+
 // allowedCommitteeCategories defines the valid values for type__c mapping to category.
 var allowedCommitteeCategories = map[string]bool{
 	"Ambassador":                        true,
