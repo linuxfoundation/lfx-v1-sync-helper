@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
 	"testing"
 
 	committeeservice "github.com/linuxfoundation/lfx-v2-committee-service/gen/committee_service"
@@ -87,10 +86,6 @@ func TestCommitteeClientReadsAndUpdatesFormationGroup(t *testing.T) {
 		"mailing_list__c": "Committee", "type__c": "Other", "description__c": "Edited in v1",
 	}, "")
 
-	// Remove this skip when go.mod moves to a committee-service with the category.
-	if err != nil && strings.Contains(err.Error(), "value of body.category must be one of") {
-		t.Skip("pinned committee-service client does not accept Formation Group yet (lfx-self-serve#7795)")
-	}
 	if err != nil || !mutated {
 		t.Fatalf("updateCommittee() = %v, %v", mutated, err)
 	}

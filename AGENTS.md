@@ -336,8 +336,8 @@ Boot ordering (`main.go`): NATS + `v1-objects` KV handle (the `v1-mappings` buck
 - v1 → v2: `updateCommittee` keeps `"Formation Group"` when v1 reports `"Other"`, the same way it keeps the
   Technical Oversight / Advisory distinction. Any other v1 type still replaces it, so a v1 edit cannot move
   such a committee to `"Other"`; change it in v2.
-- The pinned `lfx-v2-committee-service` client validates the category enum in responses, so it must include
-  `"Formation Group"` and be deployed before any committee uses the category.
+- The `lfx-v2-committee-service` client validates the category enum in responses, so it must be v0.7.2 or
+  later, and this service must be deployed before any committee uses the category.
 
 #### Committee join mode, v1 → v2
 
@@ -403,11 +403,9 @@ Boot ordering (`main.go`): NATS + `v1-objects` KV handle (the `v1-mappings` buck
 
 #### Committee social listening access — lfx-self-serve-ops#387
 
-- **Dependency:** `lfx-v2-committee-service` is pinned to a pseudo-version of main (`cdda6938`, PR #227), which
-  adds the `members_can_view_social_listening` setting; no release tag contained it yet. The older pinned
-  v0.4.26 client lacked the field, so every v1 → v2 business-email settings sync (a full-replace
-  `update-committee-settings`) silently reset it to `false`. Replace the pseudo-version with a release tag once
-  one is cut. The bump also adds new committee-service endpoints to the `NewClient` call (`lfx_v2_client.go`).
+- **Dependency:** `lfx-v2-committee-service` must include the `members_can_view_social_listening` setting
+  (committee-service PR #227; the current v0.7.2 pin does). The older v0.4.26 client lacked the field, so every v1 → v2 business-email settings sync (a full-replace
+  `update-committee-settings`) silently reset it to `false`. The bump also adds new committee-service endpoints to the `NewClient` call (`lfx_v2_client.go`).
   The bumped base update payload also gains `ExternalSources`, which the service replaces wholesale, so
   `seedCommitteeUpdateFromCurrentBase` copies the current list; otherwise an unrelated v1 base edit would clear a
   committee's external group/event links. (`Charter` is also new but an absent charter is preserved by the service.)
