@@ -108,6 +108,12 @@ func recordFormationLeadFailure(ctx context.Context, key string, attemptedSource
 		log.With("marker_error", err).DebugContext(ctx, "deferred Formation Lead reconciliation failed for a replaced marker")
 		return
 	}
+	if marker.Failure != nil && marker.Failure.ParkedAt != nil {
+		// Only the cleanup of a deleted project runs on a parked marker. It
+		// was already warned about, so do not park it again.
+		log.DebugContext(ctx, "cleanup of a parked Formation Lead reconciliation failed; retrying")
+		return
+	}
 	now := formationReconcileNow()
 	first := marker.Failure == nil
 	if first {

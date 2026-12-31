@@ -17,6 +17,17 @@ import (
 	"github.com/linuxfoundation/lfx-v2-project-service/pkg/events"
 )
 
+// failingTombstoneStore rejects tombstone writes and nothing else, so that
+// the cleanup fails while the marker itself stays writable.
+type failingTombstoneStore struct{ MappingStore }
+
+func (s failingTombstoneStore) Update(ctx context.Context, key string, value []byte, revision uint64) (uint64, error) {
+	if isTombstonedMapping(value) {
+		return 0, errors.New("test store unavailable")
+	}
+	return s.MappingStore.Update(ctx, key, value, revision)
+}
+
 func TestFormationStampsMatch(t *testing.T) {
 	const live = "2026-11-11T10:00:00.123Z"
 	for _, tt := range []struct {
@@ -199,6 +210,13 @@ func TestAttemptFormationLeadReconcile_ParksAndUnparks(t *testing.T) {
 	if _, err := store.Put(t.Context(), "project.uid."+uid, []byte(tombstoneMarker)); err != nil {
 		t.Fatal(err)
 	}
+	warnings := count("WARN")
+	mappingStore = failingTombstoneStore{store}
+	pass(time.Minute)
+	if count("WARN") != warnings || marker().Failure.ParkedAt == nil {
+		t.Fatalf("failed cleanup warned again:\n%s", logs.String())
+	}
+	mappingStore = store
 	pass(time.Minute)
 	if entry, err := store.Get(t.Context(), key); err != nil || !isTombstonedMapping(entry.Value) {
 		t.Fatalf("parked marker of a deleted project = %s, error %v; want tombstoned", entry.Value, err)
