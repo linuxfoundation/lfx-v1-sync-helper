@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
@@ -170,6 +171,24 @@ func TestAttemptFormationLeadReconcile_ParksAndUnparks(t *testing.T) {
 	if marker().Failure != nil {
 		t.Fatal("re-arm kept the old retry window")
 	}
+
+	// Parked while v1 is unreadable: the first successful read un-parks.
+	readLive := fetchLiveFormationLeadState
+	fetchLiveFormationLeadState = func(context.Context, string) (*liveFormationLeadState, error) {
+		return nil, errors.New("test v1 unavailable")
+	}
+	pass(v1StaffWriteFreshness + time.Second)
+	pass(formationReconcileParkAfter)
+	if f := marker().Failure; f == nil || f.ParkedAt == nil || f.ParkedLiveStamp != "" {
+		t.Fatalf("parked while v1 is unreadable: failure = %+v", f)
+	}
+	fetchLiveFormationLeadState = readLive
+	replicaStamp = liveStamp
+	pass(formationReconcileParkedCheck)
+	if patches != 3 || marker().Failure != nil {
+		t.Fatalf("v1 readable again: patches=%d failure=%+v, want the repair to run", patches, marker().Failure)
+	}
+	replicaStamp = "2026-11-10T00:00:00Z"
 
 	// A parked marker of a deleted project is still tombstoned.
 	pass(v1StaffWriteFreshness + time.Second)

@@ -159,8 +159,9 @@ func readFormationLeadStamps(ctx context.Context, sfid string) (replica, live st
 }
 
 // unparkFormationLeadReconcile reads the live stamp of a parked marker at most
-// once per check interval and clears the retry state if it has changed. A
-// replica that catches up without a live change does not un-park the marker.
+// once per check interval and clears the retry state if it has changed, or if
+// v1 was unreadable at parking and can be read now. A replica that catches up
+// without a live change does not un-park the marker.
 func unparkFormationLeadReconcile(ctx context.Context, key string, revision uint64, marker formationReconcileObligation) bool {
 	now := formationReconcileNow()
 	failure := marker.Failure
@@ -171,12 +172,11 @@ func unparkFormationLeadReconcile(ctx context.Context, key string, revision uint
 	defer cancel()
 	state, err := fetchLiveFormationLeadState(fetchCtx, marker.SFID)
 	changed := false
-	switch {
-	case err != nil:
+	if err != nil {
 		logger.With(errKey, err, "key", key).DebugContext(ctx, "could not read the live stamp of a parked Formation Lead reconciliation")
-	case failure.ParkedLiveStamp == "":
-		failure.ParkedLiveStamp = state.SystemModStamp // Parked while v1 was unreadable.
-	default:
+	} else {
+		// An empty baseline (parked while v1 was unreadable) differs from
+		// any stamp: the marker has not been tried against this one.
 		changed = state.SystemModStamp != "" && state.SystemModStamp != failure.ParkedLiveStamp &&
 			!formationStampsMatch(failure.ParkedLiveStamp, state.SystemModStamp)
 	}
