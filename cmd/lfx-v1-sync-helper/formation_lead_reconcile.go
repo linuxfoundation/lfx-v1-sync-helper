@@ -33,6 +33,9 @@ type formationReconcileObligation struct {
 	ProcessedFields map[string]uint64 `json:"processed_field_versions,omitempty"`
 	Due             time.Time         `json:"due"`
 	Completed       bool              `json:"completed,omitempty"`
+	// Failure is the bounded-retry state. A new mark or re-arm writes a
+	// marker without it, which restarts the retry window.
+	Failure *formationReconcileFailure `json:"failure,omitempty"`
 }
 
 var formationReconcileNow = time.Now
@@ -237,9 +240,7 @@ func runFormationLeadReconciles(ctx context.Context) {
 			logger.With(errKey, err).ErrorContext(ctx, "failed to list deferred Formation Lead reconciliations")
 		} else {
 			for key := range entries {
-				if err := reconcileFormationLead(ctx, key); err != nil && ctx.Err() == nil {
-					logger.With(errKey, err, "key", key).ErrorContext(ctx, "deferred Formation Lead reconciliation failed; retaining marker")
-				}
+				attemptFormationLeadReconcile(ctx, key)
 			}
 		}
 		select {
@@ -290,16 +291,13 @@ func reconcileFormationLead(ctx context.Context, key string) error {
 	// v1 or v2 stalls instead of blocking every project behind this worker.
 	ctx, cancel := context.WithTimeout(ctx, v1ProjectStaffSyncTimeout)
 	defer cancel()
-	// Older markers may predate delete-path cleanup. A project mapping is
-	// tombstoned only after a confirmed delete, never on a failed attempt.
-	for _, mappingKey := range []string{"project.sfid." + obligation.SFID, "project.uid." + obligation.ProjectUID} {
-		mapping, lookupErr := mappingStore.Get(ctx, mappingKey)
-		if lookupErr != nil && !errors.Is(lookupErr, ErrKeyNotFound) {
-			return lookupErr
-		}
-		if lookupErr == nil && isTombstonedMapping(mapping.Value) {
-			return tombstoneFormationLeadReconcile(ctx, obligation.ProjectUID)
-		}
+	// Older markers may predate delete-path cleanup.
+	deleted, err := formationProjectDeleted(ctx, obligation)
+	if err != nil {
+		return err
+	}
+	if deleted {
+		return tombstoneFormationLeadReconcile(ctx, obligation.ProjectUID)
 	}
 	// Do not write an older v2 value over a newer human PCC save.
 	latest, revision, err := readLatestV1ProjectRow(ctx, "salesforce-project__c."+obligation.SFID)
@@ -321,10 +319,8 @@ func reconcileFormationLead(ctx context.Context, key string) error {
 		return err
 	}
 	live := liveState.Lead
-	kvStamp, kvOK := parseFormationStamp(latest["systemmodstamp"])
-	liveStamp, liveOK := parseFormationStamp(liveState.SystemModStamp)
-	if !kvOK || !liveOK || !kvStamp.Equal(liveStamp) {
-		return fmt.Errorf("v1 replica has not caught up to live project modification stamp")
+	if !formationStampsMatch(latest["systemmodstamp"], liveState.SystemModStamp) {
+		return &formationStampMismatchError{replica: stampText(latest["systemmodstamp"]), live: liveState.SystemModStamp}
 	}
 	latestVersions, present := formationLeadFieldVersions(latest)
 	hasUnprocessedField := false
@@ -453,6 +449,7 @@ func reconcileFormationLead(ctx context.Context, key string) error {
 			// Only edited subfields were applied to v2. The other fields
 			// may still be v2-intended values missing in v1; keep this
 			// obligation active for a second repair pass.
+			obligation.Failure = nil // Progress restarts the retry window.
 			data, marshalErr := json.Marshal(obligation)
 			if marshalErr != nil {
 				return marshalErr
@@ -523,6 +520,14 @@ repairV1:
 			return err
 		}
 		recentV1StaffWrites.confirm(writeID)
+		// A confirmed PATCH is progress: the wait for its WAL echo gets a
+		// new retry window.
+		if obligation.Failure != nil {
+			obligation.Failure = nil
+			if err := writeFormationLeadMarker(ctx, key, repairRevision, obligation); err != nil {
+				return fmt.Errorf("resetting Formation Lead retry window after repair: %w", err)
+			}
+		}
 		// A successful HTTP response is not evidence that the WAL-backed
 		// replica has observed this write or that earlier human deliveries
 		// were processed. Keep the durable obligation until a later pass
@@ -552,10 +557,35 @@ func parseFormationStamp(value any) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// formationProjectDeleted reports a tombstoned project mapping, which is
+// written only after a confirmed delete, never on a failed attempt.
+func formationProjectDeleted(ctx context.Context, obligation formationReconcileObligation) (bool, error) {
+	for _, mappingKey := range []string{"project.sfid." + obligation.SFID, "project.uid." + obligation.ProjectUID} {
+		mapping, err := mappingStore.Get(ctx, mappingKey)
+		if err != nil && !errors.Is(err, ErrKeyNotFound) {
+			return false, err
+		}
+		if err == nil && isTombstonedMapping(mapping.Value) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// formationStampsMatch compares two modification stamps at millisecond
+// precision. The v1 project API serialises SystemModStamp to milliseconds,
+// while the replica keeps the column's microseconds.
+func formationStampsMatch(replica, live any) bool {
+	a, aOK := parseFormationStamp(replica)
+	b, bOK := parseFormationStamp(live)
+	return aOK && bOK && a.UTC().Truncate(time.Millisecond).Equal(b.UTC().Truncate(time.Millisecond))
+}
+
 func completeFormationLeadReconcile(ctx context.Context, key string, expected uint64, obligation formationReconcileObligation) error {
 	// Retain the high-water mark after completion: older human deliveries
 	// must not resurrect stale contact values on redelivery or restart.
 	obligation.Completed = true
+	obligation.Failure = nil
 	data, err := json.Marshal(obligation)
 	if err != nil {
 		return err
