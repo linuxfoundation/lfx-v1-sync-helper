@@ -33,6 +33,9 @@ type formationReconcileObligation struct {
 	ProcessedFields map[string]uint64 `json:"processed_field_versions,omitempty"`
 	Due             time.Time         `json:"due"`
 	Completed       bool              `json:"completed,omitempty"`
+	// Failure is the bounded-retry state. A new mark or re-arm writes a
+	// marker without it, which restarts the retry window.
+	Failure *formationReconcileFailure `json:"failure,omitempty"`
 }
 
 var formationReconcileNow = time.Now
@@ -237,9 +240,7 @@ func runFormationLeadReconciles(ctx context.Context) {
 			logger.With(errKey, err).ErrorContext(ctx, "failed to list deferred Formation Lead reconciliations")
 		} else {
 			for key := range entries {
-				if err := reconcileFormationLead(ctx, key); err != nil && ctx.Err() == nil {
-					logger.With(errKey, err, "key", key).ErrorContext(ctx, "deferred Formation Lead reconciliation failed; retaining marker")
-				}
+				attemptFormationLeadReconcile(ctx, key)
 			}
 		}
 		select {
@@ -321,10 +322,8 @@ func reconcileFormationLead(ctx context.Context, key string) error {
 		return err
 	}
 	live := liveState.Lead
-	kvStamp, kvOK := parseFormationStamp(latest["systemmodstamp"])
-	liveStamp, liveOK := parseFormationStamp(liveState.SystemModStamp)
-	if !kvOK || !liveOK || !kvStamp.Equal(liveStamp) {
-		return fmt.Errorf("v1 replica has not caught up to live project modification stamp")
+	if !formationStampsMatch(latest["systemmodstamp"], liveState.SystemModStamp) {
+		return &formationStampMismatchError{replica: stampText(latest["systemmodstamp"]), live: liveState.SystemModStamp}
 	}
 	latestVersions, present := formationLeadFieldVersions(latest)
 	hasUnprocessedField := false
@@ -453,6 +452,7 @@ func reconcileFormationLead(ctx context.Context, key string) error {
 			// Only edited subfields were applied to v2. The other fields
 			// may still be v2-intended values missing in v1; keep this
 			// obligation active for a second repair pass.
+			obligation.Failure = nil // Progress restarts the retry window.
 			data, marshalErr := json.Marshal(obligation)
 			if marshalErr != nil {
 				return marshalErr
@@ -552,10 +552,20 @@ func parseFormationStamp(value any) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// formationStampsMatch compares two modification stamps at millisecond
+// precision. The v1 project API serialises SystemModStamp to milliseconds,
+// while the replica keeps the column's microseconds.
+func formationStampsMatch(replica, live any) bool {
+	a, aOK := parseFormationStamp(replica)
+	b, bOK := parseFormationStamp(live)
+	return aOK && bOK && a.UTC().Truncate(time.Millisecond).Equal(b.UTC().Truncate(time.Millisecond))
+}
+
 func completeFormationLeadReconcile(ctx context.Context, key string, expected uint64, obligation formationReconcileObligation) error {
 	// Retain the high-water mark after completion: older human deliveries
 	// must not resurrect stale contact values on redelivery or restart.
 	obligation.Completed = true
+	obligation.Failure = nil
 	data, err := json.Marshal(obligation)
 	if err != nil {
 		return err
