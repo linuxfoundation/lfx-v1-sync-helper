@@ -119,6 +119,10 @@ func TestAttemptFormationLeadReconcile_ParksAndUnparks(t *testing.T) {
 		}
 	}
 
+	if liveReads != 4 {
+		t.Fatalf("live reads = %d, want one per attempt and none extra at parking", liveReads)
+	}
+
 	rows, lives := rowReads, liveReads
 	pass(time.Minute)
 	if rowReads != rows || liveReads != lives {
@@ -142,8 +146,20 @@ func TestAttemptFormationLeadReconcile_ParksAndUnparks(t *testing.T) {
 		t.Fatalf("un-parked marker kept failure state: %+v", m.Failure)
 	}
 
-	// A re-arm restarts the retry window of a failing marker.
+	// A confirmed repair PATCH restarts the retry window.
 	liveStamp = "2026-11-13T00:00:00.000Z"
+	pass(v1StaffWriteFreshness + time.Second)
+	if marker().Failure == nil {
+		t.Fatal("expected a recorded failure")
+	}
+	replicaStamp = liveStamp
+	pass(formationReconcileParkAfter)
+	if m := marker(); patches != 2 || m.Failure != nil || m.Completed {
+		t.Fatalf("after a confirmed repair: patches=%d marker=%+v, want no failure state", patches, m)
+	}
+
+	// A re-arm restarts the retry window of a failing marker.
+	liveStamp = "2026-11-14T00:00:00.000Z"
 	pass(v1StaffWriteFreshness + time.Second)
 	if marker().Failure == nil {
 		t.Fatal("expected a recorded failure")
@@ -153,5 +169,19 @@ func TestAttemptFormationLeadReconcile_ParksAndUnparks(t *testing.T) {
 	}
 	if marker().Failure != nil {
 		t.Fatal("re-arm kept the old retry window")
+	}
+
+	// A parked marker of a deleted project is still tombstoned.
+	pass(v1StaffWriteFreshness + time.Second)
+	pass(formationReconcileParkAfter)
+	if marker().Failure.ParkedAt == nil {
+		t.Fatal("expected a parked marker")
+	}
+	if _, err := store.Put(t.Context(), "project.uid."+uid, []byte(tombstoneMarker)); err != nil {
+		t.Fatal(err)
+	}
+	pass(time.Minute)
+	if entry, err := store.Get(t.Context(), key); err != nil || !isTombstonedMapping(entry.Value) {
+		t.Fatalf("parked marker of a deleted project = %s, error %v; want tombstoned", entry.Value, err)
 	}
 }

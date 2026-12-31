@@ -47,7 +47,13 @@ func attemptFormationLeadReconcile(ctx context.Context, key string) {
 	// An unreadable marker falls through: reconcileFormationLead reports it.
 	marker, revision, readErr := readFormationLeadMarker(ctx, key)
 	if readErr == nil && !marker.Completed && marker.Failure != nil && marker.Failure.ParkedAt != nil {
-		if !unparkFormationLeadReconcile(ctx, key, revision, marker) {
+		// A deleted project skips the gate so that reconcileFormationLead
+		// can tombstone its marker: its live GET never changes again.
+		deleted, err := formationProjectDeleted(ctx, marker)
+		if err != nil {
+			logger.With(errKey, err, "key", key).DebugContext(ctx, "could not check the project of a parked Formation Lead reconciliation")
+		}
+		if !deleted && !unparkFormationLeadReconcile(ctx, key, revision, marker) {
 			return
 		}
 	}
@@ -92,7 +98,8 @@ func writeFormationLeadMarker(ctx context.Context, key string, revision uint64, 
 func recordFormationLeadFailure(ctx context.Context, key string, attemptedSourceRev uint64, cause error) {
 	log := logger.With(errKey, cause, "key", key)
 	var mismatch *formationStampMismatchError
-	if errors.As(cause, &mismatch) {
+	isMismatch := errors.As(cause, &mismatch)
+	if isMismatch {
 		log = log.With("replica_stamp", mismatch.replica, "live_stamp", mismatch.live)
 	}
 	marker, revision, err := readFormationLeadMarker(ctx, key)
@@ -110,7 +117,13 @@ func recordFormationLeadFailure(ctx context.Context, key string, attemptedSource
 	park := now.Sub(marker.Failure.FirstFailedAt) >= formationReconcileParkAfter
 	var replicaStamp, liveStamp string
 	if park {
-		replicaStamp, liveStamp = readFormationLeadStamps(ctx, marker.SFID)
+		// The parking baseline must be the live stamp this attempt saw: a
+		// later read could absorb a change that was never reconciled.
+		if isMismatch {
+			replicaStamp, liveStamp = mismatch.replica, mismatch.live
+		} else {
+			replicaStamp, liveStamp = readFormationLeadStamps(ctx, marker.SFID)
+		}
 		marker.Failure.ParkedAt, marker.Failure.ParkedCheckedAt = &now, &now
 		marker.Failure.ParkedLiveStamp = liveStamp
 	}
@@ -131,8 +144,8 @@ func recordFormationLeadFailure(ctx context.Context, key string, attemptedSource
 	}
 }
 
-// readFormationLeadStamps reads both stamps for the parking record. A failed
-// read leaves that stamp empty.
+// readFormationLeadStamps reads both stamps for parking a marker whose last
+// failure carried none. A failed read leaves that stamp empty.
 func readFormationLeadStamps(ctx context.Context, sfid string) (replica, live string) {
 	ctx, cancel := context.WithTimeout(ctx, v1ProjectStaffSyncTimeout)
 	defer cancel()

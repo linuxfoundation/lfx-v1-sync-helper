@@ -291,16 +291,13 @@ func reconcileFormationLead(ctx context.Context, key string) error {
 	// v1 or v2 stalls instead of blocking every project behind this worker.
 	ctx, cancel := context.WithTimeout(ctx, v1ProjectStaffSyncTimeout)
 	defer cancel()
-	// Older markers may predate delete-path cleanup. A project mapping is
-	// tombstoned only after a confirmed delete, never on a failed attempt.
-	for _, mappingKey := range []string{"project.sfid." + obligation.SFID, "project.uid." + obligation.ProjectUID} {
-		mapping, lookupErr := mappingStore.Get(ctx, mappingKey)
-		if lookupErr != nil && !errors.Is(lookupErr, ErrKeyNotFound) {
-			return lookupErr
-		}
-		if lookupErr == nil && isTombstonedMapping(mapping.Value) {
-			return tombstoneFormationLeadReconcile(ctx, obligation.ProjectUID)
-		}
+	// Older markers may predate delete-path cleanup.
+	deleted, err := formationProjectDeleted(ctx, obligation)
+	if err != nil {
+		return err
+	}
+	if deleted {
+		return tombstoneFormationLeadReconcile(ctx, obligation.ProjectUID)
 	}
 	// Do not write an older v2 value over a newer human PCC save.
 	latest, revision, err := readLatestV1ProjectRow(ctx, "salesforce-project__c."+obligation.SFID)
@@ -523,6 +520,14 @@ repairV1:
 			return err
 		}
 		recentV1StaffWrites.confirm(writeID)
+		// A confirmed PATCH is progress: the wait for its WAL echo gets a
+		// new retry window.
+		if obligation.Failure != nil {
+			obligation.Failure = nil
+			if err := writeFormationLeadMarker(ctx, key, repairRevision, obligation); err != nil {
+				return fmt.Errorf("resetting Formation Lead retry window after repair: %w", err)
+			}
+		}
 		// A successful HTTP response is not evidence that the WAL-backed
 		// replica has observed this write or that earlier human deliveries
 		// were processed. Keep the durable obligation until a later pass
@@ -550,6 +555,21 @@ func parseFormationStamp(value any) (time.Time, bool) {
 		}
 	}
 	return time.Time{}, false
+}
+
+// formationProjectDeleted reports a tombstoned project mapping, which is
+// written only after a confirmed delete, never on a failed attempt.
+func formationProjectDeleted(ctx context.Context, obligation formationReconcileObligation) (bool, error) {
+	for _, mappingKey := range []string{"project.sfid." + obligation.SFID, "project.uid." + obligation.ProjectUID} {
+		mapping, err := mappingStore.Get(ctx, mappingKey)
+		if err != nil && !errors.Is(err, ErrKeyNotFound) {
+			return false, err
+		}
+		if err == nil && isTombstonedMapping(mapping.Value) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // formationStampsMatch compares two modification stamps at millisecond
